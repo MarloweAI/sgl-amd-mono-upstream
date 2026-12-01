@@ -104,7 +104,8 @@ SGLANG_READS = {
     ),
     "srt/distributed/parallel_state.py": ("world_size",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
-    "srt/layers/attention/minimax_sparse_backend.py": (
+    # minimax_sparse_backend.py until SGLang split it into this package (#52870)
+    "srt/layers/attention/minimax_sparse/*.py": (
         "MiniMaxHybridAttnBackend",
         "sparse",
         "kv_pool",
@@ -389,9 +390,7 @@ class _Built:
         Every rank runs that forward eagerly together, after SGLang sized the caches;
         the ranks gather each other's reasons, so all refuse or none does."""
         import torch.distributed as dist
-        from sglang.srt.layers.attention.minimax_sparse_backend import (
-            MiniMaxHybridAttnBackend,
-        )
+        from sglang.srt.layers.attention.minimax_sparse import MiniMaxHybridAttnBackend
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.runtime_context import get_parallel
 
