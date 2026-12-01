@@ -931,8 +931,10 @@ SPEC = MonoSpec(
         "gfx950": DeviceLimits(widths=ROWS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)
     },
     # decode steps, or the target's verify steps of MTP (the NextN draft runs
-    # SGLang's forward)
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    # SGLang's forward). KV offload: host loads run before extend forwards and
+    # host backups copy behind the forward stream, so a decode or verify launch
+    # sees the same rows and states as the captured graph it replaces.
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),
