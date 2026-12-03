@@ -17,8 +17,11 @@ nodes:
 
 ## Running it
 
-- Add the `run-ci` label to the PR. The run removes the label when it starts, so a
-  later push needs a maintainer again.
+- Add the `run-ci` label to the PR. The label stays, and every later push to the PR
+  runs the test again (cancelling the run on the previous head) until a maintainer
+  removes it. Only people with triage access or more can add a label, so read a
+  fork PR's code before labelling it, and remove the label if a later push needs a
+  second look.
 - `run-ci-extra` runs the same and adds GPQA (or tick `extra` when running the
   workflow by hand). GSM8K's short answers cannot show a loss at long context;
   GPQA's long ones can. Use it for a PR that touches attention, the KV cache or
@@ -62,7 +65,7 @@ these sides:
 
 | Check | PR test, full tier | PR test, smoke tier | Nightly | Weekly |
 | --- | --- | --- | --- | --- |
-| Tests | unit, the model's kernel tests and serving tests (`test/e2e`) | same | same | same |
+| Tests | unit (on the base branch too), the model's kernel tests and serving tests (`test/e2e`) | same | unit, kernel and serving tests | same |
 | Kernel microbenchmark | the model's timing scripts, base and PR | same | main | main |
 | Accuracy | sgl-eval GSM8K (1319 questions), on and off; GPQA too with `run-ci-extra` | the serving tests' GSM8K and KL bounds | GSM8K, GPQA Diamond (and MMMU-Pro for vision models), on | the nightly's and AIME26 x4, on and off |
 | E2E performance | InferenceX fixed length at the model's concurrencies, base and on | the gate concurrencies only | on (against the monokernel-off reference) | off and on |
@@ -87,7 +90,20 @@ package: its speed is compared against the off side.
 
 The PR test's status fails when:
 
-- a test fails, or a serving test, benchmark or server does not finish;
+- a test fails, or a serving test, benchmark or server does not finish. A unit
+  test that fails on the base branch too (its merge-base, run the same way) with
+  the same message (paths and addresses masked) is the base branch's: when every
+  unit failure is one, the Tests check warns and names them instead of failing.
+  A PR that makes a failing test fail differently (a new hash in a drift test, a
+  worse value) is held to it. The two sides are compared only when pytest ran
+  every test on both (exit code 0 or 1; a file that does not import stops the
+  run early), the base branch installed and its junit XML parsed; otherwise the
+  check says why and any failure fails, as in the nightly, which has no base.
+  The base run is kept per merge-base and image on shared storage
+  (`$CI_SHARED_DIR/base_tests`), so a PR's model jobs, and later PRs on the same
+  merge-base, run it once. Each job runs it first, before any of the PR's code
+  (`run_model.py --base-tests-only`), and the container reads the kept runs
+  read-only, so a PR cannot write a result another PR is held to;
 - the monokernel server logs no routing (every step ran SGLang's own path);
 - GSM8K (and GPQA, with `run-ci-extra`) loses significantly with the monokernels
   on: of the questions the on and off runs answer differently, the on run gets

@@ -2,7 +2,7 @@
 torchrun (TP 2, 4 or 8): ``torchrun --nproc-per-node 4
 test/kernels/glm53_flash/check_layer.py --kind dsa --rows 4``. Kinds: ``ffn`` (the
 MoE alone), ``kda``, ``dsa``, ``dense`` (KDA and the dense FP8 MLP), ``embed`` (the
-dense layer 0 from the step's tokens) and ``head`` (the tail). Every rank must
+dense layer 0 from the step's tokens). Every rank must
 finish with no error word set and the same output (the TP sums run in rank order);
 ``--writes``: the launch changes exactly its valid rows' state or cache rows;
 ``--compare-shuffled``: a sparse-attention or dense launch on AITER-shuffled FP8
@@ -13,10 +13,18 @@ kpool top-k selects;
 ``--check-dense``: the dense MLP's output against an f32 MLP on the launch's own FFN
 input; ``--check-embed``: the launch from the tokens equals the dense launch on the
 gathered embedding rows, and writes the spec's step tables (``--step-rows``: the
-step's rows, fewer than the width); ``--check-head``: the tail's logits against a
-torch tail and an f32 tail; ``--replays N``: a graph of ``--layers`` launches
+step's rows, fewer than the width); ``--replays N``: a graph of ``--layers`` launches
 replays the eager step bitwise; ``--verify L`` (``kda`` or ``dsa``): an MTP verify
-launch of L rows a request equals its tokens' L decode launches bitwise."""
+launch of L rows a request equals its tokens' L decode launches bitwise;
+``--kv-fp8`` (``dsa``): every sparse-attention launch on an E4M3 MLA cache;
+``--fold-cycles N`` (``kda``, needs SGLang's fold-in-verify kernel on the path):
+N verify cycles of a few requests on the fold-in-verify contract, each step taken
+at random by the monokernel (one request) or by SGLang's ``kda_fold_verify_gfx950``
+(1-3 requests, padded buckets), against every step taken by SGLang's kernel on
+the same raw inputs: outputs, states, conv windows and rings bitwise;
+``--compare-kv-fp8``: a sparse-attention launch on an E4M3 MLA cache against the
+bf16 launch on the same keys in bf16: it writes its rows as the bf16 launch's cast
+to E4M3, and the index cache and kpool rings bitwise."""
 
 import argparse
 import os
@@ -31,7 +39,6 @@ from sgl_amd_mono.glm53_flash.gfx950.config import (
     HC_MULT,
     HIDDEN,
     N_EXPERTS,
-    VOCAB,
 )
 from sgl_amd_mono.glm53_flash.spec import GROUPED_FROM
 
@@ -237,10 +244,10 @@ MAX_LEN = 8192
 LENS = (4100, 1500, 2050, 7000, 2049, 64, 3333)
 
 
-def dsa_caches(rows: int, device, lens=None):
+def dsa_caches(rows: int, device, lens=None, kv_fp8: bool = False):
     """SGLang's DSA caches for ``rows`` requests of up to MAX_LEN tokens (256-token
     pages; page 0 is the padding page), its 64-token page table and the step's row
-    table."""
+    table; with ``kv_fp8`` the MLA cache in E4M3 (the same keys rounded)."""
     from sgl_amd_mono.glm53_flash.gfx950.config import (
         INDEX_DIM,
         KPOOL,
@@ -262,6 +269,8 @@ def dsa_caches(rows: int, device, lens=None):
     per = MAX_LEN // 256
     pages = 1 + rows * per
     kv = torch.randn(pages * 256, KV_LORA, generator=g, device=device).bfloat16()
+    if kv_fp8:
+        kv = kv.to(torch.float8_e4m3fn)
     idx = torch.zeros(pages, 64 * (INDEX_DIM + 4), dtype=torch.uint8, device=device)
     off = torch.arange(64, device=device)[:, None]
     d = torch.arange(INDEX_DIM, device=device)[None, :]
@@ -281,6 +290,8 @@ def dsa_caches(rows: int, device, lens=None):
     # 64-token page table: page p of a request is 64-token pages 4p .. 4p + 3
     pt = (req_pages[:, :, None] * 4 + torch.arange(4, device=device)).view(rows, -1)
     table = torch.full((rows, ROW_WORDS), -1, dtype=torch.int32, device=device)
+    # a pad row's block-table row is 0, as the spec's step tables write it
+    table[:, ROW_BT] = 0
     lens = lens or list(LENS[: rows - 1]) + [0]
     for r, n in enumerate(lens):
         table[r, ROW_BT] = r
@@ -422,22 +433,6 @@ def spec_tables(step: dict, slots: torch.Tensor, width: int):
     return kda, rows
 
 
-def head_weights(rank: int, tp: int, device):
-    """The tail's random final-norm weight and this rank's LM-head rows (every rank
-    builds the same whole head)."""
-    from sgl_amd_mono.glm53_flash.gfx950.runner import FlashHeadWeights
-
-    g = _gen(9, device)
-    rows = VOCAB // tp
-    w = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
-    for r in range(tp):  # this rank's rows of the same random head, a shard at a time
-        part = (torch.randn(rows, HIDDEN, generator=g, device=device) * 0.02).bfloat16()
-        if r == rank:
-            w.copy_(part)
-    norm = (1 + 0.1 * torch.randn(HIDDEN, generator=g, device=device)).bfloat16()
-    return FlashHeadWeights(g_norm=norm, w_head=w)
-
-
 def shuffled_copy(w):
     """``w`` with its FP8 projections in AITER's (16, 16) layout, as SGLang's gfx950
     block-FP8 linear method shuffles them in place."""
@@ -487,12 +482,13 @@ def compare_shuffled(args, rank, tp, group, device) -> bool:
         inter=GLOBAL_INTER // tp,
         dsa=True,
         max_pools=args.max_pools,
+        kv_fp8=args.kv_fp8,
         stop=False,
     )
     ffn, w = ffn_weights(rank, tp, device), dsa_weights(rank, tp, device)
     x, res, post, comb = layer_inputs(args.rows, device)
     lens = [int(v) for v in args.lens.split(",")] if args.lens else None
-    caches, table, pt = dsa_caches(args.rows, device, lens)
+    caches, table, pt = dsa_caches(args.rows, device, lens, args.kv_fp8)
     results = []
     for k, weights in (
         (key, w),
@@ -519,6 +515,353 @@ def compare_shuffled(args, rank, tp, group, device) -> bool:
         flush=True,
     )
     return same_out and same_cache and wrote
+
+
+def compare_kv_fp8(args, rank, tp, group, device) -> bool:
+    """One sparse-attention launch on an E4M3 MLA cache and one on the same keys in
+    bf16: the E4M3 launch writes each of its rows as the bf16 launch's row cast to
+    E4M3 (saturating, round to nearest even), the index cache and the kpool rings
+    bitwise as the bf16 launch; its outputs differ only by its own rows' rounding."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx950.config import FP8_MAX
+    from sgl_amd_mono.glm53_flash.gfx950.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx950.runner import FlashLayerOp, FlashRuntime
+
+    key = FlashBuild(
+        rows=args.rows,
+        tp=tp,
+        launches_per_step=1,
+        inter=GLOBAL_INTER // tp,
+        dsa=True,
+        max_pools=args.max_pools,
+        grouped=args.rows >= GROUPED_FROM,
+        stop=False,
+    )
+    ffn, w = ffn_weights(rank, tp, device), dsa_weights(rank, tp, device)
+    x, res, post, comb = layer_inputs(args.rows, device)
+    lens = [int(v) for v in args.lens.split(",")] if args.lens else None
+    c8, table, pt = dsa_caches(args.rows, device, lens, kv_fp8=True)
+    c16 = replace(c8, kv_cache=c8.kv_cache.bfloat16())
+    results = []
+    for k, c in ((key, c16), (replace(key, kv_fp8=True), c8)):
+        rt = FlashRuntime(k, rank, group, device)
+        rt.set_deadline(args.deadline)
+        op = FlashLayerOp(rt, ffn, 0, dsa=w)
+        c = replace(
+            c,
+            kv_cache=c.kv_cache.clone(),
+            idx_cache=c.idx_cache.clone(),
+            tail_k=c.tail_k.clone(),
+            tail_g=c.tail_g.clone(),
+        )
+        out = op.launch(x, res, post, comb, caches=c, rows=table, page_table=pt)
+        torch.cuda.synchronize()
+        results.append((tuple(t.clone() for t in out), c))
+        rt.close()
+    (out_a, c_a), (out_b, c_b) = results
+    want = c_a.kv_cache.float().clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    same_kv = torch.equal(_bits(want), _bits(c_b.kv_cache))
+    wrote = not torch.equal(_bits(c_b.kv_cache), _bits(c8.kv_cache))
+    same_rest = all(
+        torch.equal(getattr(c_a, n), getattr(c_b, n))
+        for n in ("idx_cache", "tail_k", "tail_g")
+    )
+    rel = max(
+        ((a.float() - b.float()).norm() / a.float().norm().clamp_min(1e-30)).item()
+        for a, b in zip(out_a, out_b)
+    )
+    finite = all(bool(torch.isfinite(t.float()).all()) for t in out_b)
+    print(
+        f"rank {rank}: fp8 KV vs bf16 KV: kv rows cast {same_kv} (written {wrote}), "
+        f"index and rings {same_rest}, outputs rel {rel:.3g}, finite {finite}",
+        flush=True,
+    )
+    return same_kv and wrote and same_rest and finite and rel < 5e-2
+
+
+def check_fold(args, rank, tp, group, device) -> bool:
+    """Monokernel verify steps (one request, width 4) and SGLang's fold-in-verify
+    steps interleaved on the same requests (arm "mix"), against SGLang's kernel
+    taking every step on the same raw inputs (arm "ref"): after every cycle the
+    verify output, every state, conv window and ring row bitwise equal. The
+    monokernel's raw inputs (pre-conv q | k | v, a, b) are read from its
+    mailboxes; SGLang's steps take random ones. Accept lengths 1-4 a request a
+    cycle; requests join fresh (nothing kept) and leave. SGLang's readers of a
+    running state outside verify act on both arms alike: a retraction backup
+    (fold-first flush into the request's own slot, kept count 0, the state copied
+    out and back into another slot) and a no-buffer checkpoint (flush, then the
+    working slot copied to a checkpoint slot)."""
+    from sglang.kernels.ops.attention.linear.kda_fold_verify_gfx950 import (
+        kda_fold_pending_gfx950,
+        kda_fold_verify_gfx950,
+    )
+
+    from sgl_amd_mono.common import guard
+    from sgl_amd_mono.glm53_flash.gfx950.config import (
+        KDA_DIM,
+        KDA_HEADS,
+        KDA_LOWER_BOUND,
+        KDA_PROJ,
+    )
+    from sgl_amd_mono.glm53_flash.gfx950.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx950.runner import (
+        FlashKdaFold,
+        FlashKdaState,
+        FlashLayerOp,
+        FlashRuntime,
+    )
+
+    from sgl_amd_mono.glm53_flash.gfx950.config import FlashShard
+
+    T, D = 4, KDA_DIM
+    P, H = KDA_PROJ // tp, KDA_HEADS // tp
+    IN_ROWS = FlashShard(tp=tp).kda_in_rows
+    NR, SLOTS = 4, 8  # ring rows (requests 0..3); slots 1..6 working, 7 checkpoint
+    CKPT = SLOTS - 1
+    # the monokernel's widths (--fold-widths): a step of k requests runs at 4 k rows
+    ffn, w = ffn_weights(rank, tp, device), kda_weights(rank, tp, device)
+    mono_rt = {}
+    for width in map(int, args.fold_widths.split(",")):
+        rt = FlashRuntime(
+            FlashBuild(
+                rows=width,
+                tp=tp,
+                launches_per_step=1,
+                inter=GLOBAL_INTER // tp,
+                kda=True,
+                verify=T,
+                fold=True,
+                kda_raw_o=True,
+                grouped=width >= GROUPED_FROM,
+                stop=False,
+            ),
+            rank,
+            group,
+            device,
+        )
+        rt.set_deadline(args.deadline)
+        mono_rt[width // T] = (rt, FlashLayerOp(rt, ffn, 0, kda=w))
+    g = torch.Generator(device=device).manual_seed(1234 + args.seed)
+    gc = torch.Generator().manual_seed(77 + args.seed)
+
+    def rnd(*shape, scale=1.0):
+        return torch.randn(*shape, generator=g, device=device) * scale
+
+    def arm():
+        return {
+            "conv": torch.zeros(SLOTS, 3, 3 * P, dtype=torch.bfloat16, device=device),
+            "rec": torch.zeros(SLOTS, H, D, D, dtype=torch.float32, device=device),
+            "rx": torch.zeros(NR, T, 3 * P, dtype=torch.bfloat16, device=device),
+            "ra": torch.zeros(NR, T, P, dtype=torch.bfloat16, device=device),
+            "rb": torch.zeros(NR, T, H, dtype=torch.bfloat16, device=device),
+            "rh": torch.zeros(NR, H, dtype=torch.int32, device=device),
+            "fl": torch.zeros(SLOTS, dtype=torch.int32, device=device),
+            "flr": torch.zeros(16, dtype=torch.int32, device=device),
+            "arr": torch.zeros(16 * H, dtype=torch.int32, device=device),
+        }
+
+    mix, ref = arm(), arm()
+    ring_rows = torch.full((16,), -1, dtype=torch.int32, device=device)
+    fold = FlashKdaFold.make(
+        mix["rx"], mix["ra"], mix["rb"], mix["rh"], mix["fl"], ring_rows
+    )
+    state = FlashKdaState(conv_state=mix["conv"], rec_state=mix["rec"], fold=fold)
+
+    def k_step(a_, rows, slots, rrs, x, a, b):
+        cache = torch.tensor(slots, dtype=torch.int32, device=device)
+        ring = torch.tensor(rrs, dtype=torch.int32, device=device)
+        return kda_fold_verify_gfx950(
+            mixed_qkv=x,
+            conv_weight=w.conv_w,
+            conv_state=a_["conv"].transpose(-1, -2),
+            cache_indices=cache,
+            ring_rows=ring,
+            fold_len=a_["fl"],
+            fold_len_rows=a_["flr"],
+            first_layer=True,
+            ring_x=a_["rx"],
+            ring_a=a_["ra"],
+            ring_b=a_["rb"],
+            ring_half=a_["rh"],
+            a=a,
+            b=b,
+            A_log=w.a_log,
+            dt_bias=w.dt_bias,
+            ssm_states=a_["rec"],
+            arrivals=a_["arr"],
+            scale=D**-0.5,
+            T=T,
+            num_heads=H,
+            lower_bound=KDA_LOWER_BOUND,
+        ).view(rows * T, H, D)
+
+    def box(rt, name, n_pairs):
+        """A mailbox's first n_pairs value words (f32 bits)."""
+        o = rt.sc[name] // 4
+        sc = rt.scratch.view(torch.int32)
+        return sc[o : o + 2 * n_pairs : 2].clone().view(torch.float32)
+
+    live = {}  # request (ring row) -> slot
+    free = list(range(1, CKPT))
+    kinds = {}  # monokernel steps by (kept tokens, the kept tokens' width)
+    o_abs = []
+    ok, counts = True, {"mono": 0, "sglang": 0, "o": 0, "state": 0}
+    def flush(r):
+        """SGLang's KdaFoldState.flush: fold the kept tokens into the own slot."""
+        slot = live[r]
+        for a_ in (mix, ref):
+            kda_fold_pending_gfx950(
+                conv_weight=w.conv_w,
+                conv_state=a_["conv"].transpose(-1, -2),
+                src_indices=torch.tensor([slot], dtype=torch.int32, device=device),
+                dst_indices=torch.tensor([slot], dtype=torch.int32, device=device),
+                ring_rows=torch.tensor([r], dtype=torch.int32, device=device),
+                fold_len=a_["fl"][slot : slot + 1].clone(),
+                ring_x=a_["rx"],
+                ring_a=a_["ra"],
+                ring_b=a_["rb"],
+                ring_half=a_["rh"],
+                A_log=w.a_log,
+                dt_bias=w.dt_bias,
+                ssm_states=a_["rec"],
+                arrivals=a_["arr"],
+                num_heads=H,
+                lower_bound=KDA_LOWER_BOUND,
+            )
+            a_["fl"][slot] = 0
+
+    for cyc in range(args.fold_cycles):
+        # readers of a running state outside verify
+        if live and torch.rand(1, generator=gc).item() < 0.2:
+            r = sorted(live)[int(torch.randint(len(live), (1,), generator=gc))]
+            kept = int(mix["fl"][live[r]])
+            flush(r)
+            old = live[r]
+            if torch.rand(1, generator=gc).item() < 0.5:
+                # retraction backup, then the state loaded back into another slot
+                new = free.pop(0)
+                for a_ in (mix, ref):
+                    for n_ in ("rec", "conv"):
+                        a_[n_][new] = a_[n_][old].clone()
+                    a_["fl"][new] = 0
+                live[r] = new
+                free.append(old)
+                counts["retract"] = counts.get("retract", 0) + 1
+            else:
+                # no-buffer checkpoint copy of the working slot
+                for a_ in (mix, ref):
+                    for n_ in ("rec", "conv"):
+                        a_[n_][CKPT] = a_[n_][old]
+                counts["ckpt"] = counts.get("ckpt", 0) + 1
+            counts["flushed_kept"] = counts.get("flushed_kept", 0) + int(kept > 0)
+        # joins and leaves
+        for r in range(NR):
+            if r not in live and torch.rand(1, generator=gc).item() < 0.5:
+                slot = free.pop(0)
+                live[r] = slot
+                st = rnd(H, D, D, scale=0.05)
+                cv = rnd(3, 3 * P).bfloat16()
+                for a_ in (mix, ref):
+                    a_["rec"][slot] = st
+                    a_["conv"][slot] = cv
+                    a_["fl"][slot] = 0
+            elif r in live and torch.rand(1, generator=gc).item() < 0.15:
+                free.append(live.pop(r))
+        if not live:
+            continue
+        reqs = sorted(live)
+        mono = torch.rand(1, generator=gc).item() < 0.5
+        if mono:
+            ks = [k for k in mono_rt if k <= len(reqs)]
+            k = ks[int(torch.randint(len(ks), (1,), generator=gc))]
+            pick = torch.randperm(len(reqs), generator=gc)[:k].tolist()
+            chosen = [reqs[i] for i in pick]
+            rt, op = mono_rt[k]
+            for r in chosen:
+                kept = int(mix["fl"][live[r]])
+                wide = kept > 0 and int(mix["rh"][r].min()) == 0
+                kk = (k, kept, "w8" if wide else "w4")
+                kinds[kk] = kinds.get(kk, 0) + 1
+            ring_rows.fill_(-1)
+            ring_rows[:k] = torch.tensor(chosen, dtype=torch.int32, device=device)
+            n = k * T
+            x0, res, post, comb = layer_inputs(n, device)
+            x0 = rnd(n, HIDDEN).bfloat16()
+            idx = torch.tensor(
+                [live[r] for r in chosen for _ in range(T)], dtype=torch.int32, device=device
+            )
+            op.launch(x0, res, post, comb, state=state, state_idx=idx)
+            rt.advance_step()
+            torch.cuda.synchronize()
+            words = rt.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1].tolist()
+            if any(words):
+                print(f"rank {rank}: error words {words}", flush=True)
+                return False
+            proj = box(rt, "proj", n * IN_ROWS).view(n, IN_ROWS)
+            x = proj[:, : 3 * P].bfloat16().contiguous()
+            b = proj[:, 3 * P : 3 * P + H].bfloat16().contiguous()
+            a = box(rt, "gates", n * 2 * P).view(n, 2 * P)[:, :P].bfloat16().contiguous()
+            o_mono = (
+                box(rt, "o_in", n * P // 2).view(torch.int32).view(torch.bfloat16)
+            ).view(n, H, D)
+            o_ref = k_step(ref, k, [live[r] for r in chosen], chosen, x, a, b)
+            torch.cuda.synchronize()
+            same_o = torch.equal(o_mono.view(torch.int16), o_ref.view(torch.int16))
+            o_abs.append(o_ref.float().abs().mean().item())
+            counts["mono"] += 1
+            accepted = {r: int(torch.randint(1, 5, (1,), generator=gc)) for r in chosen}
+        else:
+            k = min(len(reqs), int(torch.randint(1, 4, (1,), generator=gc)))
+            pick = torch.randperm(len(reqs), generator=gc)[:k].tolist()
+            chosen = [reqs[i] for i in pick]
+            pad = int(torch.randint(0, 2, (1,), generator=gc))
+            rows = k + pad
+            slots = [live[r] for r in chosen] + [-1] * pad
+            rrs = chosen + [-1] * pad
+            x = rnd(rows * T, 3 * P).bfloat16()
+            a = rnd(rows * T, P).bfloat16()
+            b = rnd(rows * T, H).bfloat16()
+            o_mix = k_step(mix, rows, slots, rrs, x, a, b)
+            o_ref = k_step(ref, rows, slots, rrs, x, a, b)
+            torch.cuda.synchronize()
+            same_o = torch.equal(
+                o_mix[: k * T].view(torch.int16), o_ref[: k * T].view(torch.int16)
+            )
+            counts["sglang"] += 1
+            accepted = {r: int(torch.randint(1, 5, (1,), generator=gc)) for r in chosen}
+        counts["o"] += int(same_o)
+        for r, n in accepted.items():
+            for a_ in (mix, ref):
+                a_["fl"][live[r]] = n
+        same = all(
+            torch.equal(mix[n].view(torch.int16), ref[n].view(torch.int16))
+            for n in ("conv", "rx", "ra", "rb")
+        ) and all(
+            torch.equal(mix[n].view(torch.int32), ref[n].view(torch.int32))
+            for n in ("rec", "rh")
+        )
+        counts["state"] += int(same)
+        if not (same_o and same):
+            diffs = {
+                n: (mix[n].float() - ref[n].float()).abs().max().item()
+                for n in ("conv", "rec", "rx", "ra", "rb", "rh")
+            }
+            print(
+                f"rank {rank} cycle {cyc} ({'mono' if mono else 'sglang'}): o same "
+                f"{same_o}, buffers same {same} {diffs}",
+                flush=True,
+            )
+            ok = False
+    print(
+        f"rank {rank}: fold hand-off over {args.fold_cycles} cycles {counts}; "
+        f"monokernel request-steps by (requests, kept, kept width) {dict(sorted(kinds.items()))}; "
+        f"mean |o| {sum(o_abs) / max(len(o_abs), 1):.3g}; ok {ok}",
+        flush=True,
+    )
+    for rt, _ in mono_rt.values():
+        rt.close()
+    return ok
 
 
 # router weights and biases whose keys tie after bf16 rounding (see tie_router)
@@ -718,12 +1061,49 @@ def check_keys(args, rank, tp, group, device) -> bool:
         return out[1].clone(), sel.view(rows, SEL_STRIDE, 2).clone(), c.idx_cache
 
     base, sel, idx = run(caches.kv_cache.clone())
+    cmp_ok = True
+    if args.compare_select:
+        # the one-CTA pool select on the same inputs: the same tokens and output
+        rt1 = FlashRuntime(replace(key, select_ctas=False), rank, group, device)
+        rt1.set_deadline(args.deadline)
+        op1 = FlashLayerOp(
+            rt1, ffn_weights(rank, tp, device), 0, dsa=dsa_weights(rank, tp, device)
+        )
+        c1 = replace(
+            caches,
+            kv_cache=caches.kv_cache.clone(),
+            idx_cache=caches.idx_cache.clone(),
+            tail_k=caches.tail_k.clone(),
+            tail_g=caches.tail_g.clone(),
+        )
+        out1 = op1.launch(x, res, post, comb, caches=c1, rows=table, page_table=pt)
+        torch.cuda.synchronize()
+        sel1 = rt1.scratch[rt1.sc["tok_sel"] :].view(torch.int32)
+        sel1 = sel1[: 2 * rows * SEL_STRIDE].view(rows, SEL_STRIDE, 2)
+        for r, n in enumerate(key_lens):
+            m = TOPK_TOKENS + n % KPOOL if n // KPOOL > TOPK_POOLS else 0
+            same_sel = torch.equal(sel[r, :m, 0], sel1[r, :m, 0])
+            same_row = torch.equal(base[r], out1[1][r])
+            print(
+                f"rank {rank} row {r} ({n} tokens): slices vs one-CTA select: "
+                f"tokens {same_sel}, output {same_row}",
+                flush=True,
+            )
+            if not same_sel:
+                bad = (sel[r, :m, 0] != sel1[r, :m, 0]).nonzero()[:8].flatten().tolist()
+                print(
+                    f"  first diffs at {bad}: {sel[r, bad, 0].tolist()} vs "
+                    f"{sel1[r, bad, 0].tolist()}",
+                    flush=True,
+                )
+            cmp_ok = cmp_ok and same_sel and same_row
+        rt1.close()
     pool_scores = index_scores(rt, rows, idx, pt)
     # (token, launch tag) pairs; kv_ready holds this launch's tag
     tags = rt.scratch[rt.sc["kv_ready"] :].view(torch.int32)[1 : 2 * rows : 2].clone()
     sel, sel_tags = sel[..., 0], sel[..., 1]
     g = _gen(30, device)
-    ok = True
+    ok = cmp_ok
     for r, n in enumerate(key_lens):
         bound, tail = n // KPOOL, n % KPOOL
         if bound <= TOPK_POOLS:
@@ -827,7 +1207,7 @@ def off_top_pools(ref, ids):
     return missed, worse
 
 
-KINDS = ("ffn", "kda", "dsa", "dense", "embed", "head")
+KINDS = ("ffn", "kda", "dsa", "dense", "embed")
 
 
 def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
@@ -836,11 +1216,7 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
     launches write, and the step's input. An ``embed`` step has ``args.step_rows``
     rows (default: the width)."""
     from sgl_amd_mono.glm53_flash.gfx950.kernel import FlashBuild
-    from sgl_amd_mono.glm53_flash.gfx950.runner import (
-        FlashHeadOp,
-        FlashLayerOp,
-        FlashRuntime,
-    )
+    from sgl_amd_mono.glm53_flash.gfx950.runner import FlashLayerOp, FlashRuntime
 
     kda, dsa = kind in ("kda", "dense", "embed"), kind == "dsa"
     dense = kind in ("dense", "embed")
@@ -858,17 +1234,13 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
         dense=dense,
         dense_shuffled=shuffled and dense,
         tokens=kind == "embed",
-        head=kind == "head",
-        grouped=args.rows >= GROUPED_FROM and not dense and kind != "head",
+        grouped=args.rows >= GROUPED_FROM and not dense,
+        kv_fp8=args.kv_fp8 and dsa,
         stop=False,
     )
     rt = FlashRuntime(key, rank, group, device)
     rt.set_deadline(args.deadline)
     x, res, post, comb = layer_inputs(args.rows, device)
-    if kind == "head":
-        w = head_weights(rank, tp, device)
-        ops = [FlashHeadOp(rt, w, n) for n in range(layers)]
-        return rt, [(op, {}) for op in ops], [], (x, res, post, comb)
     ffn = dense_weights(rank, tp, device, shuffled) if dense else None
     ffn = ffn or ffn_weights(rank, tp, device)
     attn = kda_weights(rank, tp, device) if kda else None
@@ -907,7 +1279,7 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
             lens = [int(v) for v in args.lens.split(",")] if args.lens else list(LENS)
             # the valid rows past the given lengths: SGLang's padding (slot 0)
             lens = lens[:valid] + [0] * (args.rows - min(valid, len(lens)))
-            caches, table, pt = dsa_caches(args.rows, device, lens)
+            caches, table, pt = dsa_caches(args.rows, device, lens, args.kv_fp8)
             # SGLang's page table has the step's rows; the width's pad rows read row 0
             pt = pt[:valid].clone()
             table[valid:, ROW_BT] = 0
@@ -919,10 +1291,10 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
 
 def run_step(kind, launches, ins):
     """One step: the launches in order, each on the previous one's outputs (the FFN
-    and the tail launches each on the step's input)."""
+    launch on the step's input)."""
     h = ins
     for op, kw in launches:
-        if kind in ("ffn", "head"):
+        if kind == "ffn":
             h = op.launch(*ins, **kw)
         else:
             h = op.launch(*h, **kw)
@@ -933,8 +1305,7 @@ def check_replays(args, rank, tp, group, device) -> bool:
     """A step of ``--layers`` launches of one kind on one runtime (each layer its own
     state or caches, inputs chained), captured in a graph after an eager step: from the
     same state, each of ``--replays`` replays gives the eager step's outputs and writes
-    bitwise, with no error word set, and every rank the same output. A step of tails
-    runs them back to back (each tail's logits in the other slot of the last)."""
+    bitwise, with no error word set, and every rank the same output."""
     from sgl_amd_mono.common import guard
 
     rt, launches, held, ins = build(
@@ -1084,54 +1455,6 @@ def check_embed(args, rank, tp, group, device) -> bool:
     return same and writes and tables
 
 
-def check_head(args, rank, tp, group, device) -> bool:
-    """The tail's logits against a torch tail on the same input (the four streams
-    rounded to bf16 as hc_post rounds them, their mean in bf16, the RMSNorm'd rows in
-    bf16, the LM head, bf16 logits) and an f32 tail; ``--launches`` back-to-back tails give the same
-    logits; with the final norm x 1.01 the logits must move well past the launch's
-    own distance (negative control)."""
-    import msgspec
-
-    from sgl_amd_mono.glm53_flash.gfx950.config import EPS
-
-    torch.backends.cuda.matmul.allow_tf32 = False
-    rt, launches, _, ins = build(args, "head", rank, tp, group, device)
-    op, _ = launches[0]
-    x, res, post, comb = ins
-    outs = []
-    for _ in range(args.launches):
-        outs.append(op.launch(*ins).clone())
-        rt.advance_step()
-    torch.cuda.synchronize()
-    repeat = all(torch.equal(outs[0], o) for o in outs)
-    S = x.shape[0]
-    streams = post.reshape(S, -1, 1) * x.float()[:, None] + torch.einsum(
-        "sij,sih->sjh", comb, res.float()
-    )
-
-    def tail(h, bf16):
-        n = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + EPS) * op.w.g_norm.float()
-        shard = (n.bfloat16().float() if bf16 else n) @ op.w.w_head.float().T
-        parts = [torch.empty_like(shard) for _ in range(tp)]
-        dist.all_gather(parts, shard.contiguous())
-        out = torch.cat(parts, -1)
-        return out.bfloat16().float() if bf16 else out
-
-    ref = tail(streams.bfloat16().float().mean(1).bfloat16().float(), True)
-    ref32 = tail(streams.mean(1), False)
-    rel, rel32 = _rel(outs[0], ref), _rel(outs[0], ref32)
-    op.w = msgspec.structs.replace(op.w, g_norm=(op.w.g_norm.float() * 1.01).bfloat16())
-    bad = _rel(op.launch(*ins), ref)
-    torch.cuda.synchronize()
-    caught = bad > 4 * rel
-    print(
-        f"rank {rank}: logits vs torch tail rel {rel:.3e}, vs f32 tail {rel32:.3e}; "
-        f"{args.launches} back-to-back tails equal {repeat}; final norm x1.01: rel "
-        f"{bad:.3e} (caught {caught})",
-        flush=True,
-    )
-    rt.close()
-    return rel < 2e-3 and rel32 < 1e-2 and repeat and caught
 
 
 def _max_diff(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -1187,6 +1510,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
             max_pools=0 if kda else args.max_pools,
             verify=verify,
             grouped=rows >= GROUPED_FROM,
+            kv_fp8=args.kv_fp8 and not kda,
             stop=False,
         )
         rt = FlashRuntime(key, rank, group, device)
@@ -1270,7 +1594,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
 
     lens = [int(v) for v in args.lens.split(",")] if args.lens else list(LENS)
     lens = (lens * R)[:R]
-    caches, _, pt = dsa_caches(R, device, lens)
+    caches, _, pt = dsa_caches(R, device, lens, args.kv_fp8)
     ring = 4 + L
     g = _gen(11, device)
     tails = [
@@ -1331,15 +1655,20 @@ def check_verify(args, rank, tp, group, device) -> bool:
             if diff:
                 print(f"rank {rank}: token {j} output {n} differs by {diff}")
     for name in ("kv_cache", "idx_cache", "tail_k", "tail_g"):
-        same = torch.equal(getattr(vc, name), getattr(dc, name))
+        same = torch.equal(_bits(getattr(vc, name)), _bits(getattr(dc, name)))
         ok &= same
         print(f"rank {rank}: {name} equals the decode launches' {same}")
     print(f"rank {rank}: verify vs {L} decode launches ok {ok}", flush=True)
     return ok
 
 
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    """An E4M3 tensor's bytes (compared as integers), else the tensor."""
+    return t.view(torch.uint8) if t.dtype == torch.float8_e4m3fn else t
+
+
 def _changed_rows(before: torch.Tensor, after: torch.Tensor) -> set:
-    d = (before != after).reshape(before.shape[0], -1).any(1)
+    d = (_bits(before) != _bits(after)).reshape(before.shape[0], -1).any(1)
     return set(d.nonzero().flatten().tolist())
 
 
@@ -1399,9 +1728,13 @@ def main() -> int:
     ap.add_argument("--compare-shuffled", action="store_true")
     ap.add_argument("--check-routing", action="store_true")
     ap.add_argument("--check-keys", action="store_true")
+    ap.add_argument(
+        "--compare-select",
+        action="store_true",
+        help="with --check-keys: the pool select on slices equals the one-CTA one",
+    )
     ap.add_argument("--check-dense", action="store_true")
     ap.add_argument("--check-embed", action="store_true")
-    ap.add_argument("--check-head", action="store_true")
     ap.add_argument("--replays", type=int, default=0, help="graph replays of a step")
     ap.add_argument("--layers", type=int, default=1, help="launches a step (--replays)")
     ap.add_argument("--pad-rows", type=int, default=0, help="trailing pad rows")
@@ -1411,6 +1744,13 @@ def main() -> int:
     )
     ap.add_argument(
         "--writes", action="store_true", help="check the rows a launch writes"
+    )
+    ap.add_argument("--kv-fp8", action="store_true", help="dsa: an E4M3 MLA cache")
+    ap.add_argument("--compare-kv-fp8", action="store_true")
+    ap.add_argument("--fold-cycles", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--fold-widths", default="4", help="with --fold-cycles: the monokernel's widths"
     )
     args = ap.parse_args()
     MAX_LEN = args.max_len
@@ -1422,11 +1762,12 @@ def main() -> int:
     group = dist.new_group(backend="gloo")
     for flag, check in (
         (args.compare_shuffled, compare_shuffled),
+        (args.compare_kv_fp8, compare_kv_fp8),
+        (args.fold_cycles, check_fold),
         (args.check_routing, check_routing),
         (args.check_keys, check_keys),
         (args.check_dense, check_dense),
         (args.check_embed, check_embed),
-        (args.check_head, check_head),
         (args.replays, check_replays),
         (args.verify, check_verify),
     ):

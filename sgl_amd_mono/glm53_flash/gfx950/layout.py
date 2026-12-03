@@ -22,15 +22,34 @@ from .config import (
     TOP_K,
     TOPK_TOKENS,
     V_DIM,
-    VOCAB,
     FlashShard,
 )
 from .tiles import (
     BLOCKS,
     ROUTER_TILE,
     ROW_TILE,
+    THREADS,
     WAVES,
 )
+
+# the pool select's radix digits: a 256-bin histogram a slice a digit
+ISEL_DIGITS = 4
+ISEL_COUNTS = 8
+# rows with at most this many complete pools (100K tokens) select on one CTA: below
+# it the slices' histogram and count exchanges cost more than they split
+ISEL_ONE_POOLS = 25_000
+
+
+def isel_slices(samples: int, max_pools: int) -> tuple[int, int]:
+    """(keys a thread, slices a row) of the pool select: a row's scored pools in
+    slices of THREADS x keys, one CTA a slice, at most 32 slices a row and one task
+    a CTA."""
+    per_row = min(32, BLOCKS // samples)
+    n = max(max_pools, 1)
+    items = max(2, -(-n // (THREADS * per_row)))
+    items += items % 2
+    return items, -(-n // (THREADS * items))
+
 
 # rows of a projection task: one MFMA tile, or one tile a wave when K is 128
 IN_TILE = 16
@@ -38,8 +57,6 @@ FGB_TILE = 16 * WAVES
 O_TILE = 16
 # a dense up/gate task: 16 gate rows and the same 16 up rows, the whole K
 DUG_TILE = 16
-# an LM-head tile: 16 vocabulary rows, the whole K
-HEAD_TILE = 16
 
 # sparse attention: q_a | kv_a (FP8) then wk | weights_proj | kpool gate (bf16)
 QKV_TILE = 16
@@ -170,6 +187,12 @@ def down_prefetch_batch(samples: int) -> int:
     return 9 if samples <= 8 else 3
 
 
+def uv_rows(samples: int) -> bool:
+    """W_UV runs once a head over every row's merged latent (a merge task a (row,
+    head), then a GEMV task a (head, 64 v rows)), not once a row."""
+    return samples >= 8
+
+
 def uv_tiles(samples: int) -> int:
     """V tiles of one (row, head) a uv task covers: two at 8 rows, so a CTA merges
     the head's split partials once."""
@@ -192,7 +215,6 @@ def layout(
     dsa: bool = False,
     max_pools: int = 0,
     dense: bool = False,
-    head: bool = False,
     x_in: bool = False,
     grouped: bool = False,
 ):
@@ -203,29 +225,6 @@ def layout(
 
     pair_bytes = 8
     shard = FlashShard(npes)
-    if head:
-        # the contracted rows (bf16 pairs) and their tiles' sums of squares; every
-        # rank's logits (bf16 pairs, [S, VOCAB]) in the symmetric buffer, in two slots
-        # by launch parity: a peer's next tail never writes the slot a slow rank
-        # still gathers
-        scratch, offset = {}, 0
-        for name, size in (
-            ("hc", samples * HIDDEN // 2 * pair_bytes),
-            ("hss", samples * N_ROW_TILES * pair_bytes),
-        ):
-            scratch[name] = offset
-            offset += _align(size)
-        scratch["_bytes"] = offset
-        logits = _align(samples * VOCAB // 2 * pair_bytes)
-        return scratch, {
-            "logits": 0,
-            "_logits_stride": logits,
-            "attn": 0,
-            "ffn": 0,
-            "_part_stride": 0,
-            "flags": 2 * logits,
-            "_bytes": 2 * logits + FLAG_BYTES,
-        }
     items = []
     if kda or dsa:
         items = [
@@ -258,12 +257,34 @@ def layout(
             ("q_lat", samples * H * KV_LORA // 2 * pair_bytes),
             ("kv_ready", samples * pair_bytes),
             ("iscores", samples * max(max_pools, 1) * pair_bytes),
+            # the select's slice histograms [row][digit][slice][256] and counts
+            (
+                "isel_h",
+                samples
+                * ISEL_DIGITS
+                * isel_slices(samples, max_pools)[1]
+                * 256
+                * pair_bytes,
+            ),
+            (
+                "isel_c",
+                samples * isel_slices(samples, max_pools)[1] * ISEL_COUNTS * pair_bytes,
+            ),
             ("tok_sel", samples * SEL_STRIDE * pair_bytes),
             ("sp_acc", samples * N_SPLIT * H * KV_LORA // 2 * pair_bytes),
             ("sp_m", samples * N_SPLIT * H * pair_bytes),
             ("sp_l", samples * N_SPLIT * H * pair_bytes),
             ("o_in", samples * H * V_DIM // 2 * pair_bytes),
         ]
+        if uv_rows(samples):
+            # each (row, head)'s merged latent (bf16 pairs)
+            items += [("o_lat", samples * H * KV_LORA // 2 * pair_bytes)]
+        if samples > 16:
+            # o as plain bf16 pairs, released by the W_UV tasks' box
+            items += [
+                ("o_plain", samples * H * V_DIM // 2 * 4),
+                ("box_o_dsa", BLOCKS * box_lines(H * (V_DIM // UV_TILE)) * BOX_LINE),
+            ]
     items += [
         ("rnew", samples * HC_MULT * HIDDEN // 2 * pair_bytes),
         ("pmix", samples * N_ROW_TILES * PMIX * pair_bytes),
@@ -323,7 +344,6 @@ def stage_tasks(
     kda: bool = False,
     dsa: bool = False,
     dense: bool = False,
-    head: bool = False,
     grouped: bool = False,
 ):
     """``(stage name, CTA slots)`` pairs in execution order: a stage's first task runs
@@ -333,8 +353,6 @@ def stage_tasks(
     of 8-head tasks (tasks of 16 heads use the first half). The grouped MoE's up/gate
     and down tasks are counted at run time and split over every CTA."""
     shard = FlashShard(npes)
-    if head:
-        return [("hpost", N_ROW_TILES), ("lmhead", BLOCKS), ("gather", BLOCKS)]
     attention = []
     if dsa:
         H = shard.mla_heads
@@ -351,7 +369,11 @@ def stage_tasks(
             ("iscore", samples * 8),
             ("iselect", samples),
             ("split", samples * (H // WAVES) * BASE_SPLITS),
-            ("uv", samples * H * (V_DIM // UV_TILE) // uv_tiles(samples)),
+            *(
+                [("uvm", samples * H), ("uvg", H * (V_DIM // UV_TILE))]
+                if uv_rows(samples)
+                else [("uv", samples * H * (V_DIM // UV_TILE) // uv_tiles(samples))]
+            ),
             ("oproj", HIDDEN // O_TILE),
         ]
     if kda:

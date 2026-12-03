@@ -3,10 +3,9 @@
 layer on its input (layer 0: SGLang's embedding of the step's tokens), on the caches
 as they were, and checks the kernel's outputs against it: the written streams (the
 last layer's contracted), and the state or cache rows the layer writes; a dense
-layer's MLP output also against an f32 MLP on the launch's own FFN input. The tail's
-logits are checked against SGLang's final norm and logits, and against an f32 tail.
-Each value against its ``spec.NUMERICS`` bound. Every check is logged; a miss is
-logged as a violation."""
+layer's MLP output also against an f32 MLP on the launch's own FFN input. Each value
+against its ``spec.NUMERICS`` bound. Every check is logged; a miss is logged as a
+violation."""
 
 from __future__ import annotations
 
@@ -22,6 +21,8 @@ SGLANG_READS = {
     "kernels/ops/layernorm/mhc.py": ("hc_contract",),
     "srt/distributed/parallel_state.py": ("device_group",),
     "srt/layers/attention/hybrid_linear_attn_backend.py": (
+        "state_layer",
+        "replayssm_ring_indices",
         "linear_attn_backend",
         "state_layer_cache",
     ),
@@ -30,16 +31,24 @@ SGLANG_READS = {
         "take_output",
         "set_written",
     ),
-    "srt/layers/logits_processor.py": ("LogitsMetadata", "from_forward_batch"),
-    "srt/layers/layernorm.py": ("variance_epsilon",),
-    "srt/models/glm5_next.py": ("model", "norm", "lm_head"),
+    # a KDA layer's ring index (its state view's layer)
+    "srt/mem_cache/kv/router.py": ("view_layer_id",),
     "srt/mem_cache/memory_pool.py": (
         "conv",
         "temporal",
+        "intermediate_ssm",
+        "intermediate_conv_window",
         "get_key_buffer",
         "get_index_k_with_scale_buffer",
         "get_compress_tail_buffers",
     ),
+    "srt/layers/attention/linear/kda_fold_state.py": (
+        "ring_x",
+        "ring_a",
+        "ring_b",
+        "ring_half",
+    ),
+    "srt/layers/attention/linear/kda_backend.py": ("kda_fold",),
     "srt/model_executor/forward_batch_info.py": ("out_cache_loc", "req_pool_indices"),
     "srt/model_executor/forward_context.py": (
         "get_attn_backend",
@@ -88,15 +97,40 @@ def _outputs(name: str, a: torch.Tensor, b: torch.Tensor) -> dict[str, dict]:
     return {"index": _metrics(_index_keys(a), _index_keys(b))}
 
 
-def _regions(L, forward_batch, S: int, state_idx) -> dict:
-    """The cache entries the layer writes this step: name -> (tensor, index)."""
+def _regions(L, forward_batch, S: int, state_idx, verify: int = 1) -> dict:
+    """The cache entries the layer writes this step: name -> (tensor, index). A KDA
+    verify step writes its requests' per-draft-row states (SGLang's intermediate
+    caches, request r at row r), not the states."""
     from sglang.srt.model_executor.forward_context import (
         get_attn_backend,
         get_token_to_kv_pool,
     )
 
     if L.kda:
-        cache = get_attn_backend().linear_attn_backend.state_layer_cache(L.i)
+        kda = get_attn_backend().linear_attn_backend
+        cache = kda.state_layer_cache(L.i)
+        fs = getattr(kda, "kda_fold", None)
+        if verify > 1 and fs is not None:
+            # fold-in-verify: the folded state and conv window by slot, and the
+            # step's ring rows (the verify's raw inputs) by request
+            sel = state_idx[state_idx > 0].long().unique()
+            i = kda.state_layer(L.i).view_layer_id
+            rr = kda.forward_metadata.replayssm_ring_indices[: S // verify].long()
+            rr = rr[rr >= 0]
+            return {
+                "conv": (cache.conv[0], sel),
+                "state": (cache.temporal, sel),
+                "ring_x": (fs.ring_x[i], rr),
+                "ring_a": (fs.ring_a[i], rr),
+                "ring_b": (fs.ring_b[i], rr),
+                "ring_half": (fs.ring_half[i], rr),
+            }
+        if verify > 1:
+            req = torch.arange(S // verify, device=state_idx.device)
+            return {
+                "conv": (cache.intermediate_conv_window[0], req),
+                "state": (cache.intermediate_ssm, req),
+            }
         sel = state_idx[state_idx > 0].long()
         return {"conv": (cache.conv[0], sel), "state": (cache.temporal, sel)}
     pool = get_token_to_kv_pool()
@@ -105,7 +139,9 @@ def _regions(L, forward_batch, S: int, state_idx) -> dict:
     slots = loc[valid].long()
     kv = pool.get_key_buffer(L.i)
     tail_k, tail_g = pool.get_compress_tail_buffers(L.i)
-    req = forward_batch.req_pool_indices[:S][valid].long()
+    # a verify step's request rows are its requests' (one a request), the rows' each
+    req = forward_batch.req_pool_indices[: S // verify].repeat_interleave(verify)
+    req = req[valid].long()
     return {
         "kv": (kv.view(kv.shape[0], -1), slots),
         "index": (
@@ -117,7 +153,9 @@ def _regions(L, forward_batch, S: int, state_idx) -> dict:
     }
 
 
-def reference(L, positions, hidden_in, forward_batch, S: int, state_idx) -> dict:
+def reference(
+    L, positions, hidden_in, forward_batch, S: int, state_idx, verify: int = 1
+) -> dict:
     """The normal layer's outputs on ``hidden_in`` (the written streams, or layer 0's
     embedded tokens); the caches are restored after."""
     from sglang.srt.layers.layer_boundary.residual.batch import (
@@ -127,7 +165,7 @@ def reference(L, positions, hidden_in, forward_batch, S: int, state_idx) -> dict
     )
     from sglang.srt.utils.common import BumpAllocator
 
-    regions = _regions(L, forward_batch, S, state_idx)
+    regions = _regions(L, forward_batch, S, state_idx, verify)
     saved = {name: t[idx].clone() for name, (t, idx) in regions.items()}
     if L.i == 0:
         start(forward_batch)
@@ -214,10 +252,19 @@ def dense_mlp_fp32(L, W: int, S: int) -> torch.Tensor:
 
 # the outputs each kind's check reports (``<kind>.<output>.<metric>``)
 REPORTED = {
-    "kda": ("streams", "conv", "state"),
-    "dense": ("streams", "conv", "state", "x_vs_fp32", "mlp_in"),
+    "kda": ("streams", "conv", "state", "ring_x", "ring_a", "ring_b", "ring_half"),
+    "dense": (
+        "streams",
+        "conv",
+        "state",
+        "ring_x",
+        "ring_a",
+        "ring_b",
+        "ring_half",
+        "x_vs_fp32",
+        "mlp_in",
+    ),
     "dsa": ("streams", "kv", "index", "tail_k", "tail_g"),
-    "head": ("logits", "logits_vs_fp32"),
 }
 METRICS = ("cosine", "rel", "max_abs")
 
@@ -259,6 +306,7 @@ def compare(
     forward_batch,
     S: int,
     state_idx,
+    verify: int = 1,
 ) -> None:
     from sglang.srt.runtime_context import get_parallel
 
@@ -266,7 +314,7 @@ def compare(
     if get_parallel().tp_rank != 0:
         return
     outputs = _outputs("streams", streams, ref["streams"])
-    for name, (t, idx) in _regions(L, forward_batch, S, state_idx).items():
+    for name, (t, idx) in _regions(L, forward_batch, S, state_idx, verify).items():
         outputs.update(_outputs(name, t[idx], ref[name]))
     if x32 is not None:
         outputs["x_vs_fp32"] = _metrics(out[0][:S], x32)
@@ -283,56 +331,3 @@ def compare(
         values,
     )
 
-
-def tail_fp32(owed, g_norm, eps: float, w_head) -> torch.Tensor:
-    """The tail in f32 on the last layer's owed (x, residual, post, comb): the four
-    streams (post_j x + sum_i comb_ij R_i), their mean, RMSNorm and the logits of
-    this rank's LM-head rows."""
-    s = owed.x.shape[0]
-    x, r, post, comb = (
-        t.float() for t in (owed.x, owed.residual, owed.post, owed.comb)
-    )
-    streams = post.reshape(s, -1, 1) * x[:, None] + torch.einsum(
-        "sij,sih->sjh", comb, r
-    )
-    h = streams.mean(1)
-    h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps) * g_norm.float()
-    tf32 = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
-        return h @ w_head.float().T
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = tf32
-
-
-def tail(lm, own_get_logits, owed, logits, forward_batch, S: int) -> None:
-    """The tail's logits against SGLang's final norm and logits on the last layer's
-    contracted output, and against an f32 tail: per row, the launch's distance to it
-    in excess of SGLang's, relative to SGLang's (collective)."""
-    from sglang.srt.layers.logits_processor import LogitsMetadata
-    from sglang.srt.runtime_context import get_parallel
-
-    from sgl_amd_mono.glm53_flash.spec import normed_rows
-
-    p = get_parallel()
-    normed = normed_rows(lm, owed, S)
-    owed = type(owed)(*(t[:S] for t in (owed.x, owed.residual, owed.post, owed.comb)))
-    meta = LogitsMetadata.from_forward_batch(forward_batch)
-    ref = own_get_logits(normed, lm.lm_head, meta).float()
-    norm = lm.model.norm
-    shard = tail_fp32(owed, norm.weight, norm.variance_epsilon, lm.lm_head.weight)
-    parts = [torch.empty_like(shard) for _ in range(p.tp_size)]
-    torch.distributed.all_gather(parts, shard, group=p.tp_group.device_group)
-    f32 = torch.cat(parts, -1)
-    if p.tp_rank != 0:
-        return
-    got = logits[:S].float()
-    values = {f"head.logits.{k}": v for k, v in _metrics(got, ref).items()}
-    nf = f32.norm(dim=-1)
-    eg, es = (got - f32).norm(dim=-1) / nf, (ref - f32).norm(dim=-1) / nf
-    ratio = eg / es.clamp_min(torch.finfo(torch.float32).tiny)
-    finite = bool(torch.isfinite(got).all())
-    values["head.logits_vs_fp32.rel"] = (
-        ratio.max().item() - 1 if finite else float("inf")
-    )
-    _report(f"tail ({S} rows)", values)

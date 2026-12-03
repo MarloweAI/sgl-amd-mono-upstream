@@ -6,11 +6,9 @@ Every layer is one launch for the whole decoder layer (``gfx950/kernel.py``); th
 dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. Layer 0 takes the
 step's tokens (SGLang's embedding is not run) and writes the step's tables. Between
 layers the forward hands on ``_Owed`` (x, residual, post, comb): the kernel owes
-each layer's FFN post to the next layer's seam. After the last layer the tail launch
-runs the owed post, the stream mean, the final norm, the LM head and the logits'
-all-gather; SGLang's final norm is not run, and its logits processor returns the
-tail's logits (``_get_logits``) and stores the final norm's rows only when the step
-captures hidden states.
+each layer's FFN post to the next layer's seam. After the last layer SGLang's
+hc_post, stream mean and final norm run on the owed output, and the logits processor
+takes their rows as on SGLang's path.
 
 A KDA pad row (state index not positive) keeps every state; a sparse-attention pad
 row (SGLang's padding slot 0) writes no cache. After each KDA launch the forward runs
@@ -57,15 +55,16 @@ from sgl_amd_mono.glm53_flash import (
 
 # kernel widths; a step of fewer rows runs at the next width, the rest pad rows
 # (12: two MTP5 or three MTP3 requests)
-WIDTHS = (2, 4, 8, 12, 16)
+WIDTHS = (2, 4, 8, 12, 16, 24, 32)
 # above this width the MoE runs expert-major (``FlashBuild.grouped``)
 GROUPED_FROM = 9
-ROWS = tuple(range(1, max(WIDTHS) + 1))
 TP_SIZES = (2, 4, 8)
-# the rows a step runs on the kernels at most at this TP size: at TP2 a sparse-
-# attention launch of 8 rows does not fit the LDS, so wider steps run the model's
-# forward
-TP_MAX_ROWS = {2: 4}
+# the rows a step runs on the kernels at most (every TP size); wider steps run the
+# model's forward
+MAX_ROWS = 12
+# the step rows SGLang routes: its graphs' rows up to MAX_ROWS that are whole
+# requests, so the build makes only the widths those rows run at
+ROWS = tuple(range(1, MAX_ROWS + 1))
 # SGLang's DSA cache: 256-token KV pages (an index page holds 64 kpool pools)
 PAGE_SIZE = 256
 
@@ -78,6 +77,7 @@ def _width(rows: int) -> int:
 SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "page_size",
+        "kv_cache_dtype",
         "enable_linear_replayssm",
         "enable_linear_replayssm_spec",
         "speculative_algorithm",
@@ -109,6 +109,8 @@ SGLANG_READS = {
     "srt/layers/attention/dsa/utils.py": ("aiter_can_use_preshuffle_paged_mqa",),
     "srt/layers/attention/dsa_backend.py": ("forward_metadata", "real_page_table"),
     "srt/layers/attention/hybrid_linear_attn_backend.py": (
+        "replayssm_ring_indices",
+        "state_layer",
         "full_attn_backend",
         "linear_attn_backend",
         "_track_mamba_state_decode",
@@ -121,23 +123,26 @@ SGLANG_READS = {
     ),
     "srt/layers/attention/mamba/mamba2_metadata.py": ("mamba_cache_indices",),
     # fused accept: the verify kernel seeds from the accepted step, not the state
-    "srt/layers/attention/linear/kda_backend.py": ("accept_lens_pool",),
+    "srt/layers/attention/linear/kda_backend.py": (
+        "accept_lens_pool",
+        # fold-in-verify (--enable-kda-fold-verify): its buffers, the layers the
+        # track fold reads, and a layer's ring index
+        "kda_fold",
+        "kda_fold_layers",
+    ),
+    "srt/layers/attention/linear/kda_fold_state.py": (
+        "ring_x",
+        "ring_a",
+        "ring_b",
+        "ring_half",
+        "fold_len",
+        "layers",
+    ),
     "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
     "srt/layers/layer_boundary/adapters/attention.py": ("maybe_input_scattered",),
     "srt/layers/layer_boundary/residual/batch.py": ("start", "clear"),
-    # the logits, replaced on a routed step by the tail's
-    "srt/layers/logits_processor.py": (
-        "_get_logits",
-        "_get_logits(hidden_states)",
-        "_get_logits(lm_head)",
-        "_get_logits(logits_metadata)",
-        "do_tensor_parallel_all_gather",
-        "do_tensor_parallel_all_gather_dp_attn",
-        "use_attn_tp_group",
-        "use_fp32_lm_head",
-        "logit_scale",
-        "final_logit_softcapping",
-    ),
+    # a KDA layer's ring index (its state view's layer)
+    "srt/mem_cache/kv/router.py": ("view_layer_id",),
     "srt/mem_cache/memory_pool.py": (
         "conv",
         "temporal",
@@ -150,11 +155,6 @@ SGLANG_READS = {
     "srt/model_executor/forward_batch_info.py": (
         "out_cache_loc",
         "req_pool_indices",
-        "capture_hidden_mode",
-    ),
-    # ForwardMode and CaptureHiddenMode, in forward_batch_info.py before forward_mode.py
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
-        "need_capture",
     ),
     "srt/model_executor/forward_context.py": (
         "get_attn_backend",
@@ -191,6 +191,8 @@ SGLANG_READS = {
     "srt/arg_groups/speculative_hook.py": ('"EAGLE"', '"NEXTN"'),
     "srt/runtime_context.py": (
         "get_device",
+        "get_exec",
+        "get_model",
         "get_parallel",
         "get_spec",
         "process_model_config",
@@ -229,15 +231,6 @@ NUMERICS = Numerics(
         # the launch's FFN input against the input of SGLang's MLP (serving max
         # 6.2e-3 at TP2 and TP4)
         "dense.mlp_in.rel": 2e-2,
-        # the tail's logits (f32 of bf16, as SGLang's LM head and all-gather leave
-        # them): in one row of a few the two bf16 roundings part (median 3e-5, max
-        # 5.8e-4 over 270 inputs; launch and SGLang equally far from an f32 tail)
-        "head.logits.rel": 1.8e-3,
-        # the bound that catches errors in the tail: against an f32 tail on the same
-        # input (hc_post, the stream mean, RMSNorm and the LM head in f32), each row's
-        # distance in excess of SGLang's, relative to SGLang's (median 1.7e-5, max
-        # 1.95e-2 over 270 inputs)
-        "head.logits_vs_fp32.rel": 0.06,
     },
 )
 
@@ -325,36 +318,16 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         dense_weights,
         embed_weights,
         experts_reason,
-        head_weights,
     )
 
     tp = get_parallel().tp_size
     reasons = []
     if model.is_mrope_enabled:
         reasons.append("multimodal rotary positions: the kernels take one per row")
-    lp = model.logits_processor
-    if (
-        not lp.do_tensor_parallel_all_gather
-        or lp.do_tensor_parallel_all_gather_dp_attn
-        or lp.use_attn_tp_group
-    ):
-        reasons.append(
-            "the tail all-gathers the logits over the TP group, as the logits "
-            "processor does without DP attention or a DP LM head"
-        )
-    if lp.use_fp32_lm_head:
-        reasons.append("the tail runs the LM head in bf16, not f32")
-    for name, value in (
-        ("logit_scale", lp.logit_scale),
-        ("final_logit_softcapping", lp.final_logit_softcapping),
-    ):
-        if value:
-            reasons.append(f"the tail does not apply the logits processor's {name}")
-    for name, weights in (("LM head", head_weights), ("embedding", embed_weights)):
-        try:
-            weights(model, tp)
-        except ValueError as e:
-            reasons.append(f"{name}: {e}")
+    try:
+        embed_weights(model, tp)
+    except ValueError as e:
+        reasons.append(f"embedding: {e}")
     for i in _covered_layers(hf_config):
         layer = model.model.layers[i]
         if _dense(hf_config, i):
@@ -427,19 +400,20 @@ class _Layer:
 
 
 class _Built:
-    """One rank's monokernels: the runtimes per (width, kind), each layer's ops, the
-    tail's ops, and the forward."""
+    """One rank's monokernels: the runtimes per (width, kind), each layer's ops, and
+    the forward."""
 
     def __init__(
         self,
         lm,
         layers: dict,
         runtimes: dict,
-        heads: dict,
         tp: int,
         device,
         verify: int = 1,
         max_position: int = 0,
+        kv_fp8: bool = False,
+        fold: bool = False,
     ):
         from sgl_amd_mono.glm53_flash.gfx950.config import (
             HC_MULT,
@@ -451,18 +425,22 @@ class _Built:
         )
 
         self.lm, self.model = lm, lm.model
-        self._layers, self.runtimes, self.heads = layers, runtimes, heads
+        self._layers, self.runtimes = layers, runtimes
         self.last = max(layers)
-        self.max_rows = TP_MAX_ROWS.get(tp, max(WIDTHS))
         # a step's rows a request: the verify step's draft tokens with MTP, else 1
         self.verify, self.max_position = verify, max_position
-        # the launch checks run SGLang's decode layer: decode steps only
-        self.check_layers = (
-            os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and verify == 1
-        )
+        # the MLA latent cache's dtype the sparse-attention launches were built for
+        self.kv_fp8 = kv_fp8
+        # fold-in-verify KDA: a verify step's ring row a request, in one
+        # address-stable buffer every layer's fold table names
+        self.fold = fold
+        n = _width(MAX_ROWS)
+        self.ring_rows = torch.full((n,), -1, dtype=torch.int32, device=device)
+        # the launch checks run SGLang's layer on the launch's input: a decode step,
+        # or a verify step (its KDA layers' per-draft-row states)
+        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
         # layer 0's input besides its tokens: every stream a copy of the embedding row
         # (x = the row, post 1, comb 0, residual 0)
-        n = max(WIDTHS)
         self.zero_x = torch.zeros(n, HIDDEN, dtype=torch.bfloat16, device=device)
         self.zero_res = torch.zeros(
             n, HC_MULT, HIDDEN, dtype=torch.bfloat16, device=device
@@ -484,19 +462,6 @@ class _Built:
         self.verify_in = {
             w: torch.zeros(2, w, dtype=torch.int64, device=device) for w, _ in runtimes
         }
-        # the logits processor returns the tail's logits on a routed step
-        lp = lm.logits_processor
-        self._own_logits, self._logits = lp._get_logits, None
-        lp._get_logits = self._get_logits
-
-    def _get_logits(self, hidden_states, lm_head, logits_metadata, *args, **kwargs):
-        """The logits processor's logits: the tail's on a routed step (f32 [rows,
-        vocab], as SGLang's LM head and all-gather leave them), else its own."""
-        if self._logits is None:
-            return self._own_logits(
-                hidden_states, lm_head, logits_metadata, *args, **kwargs
-            )
-        return self._logits[: hidden_states.shape[0]]
 
     def forward(
         self,
@@ -510,58 +475,34 @@ class _Built:
         """``Glm5NextForConditionalGeneration.forward`` for a routed decode or MTP
         verify step (a verify step's rows are its requests' draft chains)."""
         lm = self.lm
-        if (
-            plan.key.rows > self.max_rows
-            or plan.key.tokens_per_request != self.verify
-            or input_embeds is not None
-        ):
+        if plan.key.tokens_per_request != self.verify or input_embeds is not None:
             return type(lm).forward(
                 lm, input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
             )
         from sglang.srt.layers.layer_boundary import get_attn_tp_context
 
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
-            owed, self._logits = self._backbone(
-                plan, input_ids, positions, forward_batch
-            )
-        S = plan.key.rows
-        # the logits processor stores its hidden states only when the step captures
-        # them (fixed per decode graph): then the final norm's rows, else any rows
-        mode = forward_batch.capture_hidden_mode
-        if mode is not None and mode.need_capture():
-            hidden = normed_rows(lm, owed, S)
-        else:
-            hidden = owed.x[:S]
-        try:
-            return lm.logits_processor(
-                input_ids, hidden, lm.lm_head, forward_batch, None
-            )
-        finally:
-            self._logits = None
+            owed = self._backbone(plan, input_ids, positions, forward_batch)
+        hidden = normed_rows(lm, owed, plan.key.rows)
+        return lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, None)
 
     def _backbone(self, plan, input_ids, positions, forward_batch):
         """``Glm5NextModel.forward`` with every layer a launch, layer 0 from the
-        tokens, then the tail: the last layer's ``_Owed`` and the gathered logits."""
+        tokens: the last layer's ``_Owed``."""
         from sglang.srt.layers.layer_boundary.residual.batch import clear, start
 
-        from sgl_amd_mono.glm53_flash import check
-
         start(forward_batch)
-        S = plan.key.rows
-        W = _width(S)
+        W = _width(plan.key.rows)
         owed = None
         for i in sorted(self._layers):
             owed = self._layer(
                 self._layers[i], plan, input_ids, positions, owed, forward_batch
             )
-        logits = self.heads[W].launch(owed.x, owed.residual, owed.post, owed.comb)
-        if self.check_layers and not torch.cuda.is_current_stream_capturing():
-            check.tail(self.lm, self._own_logits, owed, logits, forward_batch, S)
         for (w, _), rt in self.runtimes.items():
             if w == W:
                 rt.advance_step()
         clear(forward_batch)
-        return owed, logits
+        return owed
 
     def _layer(self, L: _Layer, plan, input_ids, positions, owed, forward_batch):
         """Layer 0 from the step's tokens, or the previous launch's ``_Owed``; returns
@@ -590,6 +531,13 @@ class _Built:
             )
             rpi = forward_batch.req_pool_indices[: S // V]
             pos = positions[:S]
+            if V > 1 and self.fold:
+                ring = backend.linear_attn_backend.forward_metadata.replayssm_ring_indices
+                if ring is None:
+                    raise RuntimeError(
+                        "GLM-5.3-Flash monokernel: a fold-in-verify step without ring rows"
+                    )
+                self.ring_rows[: S // V].copy_(ring[: S // V])
             if V > 1:
                 if backend.linear_attn_backend.accept_lens_pool is not None:
                     raise RuntimeError(
@@ -626,9 +574,9 @@ class _Built:
             streams = _written(L.module, *(t[:S] for t in ins)) if checking else None
         if checking:
             hidden = self.model.embed_tokens(input_ids[:S]) if L.i == 0 else streams
-            ref = check.reference(L, positions, hidden, forward_batch, S, idx[:S])
+            ref = check.reference(L, positions, hidden, forward_batch, S, idx[:S], V)
         if L.kda:
-            self._bind_kda(L, backend.linear_attn_backend, V)
+            self._bind_kda(L, backend.linear_attn_backend, V, self.ring_rows, self.fold)
             out = op.launch(*ins, state=L.state, state_idx=idx, step=step)
             # a verify step's states are committed after it, with their radix copy
             if V == 1:
@@ -636,28 +584,32 @@ class _Built:
                     forward_batch, L.state.conv_state, L.state.rec_state, slots, L.i
                 )
         else:
-            self._bind_dsa(L, V)
+            self._bind_dsa(L, V, self.kv_fp8)
             rows, page_table = plan.state["dsa_rows"]
             out = op.launch(*ins, caches=L.caches, rows=rows, page_table=page_table)
         if checking:
             written = _written(L.module, *(t[:S] for t in out))
             if L.i == self.last:
                 written = check.contract(written)
-            check.compare(L, ref, written, out, positions, forward_batch, S, idx[:S])
+            check.compare(
+                L, ref, written, out, positions, forward_batch, S, idx[:S], V
+            )
         return _Owed(*out)
 
     @staticmethod
-    def _bind_kda(L: _Layer, kda, verify: int) -> None:
+    def _bind_kda(L: _Layer, kda, verify: int, ring_rows, fold: bool) -> None:
         """The layer's KDA state, and with MTP (``verify`` rows a request) its
-        verify scratch."""
+        verify scratch, or with fold-in-verify its ring and kept counts (and the
+        layer, for SGLang's track fold, as its own verify registers it)."""
         from sgl_amd_mono.glm53_flash.gfx950.runner import (
+            FlashKdaFold,
             FlashKdaState,
         )
 
         cache = kda.state_layer_cache(L.i)
         conv, rec = cache.conv[0], cache.temporal
         ir = ic = None
-        if verify > 1:
+        if verify > 1 and not fold:
             ir, ic = cache.intermediate_ssm, cache.intermediate_conv_window[0]
         bound = (conv, rec, ir, ic)
         if L.state is not None and all(
@@ -690,7 +642,7 @@ class _Built:
                 f"{rec.dtype} {tuple(rec.shape)} {rec.stride()}; needs bf16 "
                 f"[slots, 3, {P3}] and f32 [slots, {H}, {D}, {D}]"
             )
-        if verify > 1 and not (
+        if verify > 1 and not fold and not (
             ir is not None
             and ir.dtype == torch.float32
             and tuple(ir.shape[1:]) == (verify, H, D, D)
@@ -706,12 +658,27 @@ class _Built:
                 f"[rows, {verify}, {H}, {D}, {D}] and dense bf16 "
                 f"[rows, {verify}, 3, {P3}]"
             )
+        fold_tab = None
+        if verify > 1 and fold:
+            fs = kda.kda_fold
+            i = kda.state_layer(L.i).view_layer_id
+            fold_tab = FlashKdaFold.make(
+                fs.ring_x[i],
+                fs.ring_a[i],
+                fs.ring_b[i],
+                fs.ring_half[i],
+                fs.fold_len,
+                ring_rows,
+            )
+            # SGLang's readers outside verify (track fold, flush before a retraction
+            # backup or a no-buffer checkpoint) fold every layer a verify registered
+            kda.kda_fold_layers[i] = fs.layers[i] = (L.module.self_attn.attn, cache)
         L.state = FlashKdaState(
-            conv_state=conv, rec_state=rec, inter_rec=ir, inter_conv=ic
+            conv_state=conv, rec_state=rec, inter_rec=ir, inter_conv=ic, fold=fold_tab
         )
 
     @staticmethod
-    def _bind_dsa(L: _Layer, verify: int) -> None:
+    def _bind_dsa(L: _Layer, verify: int, kv_fp8: bool) -> None:
         from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
         from sgl_amd_mono.glm53_flash.gfx950.runner import (
@@ -738,10 +705,11 @@ class _Built:
         ):
             return
         reasons = []
-        if kv.dtype != torch.bfloat16 or kv.shape[1] < 512 or kv.stride(1) != 1:
+        kv_dtype = torch.float8_e4m3fn if kv_fp8 else torch.bfloat16
+        if kv.dtype != kv_dtype or kv.shape[1] < 512 or kv.stride(1) != 1:
             reasons.append(
-                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, needs bf16 "
-                "[slots, >= 512] with unit stride"
+                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, needs "
+                f"{kv_dtype} [slots, >= 512] with unit stride"
             )
         if (
             idx.dtype != torch.uint8
@@ -788,7 +756,13 @@ def _deadline(key, deadline_s: float, longest_s: int) -> float:
 
 
 def _build(model, hf_config, ctx) -> _Built:
-    from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_model,
+        get_parallel,
+        get_spec,
+        process_model_config,
+    )
 
     from sgl_amd_mono.common import guard
     from sgl_amd_mono.glm53_flash.gfx950.config import (
@@ -802,7 +776,6 @@ def _build(model, hf_config, ctx) -> _Built:
         POOLS_PER_TASK,
     )
     from sgl_amd_mono.glm53_flash.gfx950.runner import (
-        FlashHeadOp,
         FlashLayerOp,
         FlashRuntime,
     )
@@ -810,7 +783,6 @@ def _build(model, hf_config, ctx) -> _Built:
         dense_weights,
         dsa_weights,
         embed_weights,
-        head_weights,
         kda_weights,
         layer_weights,
     )
@@ -834,7 +806,7 @@ def _build(model, hf_config, ctx) -> _Built:
             attn = dsa_weights(module, i, tp, copies)
         layers[i] = _Layer(i, module, kind, attn)
         weights[i] = (ffn, attn)
-    embedding, head = embed_weights(model, tp), head_weights(model, tp)
+    embedding = embed_weights(model, tp)
     dsa_formats = {
         (weights[i][1].fp8, weights[i][1].shuffled)
         for i in layers
@@ -875,14 +847,15 @@ def _build(model, hf_config, ctx) -> _Built:
         if sp.speculative_algorithm is not None
         else 1
     )
-    runtimes, heads = {}, {}
-    cap = TP_MAX_ROWS.get(tp, max(WIDTHS))
-    widths = sorted({_width(r) for r in ctx.widths if r <= cap})
-    if not widths:
-        raise ValueError(
-            f"GLM-5.3-Flash monokernel: TP{tp} runs at most {cap} rows on the kernels, "
-            f"and this server's decode graphs route {sorted(ctx.widths)}"
-        )
+    # the MLA latent cache: bf16, or SGLang's raw E4M3 rows (no scale)
+    kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
+    # the KDA verify contract: SGLang's fold-in-verify when the server runs with
+    # --enable-kda-fold-verify, else the committed state and per-draft snapshots
+    fold = verify > 1 and bool(
+        getattr(get_exec().mamba, "enable_kda_fold_verify", False)
+    )
+    runtimes = {}
+    widths = sorted({_width(r) for r in ctx.widths})
 
     def runtime(key):
         rt = FlashRuntime(key, rank, p.tp_group.cpu_group, device)
@@ -916,6 +889,8 @@ def _build(model, hf_config, ctx) -> _Built:
                 tokens=kind == "embed",
                 verify=verify,
                 grouped=w >= GROUPED_FROM and kind not in ("dense", "embed"),
+                kv_fp8=kv_fp8 and kind == "dsa",
+                fold=fold and kind != "dsa",
                 fault_site=fault_site,
                 fault_after=fault_after,
             )
@@ -930,17 +905,6 @@ def _build(model, hf_config, ctx) -> _Built:
                     dsa=attn if kind == "dsa" else None,
                     embedding=embedding if kind == "embed" else None,
                 )
-        key = FlashBuild(
-            rows=w,
-            tp=tp,
-            launches_per_step=1,
-            inter=inter,
-            head=True,
-            fault_site=fault_site,
-            fault_after=fault_after,
-        )
-        runtimes[w, "head"] = rt = runtime(key)
-        heads[w] = FlashHeadOp(rt, head)
     # Every rank builds every width. FlyDSL's disk cache hands a rank the kernels
     # another rank built (a lock per kernel), so each rank starts at its own share.
     start = len(widths) * rank // tp
@@ -948,7 +912,17 @@ def _build(model, hf_config, ctx) -> _Built:
         for (rw, _), rt in runtimes.items():
             if rw == w:
                 rt.precompile()
-    return _Built(model, layers, runtimes, heads, tp, device, verify, context_len - 1)
+    return _Built(
+        model,
+        layers,
+        runtimes,
+        tp,
+        device,
+        verify,
+        context_len - 1,
+        kv_fp8,
+        fold,
+    )
 
 
 SPEC = MonoSpec(
@@ -963,7 +937,8 @@ SPEC = MonoSpec(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),
         server_args={
-            "kv_cache_dtype": frozenset({"auto", "bfloat16"}),
+            # bf16, or E4M3 latent rows (the index cache is FP8 either way)
+            "kv_cache_dtype": frozenset({"auto", "bfloat16", "fp8_e4m3"}),
             "moe_runner_backend": frozenset({"auto", "aiter"}),
             # the launch updates the KDA state in place; ReplaySSM defers it to a ring
             "enable_linear_replayssm": frozenset({False}),

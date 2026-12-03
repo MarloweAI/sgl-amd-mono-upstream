@@ -61,6 +61,7 @@ from sgl_amd_mono.common.ops import (
     popcount,
     read_lane_i32,
 )
+from sgl_amd_mono.common.ops import clock as _clock
 from sgl_amd_mono.common.ops import rsrc as _rsrc
 from sgl_amd_mono.common.ops import uniform as _uniform
 from sgl_amd_mono.common.ops import uniform_f32 as _uniform_f32
@@ -105,7 +106,6 @@ from .config import (
     TOPK_POOLS,
     TOPK_TOKENS,
     V_DIM,
-    VOCAB,
     FlashShard,
 )
 from .layout import (
@@ -116,8 +116,10 @@ from .layout import (
     DUG_TILE,
     FGB_TILE,
     GROUPED_SUM_TILE,
-    HEAD_TILE,
     IN_TILE,
+    ISEL_COUNTS,
+    ISEL_DIGITS,
+    ISEL_ONE_POOLS,
     N_MIX,
     N_QKV,
     N_QKV_FP8,
@@ -148,10 +150,12 @@ from .layout import (
     down_prefetch_batch,
     down_x_words,
     grouped_units_max,
+    isel_slices,
     layout,
     sample_wave_batches,
     stage_tasks,
     ug_tasks,
+    uv_rows,
     uv_tiles,
 )
 from .tiles import (
@@ -272,8 +276,6 @@ class FlashBuild(msgspec.Struct, frozen=True):
     # down in AITER's (16, 16) preshuffled layout with dense_shuffled
     dense: bool = False
     dense_shuffled: bool = False
-    # the model's tail instead of a layer
-    head: bool = False
     # with kda: the step's first launch, from the step's tokens
     tokens: bool = False
     # an MTP verify step's rows a request (its draft chain; 1: decode): request r
@@ -281,9 +283,28 @@ class FlashBuild(msgspec.Struct, frozen=True):
     verify: int = 1
     # False: a failed wait keeps the launch running and leaves its error words (tests)
     stop: bool = True
-    # the expert-major MoE (not with dense or head): a task an expert's 16 picks, up
+    # the expert-major MoE (not with dense): a task an expert's 16 picks, up
     # to 64 rows
     grouped: bool = False
+    # with dsa: a row's pool select on a CTA a slice of its pools (``isel_slices``)
+    # past ISEL_ONE_POOLS pools, else on one CTA; both select the same pools in the
+    # same order
+    select_ctas: bool = True
+    # profiling builds only: each CTA stamps the 100 MHz clock as it leaves each stage
+    # (scratch ``prof``: [BLOCKS, PROF_MARKS] int64; names in ``SC["_prof_marks"]``)
+    prof: bool = False
+    # with dsa: the MLA latent cache holds E4M3 bytes (SGLang's raw FP8 layout, no
+    # scale): a row is written as its bf16 normed values cast to E4M3, and read
+    # back exactly into the bf16 key tile
+    kv_fp8: bool = False
+    # with kda and verify: the verify on SGLang's fold-in-verify contract
+    # (--enable-kda-fold-verify): the kept tokens of a request's ring are folded
+    # into its state, this step's raw inputs stored in the ring; no snapshots.
+    # The launch's inter_rec argument is then the layer's fold table (``KdaFold``)
+    fold: bool = False
+    # tests only: with fold, the KDA output reaches o_proj as is (no gated RMSNorm),
+    # so a check reads the verify's output o from the o_proj input
+    kda_raw_o: bool = False
 
 
 def build_flash_kernel(key: FlashBuild):
@@ -297,34 +318,37 @@ def build_flash_kernel(key: FlashBuild):
     tensors, so it may be fused into them or stored apart.
 
     With ``dense`` (and ``kda``) the FFN is the dense FP8 SwiGLU MLP of layers 0-2.
-    With ``head`` the launch is the model's tail: the owed mHC post, the stream mean,
-    the final RMSNorm (``g_norm``), this rank's LM-head rows (``w_r``) and the logits'
-    all-gather into ``x_out`` (f32 [S, VOCAB]). With ``tokens`` (and ``kda``) the
-    launch takes the step's tokens (``dsa_tab``: ``STEP_TAB``; ``state_idx``: SGLang's
-    KDA slots of the step's rows) instead of x, sums the ranks' embedding rows, and
-    writes the step's KDA slot and row tables; the width's rows past the step's are
-    pads.
+    With ``tokens`` (and ``kda``) the launch takes the step's tokens (``dsa_tab``:
+    ``STEP_TAB``; ``state_idx``: SGLang's KDA slots of the step's rows) instead of x,
+    sums the ranks' embedding rows, and writes the step's KDA slot and row tables; the
+    width's rows past the step's are pads.
     """
     S, W, launches_per_step = key.rows, key.tp, key.launches_per_step
     kda, dsa, max_pools = key.kda, key.dsa, key.max_pools
     conv_dim_first = key.conv_dim_first
     fault_site, fault_after = key.fault_site, key.fault_after
-    dense, head, tokens = key.dense, key.head, key.tokens
+    dense, tokens = key.dense, key.tokens
     # a verify step: VL rows a request, NREQ whole requests in the width
     VL = key.verify
     VERIFY = VL > 1
     NREQ = S // VL
     GROUPED = key.grouped
     assert 1 <= VL <= S
-    assert 2 <= S <= (64 if GROUPED else 16) and 1 <= launches_per_step <= LAYER_SLOTS
-    assert not GROUPED or not (dense or head)
+    assert 2 <= S <= (64 if GROUPED else 32) and 1 <= launches_per_step <= LAYER_SLOTS
+    assert not GROUPED or not dense
     assert key.inter % 128 == 0
-    assert not kda or S <= 16
+    assert not kda or S <= 32
     assert not (kda and dsa)
     assert not dense or kda
-    assert not head or not (kda or dsa)
     assert not tokens or (kda and W > 1)
-    assert not dsa or (S <= 16 and max_pools % POOLS_PER_TASK == 0)
+    assert not dsa or (S <= 32 and max_pools % POOLS_PER_TASK == 0)
+    # past 16 rows (two MFMA column groups) the routed MoE runs expert-major
+    assert S <= 16 or GROUPED or dense
+    KV_FP8 = key.kv_fp8
+    assert not KV_FP8 or dsa
+    FOLD = key.fold
+    assert not FOLD or (kda and key.verify > 1 and not key.conv_dim_first)
+    assert not key.kda_raw_o or FOLD
     SH = FlashShard(W)
     P, H, IN_ROWS = SH.kda_proj, SH.kda_heads, SH.kda_in_rows
     MH = SH.mla_heads
@@ -337,35 +361,74 @@ def build_flash_kernel(key: FlashBuild):
     DENSE_SH = key.dense_shuffled
     whole = kda or dsa
     assert W <= guard.FLAG_WORDS
-    if head:
-        name = kernel_symbol("glm53_flash_tail", s=S, tp=W)
-    else:
-        extra = {k: 1 for k, on in (("n", dense), ("e", tokens), ("g", GROUPED)) if on}
-        if VERIFY:
-            extra["v"] = VL
-        name = kernel_symbol(
-            "glm53_flash_layer",
-            s=S,
-            tp=W,
-            k=int(kda),
-            d=int(dsa),
-            q=int(QKV8),
-            h=int(QKV_SH or QB_SH or O_SH or DENSE_SH),
-            **extra,
+    extra = {
+        k: 1
+        for k, on in (
+            ("n", dense),
+            ("e", tokens),
+            ("g", GROUPED),
+            ("o", dsa and not key.select_ctas),
+            ("f", KV_FP8),
+            ("y", FOLD),
+            ("r", key.kda_raw_o),
         )
+        if on
+    }
+    if VERIFY:
+        extra["v"] = VL
+    name = kernel_symbol(
+        "glm53_flash_layer",
+        s=S,
+        tp=W,
+        k=int(kda),
+        d=int(dsa),
+        q=int(QKV8),
+        h=int(QKV_SH or QB_SH or O_SH or DENSE_SH),
+        **extra,
+    )
     keyed = key_tuple(key, SOURCES)
     # the KDA and sparse-attention layers read their prologue's loads only before the
-    # first stage (the dense, the token and the tail launches keep theirs)
+    # first stage (the dense and the token launches keep theirs)
     PRO = whole and not dense and not tokens
     EARLY = PRO and S <= 4
     expert_inter = key.inter
     SHARED = SHARED_EXPERT
     G = BLOCKS
     SC, SY = layout(
-        S, W, expert_inter, kda, dsa, max_pools, dense, head, tokens, GROUPED
+        S, W, expert_inter, kda, dsa, max_pools, dense, tokens, GROUPED
     )
+    PROF = key.prof
+    PROF_MARKS = 48
+    # the stamps' stages in the order the launch leaves them (a cached build traces
+    # nothing, so the names are not taken from the trace)
+    prof_names = []
+    PROF_NAMES = None
+    if PROF:
+        assert kda or dsa
+        att = (
+            ["start", "aseam", "agate", "inproj", "fgb", "kda", "oproj"]
+            if kda
+            else ["start", "aseam", "agate", "qkv_a", "qnorm", "cache", "q_b"]
+            + ["index_q", "iq_quant", "uk", "iscore", "iselect", "split", "uv", "oproj"]
+        )
+        ffn = ["seam", "gate"] + (
+            []
+            if dense
+            else ["router"]
+            + (["table", "ug", "down", "dsum"] if GROUPED else ["ug", "down"])
+        )
+        PROF_NAMES = att + ffn
+        SC = dict(SC)
+        SC["prof"] = SC["_bytes"]
+        SC["_bytes"] += BLOCKS * PROF_MARKS * 8
+        SC["_prof_marks"] = PROF_NAMES
     # producers of each box: the gates' rows and the kda heads
     BOXES = {"box_a_in": S, "box_a": S, "box_o_in": S * H}
+    # WIDE sparse attention: the W_UV tasks (a head's 64 v rows each) release o as
+    # plain words
+    O_PLAIN = dsa and S > 16
+    if O_PLAIN:
+        BOXES["box_o_dsa"] = MH * (V_DIM // UV_TILE)
     assert not kda or S * H % BOX_WORDS == 0
     # the dense MLP's down task: one MFMA tile of output rows at every width
     DN_TILE = HIDDEN // BLOCKS if dense else dn_tile(S)
@@ -394,23 +457,70 @@ def build_flash_kernel(key: FlashBuild):
     # split tile, the pool select
     # (grouped: a unit's rows only, its MXFP8 input or mid)
     XQ_ROWS = UNIT_ROWS if GROUPED else S
+    # the sparse-attention o_proj stages its rows' o one head group at a time when
+    # all heads' rows would not fit beside the launch's other LDS (TP2 past 8 rows)
+    # Past 16 rows a GEMV's B rows form NG groups of 16 MFMA columns (``WIDE``), and a
+    # stage whose rows' K values would not fit the LDS stages them a K part at a time.
+    NG = (S + 15) // 16
+    WIDE = NG > 1
+
+    def k_parts(K):
+        """K parts (a power of two) for every row's bf16 [K] to fit 32,768 words."""
+        n = 1
+        while S * K // 2 // n > 32768:
+            n *= 2
+        return n
+
+    O_PASSES = (
+        (HG if S * MH * V_DIM // 2 > 32768 else 1) if not WIDE else k_parts(MH * V_DIM)
+    ) if dsa else 1
+    # and the dense MLP's down its rows' mid a K part at a time (whole 128-blocks of
+    # every wave in each part)
+    DN_PASSES = 1
+    if dense and S * SH.dense_inter // 2 > 32768:
+        DN_PASSES = next(
+            n
+            for n in (2, 3, 4, 6)
+            if S * SH.dense_inter // 2 // n <= 32768
+            and (SH.dense_inter // FP8_BLOCK) % (n * WAVES) == 0
+        )
+    # the K parts of a WIDE stage on the rows' [HIDDEN] input
+    XH = k_parts(HIDDEN) if WIDE else 1
+    # KDA o_proj's K parts
+    KO_PASSES = k_parts(P) if (kda and WIDE) else 1
+    # the launch runs the routed MoE (its MXFP8 rows and mids take LDS)
+    MOE = not dense
     X_WORDS = max(
         HIDDEN // 2 + 64,
-        XQ_ROWS * HIDDEN // 4,
+        XQ_ROWS * HIDDEN // 4 if MOE else 0,
         S * ROW_TILE * (1 + 2 * HC_MULT) + HC_MULT * N_MIX * (ROW_TILE + 4),
-        (UNIT_ROWS * expert_inter // 4 if GROUPED else down_x_words(S, expert_inter)),
-        S * HIDDEN // 2 if whole or head else 0,
-        S * SH.dense_inter // 2 if dense else 0,
-        S * P // 2 if kda else 0,
+        (UNIT_ROWS * expert_inter // 4 if GROUPED else down_x_words(S, expert_inter))
+        if MOE
+        else 0,
+        S * HIDDEN // 2 // XH if whole else 0,
+        S * SH.dense_inter // 2 // DN_PASSES if dense else 0,
+        S * P // 2 // KO_PASSES if kda else 0,
         S * KDA_DIM if kda else 0,
-        S * MH * V_DIM // 2 if dsa else 0,
+        S * MH * V_DIM // 2 // O_PASSES if dsa else 0,
         SPLIT_WORDS if dsa else 0,
+        # WIDE split: every head's q, the keys, the second head group's scores
+        (MH + SPLIT_KEYS) * QS + WAVES * 64 * 4 if dsa and WIDE else 0,
         SEL_BINS + 2 * 2048 if dsa else 0,
     )
     SEL_CAP = (X_WORDS - SEL_BINS) // 2
+    # FP8 KV write: a verify chain's rows of bf16 normed values, past the kpool
+    # compress's words
+    KVX = 2 * INDEX_DIM
+    KV_BYTES = 1 if KV_FP8 else 2
+    assert not KV_FP8 or KVX + VL * KV_LORA <= X_WORDS
+    ISEL_ITEMS, ISEL_K = isel_slices(S, max_pools)
+    assert not dsa or S * ISEL_K <= G
     # the routed up/gate tiles' sums go past the rows' MXFP8 input in X when they fit
     UG_RED_IN_X = X_WORDS - XQ_ROWS * HIDDEN // 4 >= UG_RED_WORDS
-    RED_WORDS = WAVES * 64 * 4 if UG_RED_IN_X else UG_RED_WORDS
+    # (a launch without the routed MoE needs no up/gate sums past 16 rows)
+    RED_WORDS = (
+        WAVES * 64 * 4 if UG_RED_IN_X or (WIDE and not MOE) else UG_RED_WORDS
+    )
     MISC_OFF = X_WORDS
     if GROUPED:
         # a unit's activation or mid exponents (from word 8), the seam's mix sums
@@ -419,13 +529,21 @@ def build_flash_kernel(key: FlashBuild):
             8 + UNIT_ROWS * (expert_inter // 32),
             S * HC_MULT * (1 + HC_MULT),
         )
-    else:
+    elif MOE:
         MISC_WORDS = max(8 + S * XQ_GROUPS, S * MOE_SLOTS * (expert_inter // 32))
+    else:
+        # the seam's mix sums, the gate's mix scales and biases, a row's rstd
+        MISC_WORDS = max(S * HC_MULT * (1 + HC_MULT), 128)
     KEYS_OFF = MISC_OFF + MISC_WORDS
     DNW_OFF = KEYS_OFF + LDS_KEYS
     RED_OFF = DNW_OFF + S * MOE_SLOTS
     OUT_OFF = RED_OFF + RED_WORDS
-    OUT_WORDS = max(S * ROW_TILE, S * 2 * UG_TILE, S * DN_TILE)
+    OUT_WORDS = max(
+        S * ROW_TILE,
+        S * 2 * UG_TILE,
+        S * DN_TILE,
+        min(S, 16) * UV_TILE if dsa and uv_rows(S) else 0,
+    )
     # the grouped MoE's route table: each expert's row mask (2 words), pick count and
     # first pick, the units (expert | rows - 1 << 9 | first pick << 13) in expert
     # order, the picks (row * MOE_SLOTS + slot) by expert then row, scan sums, units
@@ -444,7 +562,7 @@ def build_flash_kernel(key: FlashBuild):
     WORK_WORDS = ROWS_OFF + (S * ROW_WORDS if dsa else 0)
     assert WORK_WORDS <= 40960, "keep static LDS below the MI355X per-workgroup budget"
 
-    order = stage_tasks(S, expert_inter, W, kda, dsa, dense, head, GROUPED)
+    order = stage_tasks(S, expert_inter, W, kda, dsa, dense, GROUPED)
     base, acc = {}, 0
     for stage, n in order:
         base[stage] = acc % G
@@ -1031,6 +1149,58 @@ def build_flash_kernel(key: FlashBuild):
 
             return f
 
+        # ---- past 16 rows (WIDE): a unit's weights feed one MFMA per row group
+        def grow(g):
+            """This lane's B row in row group ``g`` (rows past the width repeat the
+            last one; their outputs are dropped)."""
+            return fx.min(lane % 16 + 16 * g, S - 1)
+
+        def shift_unit(u, g, rs):
+            """Unit ``u`` (B words at row ``lane % 16``'s, rows ``rs`` words apart)
+            read against row group ``g``."""
+            fmt, wv, coef, bw = u
+            if const_expr(g == 0):
+                return u
+            return (fmt, wv, coef, bw + (grow(g) - lane % 16) * rs)
+
+        def mma_units_rg(accs, units, rs):
+            """``mma_units`` for every row group: accs[g] += W_chunk @ X_g."""
+            return [
+                mma_units(accs[g], [shift_unit(u, g, rs) for u in units])
+                for g in range(NG)
+            ]
+
+        def run_units_rg(make_unit, cpw, batch, rs, pre=None, accs=None):
+            """``run_units`` for every row group."""
+            if accs is None:
+                accs = [[fx.Float32(0.0) for _ in range(4)] for _ in range(NG)]
+            starts = list(range(0, cpw, batch))
+            cur = (
+                pre
+                if pre is not None
+                else [make_unit(c) for c in range(0, min(batch, cpw))]
+            )
+            for bi in range_constexpr(len(starts)):
+                nxt = None
+                if const_expr(bi + 1 < len(starts)):
+                    n0 = starts[bi + 1]
+                    nxt = [make_unit(c) for c in range(n0, min(n0 + batch, cpw))]
+                accs = mma_units_rg(accs, cur, rs)
+                cur = nxt
+            return accs
+
+        def reduce_rows_rg(R, accs, emit):
+            """``reduce_rows`` of every row group; emit gets the row index."""
+            for g in range_constexpr(NG):
+                if const_expr(g > 0):
+                    gpu.barrier()
+                reduce_rows(
+                    R,
+                    accs[g],
+                    lambda rl, n, v, g=g: emit(rl, n + 16 * g, v),
+                    min(16, S - 16 * g),
+                )
+
         def quant_mxfp8(a0, a1):
             """Per-32 E4M3 values and E8M0 scale used by AITER W4A8."""
             amax = fx.max(fmath.absf(a0), fmath.absf(a1))
@@ -1211,6 +1381,22 @@ def build_flash_kernel(key: FlashBuild):
 
         def start(name):
             return (bid + (G - base[name])) & (G - 1)
+
+        def mark(name):
+            """Profiling builds: thread 0 stamps the clock as its CTA leaves ``name``."""
+            if const_expr(PROF):
+                i = len(prof_names)
+                assert i < PROF_MARKS and PROF_NAMES[i] == name, (i, name)
+                prof_names.append(name)
+                if tid == 0:
+                    c = _clock()
+                    bo.buffer_store(
+                        fx.Vector.from_elements(
+                            [fx.Int32(c), fx.Int32(c >> 32)], fx.Int32
+                        ),
+                        _rsrc(scratch + fx.Int64(SC["prof"])),
+                        (bid * PROF_MARKS + i) * 2,
+                    )
 
         def n_sel(count=S):
             """This lane's local MFMA B column; inactive columns duplicate the last one."""
@@ -1420,8 +1606,10 @@ def build_flash_kernel(key: FlashBuild):
                             )
                             lds_st(xs, RA + sj * ROW_TILE + c, a0)
                             lds_st(xs, RA + sj * ROW_TILE + c + 1, a1)
-                    if tid < S * MIX_A:
-                        lds_st(misc, tid, getf_many([(mb("mix_a"), tid)])[0])
+                    for mi in range_constexpr((S * MIX_A + THREADS - 1) // THREADS):
+                        mq = tid + mi * THREADS
+                        if mq < S * MIX_A:
+                            lds_st(misc, mq, getf_many([(mb("mix_a"), mq)])[0])
                 # one x pair a thread, in passes past THREADS pairs (rows > 32)
                 for xi in range_constexpr((NPAIR + THREADS - 1) // THREADS):
                     q = tid + xi * THREADS
@@ -1803,6 +1991,34 @@ def build_flash_kernel(key: FlashBuild):
                         got[k].bitcast(fx.Float32), xs + (tid + i * THREADS) * 4
                     )
 
+        def stage_plain_part(base, K, KP, part):
+            """``stage_plain`` of K values ``part * KP ..`` of every row into LDS words
+            ``n * KP / 2 ..``."""
+            QR = KP // 8
+            nl = S * QR // THREADS
+            assert nl * THREADS == S * QR
+            r = _rsrc(base)
+            for g0 in range_constexpr(0, nl, STAGE_GROUP):
+                group = range(g0, min(g0 + STAGE_GROUP, nl))
+                got = []
+                for i in group:
+                    q = tid + i * THREADS
+                    got.append(
+                        fx.Vector(
+                            bo.buffer_load(
+                                r,
+                                (q // QR) * (K // 2) + part * (KP // 2) + (q % QR) * 4,
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=CM_DEV,
+                            )
+                        )
+                    )
+                for k, i in enumerate(group):
+                    fx.ptr_store(
+                        got[k].bitcast(fx.Float32), xs + (tid + i * THREADS) * 4
+                    )
+
         def wait_ready(box, row=None):
             """Wave 0 waits for every row's word (or row ``row``'s) in this CTA's
             line of ``box`` (a broadcast row's word is set after its stores), so the
@@ -1881,12 +2097,59 @@ def build_flash_kernel(key: FlashBuild):
                     if t + IN_G < N_IN:
                         task(k + 1, t + IN_G, nxt)
 
+            if const_expr(WIDE):
+                run_inproj_wide(r_w, t0, row0_of)
+                return
             if t0 < min(N_IN, IN_G):
                 pre = ahead_of(t0)
                 early = []
                 if const_expr(IN_ROUNDS > 1 and IN_EARLY > 0):
                     early = ahead_of(t0 + IN_G, 0, IN_EARLY)
                 task(0, t0, pre, early)
+
+        def run_inproj_wide(r_w, t0, row0_of):
+            """Past 16 rows: the rows' input a K part at a time (every task of the CTA
+            runs its part's units on it), one MFMA a unit and row group."""
+            KP = HIDDEN // XH
+            CPP = KP // 64 // WAVES
+            rs = KP // 2
+            if t0 < min(N_IN, IN_G):
+                tiles = [t0 + k * IN_G for k in range(IN_ROUNDS)]
+                rows0 = [
+                    (t < N_IN).select(row0_of(t), fx.Int32(IN_ROWS)) for t in tiles
+                ]
+                accs = [None] * IN_ROUNDS
+                wait_ready("box_a_in")
+                for part in range_constexpr(XH):
+                    stage_plain_part(mb("a_in"), HIDDEN, KP, part)
+                    gpu.barrier()
+                    for k in range_constexpr(IN_ROUNDS):
+
+                        def unit_of(c, k=k, part=part):
+                            kc = part * (KP // 64) + wave * CPP + c
+                            return unit_rm(
+                                r_w,
+                                rows0[k],
+                                kc,
+                                HIDDEN,
+                                IN_ROWS,
+                                n_sel(16) * rs + (wave * CPP + c) * 32,
+                            )
+
+                        accs[k] = run_units_rg(
+                            unit_of, CPP, min(CPP, 4), rs, accs=accs[k]
+                        )
+                    gpu.barrier()
+                for k in range_constexpr(IN_ROUNDS):
+                    row0 = rows0[k]
+
+                    def emit(rl, n, v, row0=row0):
+                        row = row0 + rl
+                        if row < IN_ROWS:
+                            put(mb("proj"), n * IN_ROWS + row, bf16_round(v))
+
+                    reduce_rows_rg(1, accs[k], emit)
+                    gpu.barrier()
 
         # ===================== 4. f_b / g_b: the per-channel decay and output gates
         # One task 128 rows (a 16-row tile a wave, K = 128) of f_b or of g_b.
@@ -1913,15 +2176,23 @@ def build_flash_kernel(key: FlashBuild):
                         v0, v1 = get2_many([(mb("proj"), n * IN_ROWS + src + 2 * w)])[0]
                         lds_st(xs, n * (KD // 2) + w, bf16_pair(v0, v1))
                 gpu.barrier()
-                acc = mma_units([fx.Float32(0.0) for _ in range(4)], units)
+                zero = [fx.Float32(0.0) for _ in range(4)]
+                if const_expr(WIDE):
+                    accs = mma_units_rg([zero] * NG, units, KD // 2)
+                else:
+                    accs = [mma_units(zero, units)]
                 # C[r][n] sits in lane n + 16 (r // 4), element r % 4
-                if lane % 16 < S:
-                    for e in range_constexpr(4):
-                        put(
-                            mb("gates"),
-                            (lane % 16) * 2 * P + row0 + 4 * (lane // 16) + e,
-                            bf16_round(acc[e]),
-                        )
+                for g in range_constexpr(NG):
+                    if lane % 16 + 16 * g < S:
+                        for e in range_constexpr(4):
+                            put(
+                                mb("gates"),
+                                (lane % 16 + 16 * g) * 2 * P
+                                + row0
+                                + 4 * (lane // 16)
+                                + e,
+                                bf16_round(accs[g][e]),
+                            )
                 gpu.barrier()
 
         # ===================== 5. short conv + gated delta rule + gated RMSNorm
@@ -2128,6 +2399,439 @@ def build_flash_kernel(key: FlashBuild):
                             )
                             signal("box_o_in", t)
 
+        # ===================== 5'. fold-in-verify (SGLang's --enable-kda-fold-verify)
+        # A verify step on SGLang's fold-in-verify contract (kda_fold_verify_gfx950):
+        # a request's ring row keeps the raw inputs (pre-conv q | k | v, gate input
+        # a, beta input b) of its last verify window, and fold_len[slot] how many
+        # of them the accept kept. This step folds those into the slot's state and
+        # conv window (written once, when any were kept), stores its own window in
+        # the ring, then verifies its rows; no per-draft snapshots. Every per-token
+        # quantity and recurrence step is that kernel's arithmetic bit for bit
+        # (conv FMA chain from 0, IEEE division and sqrt, __expf as the hardware
+        # exp2 of x * log2(e), unfused squares, even / odd FMA chains a lane and
+        # the pairwise lane tree), so a request's steps can alternate between this
+        # launch and SGLang's. Kept tokens fold at the width they were verified at
+        # (``ring_half``); this step verifies at the stock width of its bucket of
+        # requests (half at <= 2) and records it.
+        FV_HALF = NREQ <= 2
+        FV_TOK = 2 * VL  # token slots: [VL kept (fold) | VL verify]
+        # LDS words of a task: its rows' raw q | k | v of the head, their a | g_b
+        # gate inputs, then q (verify slots), k, decay and v of every slot, o
+        FV_XR, FV_GR = 0, 4 * 3 * KD
+        FV_Q = FV_GR + 4 * 2 * KD
+        FV_K = FV_Q + VL * KD
+        FV_D = FV_K + FV_TOK * KD
+        FV_V = FV_D + FV_TOK * KD
+        FV_O = FV_V + FV_TOK * KD
+        assert not (FOLD and VL != 4), "the fold ring holds 4 verify tokens"
+        assert not FOLD or FV_O + KD <= X_WORDS
+
+        def fv_table(i):
+            """Word i (int64, uniform) of the layer's fold table (``KdaFold``)."""
+            w = fx.Vector(
+                bo.buffer_load(_rsrc(inter_rec), i * 2, vec_width=2, dtype=T.i32)
+            )
+            return (fx.Int64(_uniform(w[1])) << 32) | fx.Int64(fx.Uint32(_uniform(w[0])))
+
+        def fv_exp(x):
+            # HIP's __expf: the hardware exp2 of x * log2(e)
+            return _exp(x)
+
+        def fv_conv_silu(c, wt):
+            acc = fmath.fma(c[0], wt[0], fx.Float32(0.0))
+            for i in range_constexpr(1, CONV_TAPS):
+                acc = fmath.fma(c[i], wt[i], acc)
+            return acc / (fx.Float32(1.0) + fv_exp(-acc))
+
+        def fv_group(v, lanes):
+            """A sum over ``lanes`` consecutive lanes as the DPP tree (pairs, then
+            quads, ...): every lane gets the same bits."""
+            for off in (1, 2, 4, 8):
+                if const_expr(off < lanes):
+                    v = _xred(v, off, lambda a, b: a + b)
+            return v
+
+        def fv_step(hm, j, sbase, half_full, sv, beta, q_off=None):
+            """One recurrence step on this lane's 16 K rows (16 j ..) of a column:
+            h *= decay, u = h . k (the stock lane partials at width 8, or at width 4
+            as two 8-row partials summed: ``half_full`` = None for width 8, True
+            for width 4, or a runtime flag choosing), vn = (v - u) beta, h += k vn;
+            with ``q_off`` the output h . q over the same tree."""
+            r0 = 16 * j
+            kk = [lds_ld(xs, FV_K + sbase * KD + r0 + i) for i in range(16)]
+            dd = [lds_ld(xs, FV_D + sbase * KD + r0 + i) for i in range(16)]
+            for i in range_constexpr(16):
+                hm[i] = hm[i] * dd[i]
+
+            def chains(vals, other):
+                full_e, full_o = fx.Float32(0.0), fx.Float32(0.0)
+                parts = []
+                for q in range_constexpr(2):
+                    e, o = fx.Float32(0.0), fx.Float32(0.0)
+                    for i in range_constexpr(8 * q, 8 * q + 8, 2):
+                        e = fmath.fma(vals[i], other[i], e)
+                        o = fmath.fma(vals[i + 1], other[i + 1], o)
+                    parts.append(e + o)
+                for i in range_constexpr(0, 16, 2):
+                    full_e = fmath.fma(vals[i], other[i], full_e)
+                    full_o = fmath.fma(vals[i + 1], other[i + 1], full_o)
+                full = full_e + full_o
+                half = parts[0] + parts[1]
+                if const_expr(half_full is None):
+                    return full
+                if const_expr(half_full is True):
+                    return half
+                return half_full.select(half, full)
+
+            u = fv_group(chains(hm, kk), 8)
+            vn = (sv - u) * beta
+            for i in range_constexpr(16):
+                hm[i] = fmath.fma(kk[i], vn, hm[i])
+            if const_expr(q_off is None):
+                return None
+            qq = [lds_ld(xs, FV_Q + q_off * KD + r0 + i) for i in range(16)]
+            return fv_group(chains(hm, qq), 8)
+
+        def run_kda_fold_verify():
+            """A verify step folding the kept tokens: one task a (request, head);
+            pad requests (state index not positive) write nothing and output
+            zeros, as do the width's rows past its whole requests."""
+            r_cw = _rsrc(conv_w)
+            r_alog = _rsrc(a_log)
+            r_dtb = _rsrc(dt_bias)
+            r_won = _rsrc(w_on)
+            r_idx = _rsrc(state_idx)
+            # one task a (request, head), then a (pad row, head): indexed by request,
+            # so no two requests' heads share a CTA at any width
+            for t in range(start("kda"), NREQ * H + (S - NREQ * VL) * H, G):
+                t = fx.Int32(t)
+                req = t // H
+                h = t % H
+                s = req * VL
+                if t < NREQ * H:
+                    idx = kda_slot(r_idx, s)
+                    valid = idx > 0
+                    slot = fx.Int64(fx.max(idx, fx.Int32(0)))
+                    ring_x, ring_a = fv_table(0), fv_table(1)
+                    ring_b, ring_half = fv_table(2), fv_table(3)
+                    rx_row, ra_row, rb_row = fv_table(6), fv_table(7), fv_table(8)
+                    rr = _uniform(
+                        fx.Int32(
+                            bo.buffer_load(
+                                _rsrc(fv_table(5)), req, vec_width=1, dtype=T.i32
+                            )
+                        )
+                    )
+                    kept = _uniform(
+                        fx.Int32(
+                            bo.buffer_load(
+                                _rsrc(fv_table(4)),
+                                fx.max(idx, fx.Int32(0)),
+                                vec_width=1,
+                                dtype=T.i32,
+                            )
+                        )
+                    )
+                    n = (valid & (rr >= 0)).select(
+                        fx.min(fx.max(kept, fx.Int32(0)), fx.Int32(VL)), fx.Int32(0)
+                    )
+                    rrc = fx.Int64(fx.max(rr, fx.Int32(0)))
+                    r_cs = _rsrc(conv_state + slot * conv_stride * fx.Int64(2))
+                    r_rx = _rsrc(ring_x + rrc * rx_row * fx.Int64(2))
+                    r_ra = _rsrc(ring_a + rrc * ra_row * fx.Int64(2))
+                    r_rb = _rsrc(ring_b + rrc * rb_row * fx.Int64(2))
+                    r_rh = _rsrc(ring_half + rrc * fx.Int64(H * 4))
+                    fold_half = (n > 0) & (
+                        _uniform(
+                            fx.Int32(bo.buffer_load(r_rh, h, vec_width=1, dtype=T.i32))
+                        )
+                        != 0
+                    )
+                    # ---- the rows' raw inputs of this head -> LDS
+                    specs = []
+                    for i in range_constexpr(3):
+                        e = tid + i * THREADS
+                        rw, c = e // (3 * KD), e % (3 * KD)
+                        ch = (c // KD) * P + h * KD + c % KD
+                        specs.append((mb("proj"), (s + rw) * IN_ROWS + ch))
+                    for i in range_constexpr(2):
+                        e = tid + i * THREADS
+                        rw, gi = e // (2 * KD), e % (2 * KD)
+                        specs.append(
+                            (
+                                mb("gates"),
+                                (s + rw) * 2 * P + (gi // KD) * P + h * KD + gi % KD,
+                            )
+                        )
+                    specs.append(
+                        (mb("proj"), (s + fx.min(tid, VL - 1)) * IN_ROWS + 3 * P + h)
+                    )
+                    got = getf_many(specs)
+                    for i in range_constexpr(3):
+                        lds_st(xs, FV_XR + tid + i * THREADS, got[i])
+                    for i in range_constexpr(2):
+                        lds_st(xs, FV_GR + tid + i * THREADS, got[3 + i])
+                    if tid < VL:
+                        lds_st(misc, tid, got[5])
+                    # this thread's two state columns (c, c + 64), rows 16 j ..
+                    c = tid // 8
+                    j = tid % 8
+                    r_rs = _rsrc(
+                        rec_state
+                        + (slot * rec_stride + fx.Int64(h * KD * KD)) * fx.Int64(4)
+                    )
+                    hs = []
+                    for m in range_constexpr(2):
+                        hm = []
+                        for q in range_constexpr(4):
+                            w4 = fx.Vector(
+                                bo.buffer_load(
+                                    r_rs,
+                                    (c + 64 * m) * KD + 16 * j + 4 * q,
+                                    vec_width=4,
+                                    dtype=T.f32,
+                                )
+                            )
+                            hm += [w4[e] for e in range(4)]
+                        hs.append(hm)
+                    gpu.barrier()
+
+                    def seq8(pos, ch, lc):
+                        """Raw inputs of channels ch .. ch + 7 (local lc ..) at position
+                        pos of [conv window (3 rows), n kept tokens, the verify rows]."""
+                        cw_ = fx.Vector(
+                            bo.buffer_load(
+                                r_cs,
+                                (fx.min(pos, fx.Int32(2)) * (3 * P) + ch) // 2,
+                                vec_width=4,
+                                dtype=T.i32,
+                            )
+                        )
+                        rg = fx.Vector(
+                            bo.buffer_load(
+                                r_rx,
+                                (fx.min(fx.max(pos - 3, 0), fx.Int32(VL - 1)) * (3 * P) + ch)
+                                // 2,
+                                vec_width=4,
+                                dtype=T.i32,
+                            )
+                        )
+                        xr = fx.min(fx.max(pos - 3 - n, 0), fx.Int32(VL - 1))
+                        in_conv = pos < 3
+                        in_ring = pos < 3 + n
+                        out = []
+                        for e in range_constexpr(8):
+                            a_, b_ = bf2_f32(cw_[e // 2]), bf2_f32(rg[e // 2])
+                            xv = lds_ld(xs, FV_XR + xr * (3 * KD) + lc + e)
+                            out.append(
+                                in_conv.select(
+                                    a_[e % 2], in_ring.select(b_[e % 2], xv)
+                                )
+                            )
+                        return out
+
+                    def seq1(pos, ch, lc):
+                        cv = ld_bf16(r_cs, fx.min(pos, fx.Int32(2)) * (3 * P) + ch)
+                        rv = ld_bf16(
+                            r_rx,
+                            fx.min(fx.max(pos - 3, 0), fx.Int32(VL - 1)) * (3 * P) + ch,
+                        )
+                        xr = fx.min(fx.max(pos - 3 - n, 0), fx.Int32(VL - 1))
+                        xv = lds_ld(xs, FV_XR + xr * (3 * KD) + lc)
+                        return (pos < 3).select(cv, (pos < 3 + n).select(rv, xv))
+
+                    # ---- phase 1: per token slot, state independent
+                    # q / k: 16 lanes x 8 channels a (q or k, slot); threads 0..255
+                    qrow = fx.min(tid, 255) >> 4
+                    conv_s = qrow & 7
+                    is_k = qrow >= 8
+                    c8 = (tid & 15) * 8
+                    qk_ch = is_k.select(fx.Int32(P), fx.Int32(0)) + h * KD + c8
+                    qk_lc = is_k.select(fx.Int32(KD), fx.Int32(0)) + c8
+                    w0 = conv_s - VL + n
+                    hist = [seq8(fx.max(w0, 0) + i, qk_ch, qk_lc) for i in range(4)]
+                    y = []
+                    for e in range_constexpr(8):
+                        wt = [ld_f32(r_cw, (qk_ch + e) * CONV_TAPS + i) for i in range(4)]
+                        y.append(
+                            bf16_round(fv_conv_silu([hist[i][e] for i in range(4)], wt))
+                        )
+                    ss = y[0] * y[0]
+                    for e in range_constexpr(1, 8):
+                        ss = ss + y[e] * y[e]
+                    rn = fx.Float32(1.0) / fmath.sqrt(fv_group(ss, 16) + L2_EPS)
+                    rn = is_k.select(rn, rn * (KD**-0.5))
+                    if (tid < 256) & (w0 >= 0):
+                        if is_k:
+                            for e in range_constexpr(8):
+                                lds_st(xs, FV_K + conv_s * KD + c8 + e, y[e] * rn)
+                        if (qrow < 8) & (conv_s >= VL):
+                            for e in range_constexpr(8):
+                                lds_st(xs, FV_Q + (conv_s - VL) * KD + c8 + e, y[e] * rn)
+                    # v: a (slot, column) a thread and iteration
+                    v_new = []
+                    for it in range_constexpr(2):
+                        e = tid + it * THREADS
+                        vs, col = e // KD, e % KD
+                        vch = 2 * P + h * KD + col
+                        vw0 = fx.max(vs - VL + n, 0)
+                        hv_ = [seq1(vw0 + i, vch, 2 * KD + col) for i in range(4)]
+                        wt = [ld_f32(r_cw, vch * CONV_TAPS + i) for i in range(4)]
+                        lds_st(xs, FV_V + vs * KD + col, bf16_round(fv_conv_silu(hv_, wt)))
+                        v_new.append(hv_[1:])
+                    # decay: slot (tid // 64), K rows 2 (tid % 64) ..
+                    exp_a_log = fv_exp(ld_f32(r_alog, h))
+                    gs = tid // 64
+                    gf = gs - VL + n
+                    for i in range_constexpr(2):
+                        k = 2 * (tid % 64) + i
+                        av = (gf < n).select(
+                            ld_bf16(
+                                r_ra,
+                                fx.min(fx.max(gf, 0), fx.Int32(VL - 1)) * P + h * KD + k,
+                            ),
+                            lds_ld(xs, FV_GR + fx.max(gf - n, 0) * 2 * KD + k),
+                        )
+                        x_ = av + ld_f32(r_dtb, h * KD + k)
+                        sg = fx.Float32(1.0) / (fx.Float32(1.0) + fv_exp(-(exp_a_log * x_)))
+                        if gf >= 0:
+                            lds_st(xs, FV_D + gs * KD + k, fv_exp(KDA_LOWER_BOUND * sg))
+                    # beta of every slot
+                    if tid < FV_TOK:
+                        bf = fx.max(tid - VL + n, 0)
+                        bv = (bf < n).select(
+                            ld_bf16(r_rb, fx.min(bf, fx.Int32(VL - 1)) * H + h),
+                            lds_ld(misc, fx.min(fx.max(bf - n, 0), fx.Int32(VL - 1))),
+                        )
+                        lds_st(
+                            misc,
+                            VL + tid,
+                            fx.Float32(1.0) / (fx.Float32(1.0) + fv_exp(-bv)),
+                        )
+                    gpu.barrier()
+                    # ---- writes: conv window (kept tokens), this step's ring rows
+                    if valid & (n > 0):
+                        if (tid < 256) & (conv_s == VL - 1):
+                            for i in range_constexpr(3):
+                                for e in range_constexpr(8):
+                                    bo.buffer_store(
+                                        fx.Float32(hist[i + 1][e]).to(fx.BFloat16),
+                                        r_cs,
+                                        i * (3 * P) + qk_ch + e,
+                                    )
+                        for it in range_constexpr(2):
+                            e = tid + it * THREADS
+                            if e // KD == VL - 1:
+                                for i in range_constexpr(3):
+                                    bo.buffer_store(
+                                        fx.Float32(v_new[it][i]).to(fx.BFloat16),
+                                        r_cs,
+                                        i * (3 * P) + 2 * P + h * KD + e % KD,
+                                    )
+                    if valid & (rr >= 0):
+                        for i in range_constexpr(3):
+                            e = tid + i * THREADS
+                            rw, c3 = e // (3 * KD), e % (3 * KD)
+                            bo.buffer_store(
+                                fx.Float32(lds_ld(xs, FV_XR + e)).to(fx.BFloat16),
+                                r_rx,
+                                rw * (3 * P) + (c3 // KD) * P + h * KD + c3 % KD,
+                            )
+                        rw, k = tid // KD, tid % KD
+                        bo.buffer_store(
+                            fx.Float32(lds_ld(xs, FV_GR + rw * 2 * KD + k)).to(
+                                fx.BFloat16
+                            ),
+                            r_ra,
+                            rw * P + h * KD + k,
+                        )
+                        if tid < VL:
+                            bo.buffer_store(
+                                fx.Float32(lds_ld(misc, tid)).to(fx.BFloat16),
+                                r_rb,
+                                tid * H + h,
+                            )
+                        if tid == 0:
+                            bo.buffer_store(
+                                fx.Int32(1 if FV_HALF else 0), r_rh, h
+                            )
+                    # ---- phase 2: fold the kept tokens, store the state, verify
+                    for fs in range_constexpr(VL):
+                        act = fs >= VL - n
+                        sv_s = lds_ld(misc, VL + fs)
+                        for m in range_constexpr(2):
+                            old = list(hs[m])
+                            fv_step(
+                                hs[m],
+                                j,
+                                fs,
+                                fold_half,
+                                lds_ld(xs, FV_V + fs * KD + c + 64 * m),
+                                sv_s,
+                            )
+                            hs[m] = [act.select(hs[m][i], old[i]) for i in range(16)]
+                    if valid & (n > 0):
+                        for m in range_constexpr(2):
+                            for q in range_constexpr(4):
+                                bo.buffer_store(
+                                    fx.Vector.from_elements(
+                                        hs[m][4 * q : 4 * q + 4], fx.Float32
+                                    ),
+                                    r_rs,
+                                    (c + 64 * m) * KD + 16 * j + 4 * q,
+                                )
+                    won = [ld_f32(r_won, 2 * lane + e) for e in range(2)]
+                    for vt in range_constexpr(VL):
+                        row = s + vt
+                        for m in range_constexpr(2):
+                            o = fv_step(
+                                hs[m],
+                                j,
+                                VL + vt,
+                                True if FV_HALF else None,
+                                lds_ld(xs, FV_V + (VL + vt) * KD + c + 64 * m),
+                                lds_ld(misc, 2 * VL + vt),
+                                q_off=vt,
+                            )
+                            if j == 0:
+                                lds_st(
+                                    xs,
+                                    FV_O + c + 64 * m,
+                                    valid.select(bf16_round(o), fx.Float32(0.0)),
+                                )
+                        gpu.barrier()
+                        if wave == 0:
+                            e0 = 2 * lane
+                            o0 = lds_ld(xs, FV_O + e0)
+                            o1 = lds_ld(xs, FV_O + e0 + 1)
+                            g0 = lds_ld(xs, FV_GR + vt * 2 * KD + KD + e0)
+                            g1 = lds_ld(xs, FV_GR + vt * 2 * KD + KD + e0 + 1)
+                            if const_expr(key.kda_raw_o):
+                                y0, y1 = o0, o1
+                            else:
+                                rstd = _rsq(
+                                    wave_sum(o0 * o0 + o1 * o1) * (1.0 / KD) + O_NORM_EPS
+                                )
+                                y0 = o0 * rstd * won[0] * sigmoid(g0)
+                                y1 = o1 * rstd * won[1] * sigmoid(g1)
+                            put(
+                                mb("o_in"),
+                                (row * P + h * KD + e0) // 2,
+                                bf16_pair(y0, y1),
+                            )
+                            signal("box_o_in", row * H + h)
+                        gpu.barrier()
+                if const_expr(NREQ * VL < S):
+                    if t >= NREQ * H:
+                        pr = NREQ * VL + (t - NREQ * H) // H
+                        if wave == 0:
+                            put(
+                                mb("o_in"),
+                                (pr * P + h * KD + 2 * lane) // 2,
+                                bf16_pair(fx.Float32(0.0), fx.Float32(0.0)),
+                            )
+                            signal("box_o_in", pr * H + h)
+
         def run_kda(then):
             """``then``: the CTA's o_proj task, run between the head's output and its
             state write-back with ``OPROJ_IN_KDA``."""
@@ -2276,8 +2980,72 @@ def build_flash_kernel(key: FlashBuild):
         # One task a 16-row tile of the row-major [HIDDEN, K] weight; the FFN seam
         # sums the TP partials as it does vLLM's. ``unit_of(row0, chunk)`` issues
         # one K chunk (``cpw`` a wave, prefetched ``ahead`` at a time) of the weight.
-        def run_oproj(unit_of, K, cpw, ahead, done=None):
-            """``done``: the CTA ran its task already (inside its kda task)."""
+        def gemv_wide(unit_at, fp8, base, plain, box, K=HIDDEN):
+            """WIDE: one 16-row weight tile against every row's [K] input, staged a K
+            part at a time (``plain``: packed words its box releases, after ``box``'s
+            wait; else tagged pairs). ``unit_at(kc, lds_word)`` is K chunk ``kc``
+            (128 FP8 or 64 bf16 values) with the chunk's B words at ``lds_word`` for
+            row ``lane % 16``. Wave w runs chunks ``p * CH + w * CPP ..`` of part p.
+            Returns the row groups' accumulators."""
+            parts = k_parts(K)
+            KP = K // parts
+            CW = 128 if fp8 else 64
+            CH = KP // CW
+            CPP = CH // WAVES
+            assert CPP * WAVES == CH
+            rs = KP // 2
+
+            def u(p, c):
+                return unit_at(
+                    p * CH + wave * CPP + c,
+                    n_sel(16) * rs + (wave * CPP + c) * (CW // 2),
+                )
+
+            accs = None
+            pre = [u(0, c) for c in range(min(CPP, 4))]
+            if const_expr(plain and box is not None):
+                wait_ready(box)
+            for p in range_constexpr(parts):
+                if const_expr(p > 0):
+                    gpu.barrier()
+                if const_expr(plain):
+                    stage_plain_part(base, K, KP, p)
+                else:
+                    stage_rows_part(base, K, KP, p)
+                gpu.barrier()
+                accs = run_units_rg(
+                    lambda c, p=p: u(p, c), CPP, min(CPP, 4), rs, pre=pre, accs=accs
+                )
+                if const_expr(p + 1 < parts):
+                    pre = [u(p + 1, c) for c in range(min(CPP, 4))]
+            return accs
+
+        def stage_rows_part(box, K, KP, part):
+            """``stage_rows`` of K values ``part * KP ..`` of every row's bf16 [K]
+            vector into LDS words ``n * KP / 2 ..``."""
+            QR = KP // 4
+            n = S * QR // THREADS
+            assert n * THREADS == S * QR
+
+            def src(q):
+                return (q // QR) * (K // 2) + part * (KP // 2) + (q % QR) * 2
+
+            for g0 in range_constexpr(0, n, STAGE_GROUP):
+                group = range(g0, min(g0 + STAGE_GROUP, n))
+                got = poll([(box, src(tid + i * THREADS), 2) for i in group])
+                for k, i in enumerate(group):
+                    for j in range_constexpr(2):
+                        lds_st(
+                            xs,
+                            (tid + i * THREADS) * 2 + j,
+                            got[k][j].bitcast(fx.Float32),
+                        )
+
+        def run_oproj(unit_of, K, cpw, ahead, done=None, passes=1):
+            """``done``: the CTA ran its task already (inside its kda task). With
+            ``passes`` > 1 the rows' K values are staged a part at a time: in pass p
+            wave w runs chunks ``p * WAVES * cpw / passes + w * cpw / passes ..``
+            and ``unit_of(row0, chunk, p)`` reads part p's LDS rows."""
             attn_base = fx.Int64(SY["attn"]) + fx.Int64(peer_slot) * fx.Int64(
                 SY["_part_stride"]
             )
@@ -2288,10 +3056,15 @@ def build_flash_kernel(key: FlashBuild):
                 t = fx.Int32(t)
                 row0 = t * O_TILE
 
-                def u_o(c):
-                    return unit_of(row0, wave * cpw + c)
+                CPP = cpw // passes
 
-                pre = [u_o(c) for c in range(ahead)]
+                def u_o(c, p=0):
+                    if const_expr(passes == 1):
+                        return unit_of(row0, wave * cpw + c)
+                    return unit_of(row0, p * WAVES * CPP + wave * CPP + c, p)
+
+                assert passes > 1 or not WIDE
+                pre = [u_o(c) for c in range(min(ahead, CPP))]
                 if const_expr(kda):
                     # wave w waits for lines w, w + WAVES, .. of the CTA's box (16
                     # kda heads' words a line), then every thread reads the payload
@@ -2303,10 +3076,59 @@ def build_flash_kernel(key: FlashBuild):
                                 [(_uniform(wave) + li * WAVES, 0, BOX_WORDS)],
                             )
                     gpu.barrier()
-                stage_rows(mb("o_in"), K)
-                gpu.barrier()
-                acc = run_units(u_o, cpw, ahead, pre)
-                reduce_rows(1, acc, emit_out(O_TILE))
+                if const_expr(passes == 1):
+                    stage_rows(mb("o_in"), K)
+                    gpu.barrier()
+                    acc = run_units(u_o, cpw, ahead, pre)
+                elif const_expr(WIDE):
+                    # every row group's MFMA a unit; the part's rows K / passes apart
+                    accs = None
+                    if const_expr(O_PLAIN):
+                        # wave w waits for lines w, w + WAVES, .. of the CTA's box (16
+                        # W_UV tasks' words a line)
+                        O_LINES = box_lines(BOXES["box_o_dsa"])
+                        for li in range_constexpr((O_LINES + WAVES - 1) // WAVES):
+                            if _uniform(wave) + li * WAVES < O_LINES:
+                                await_box(
+                                    "box_o_dsa",
+                                    [(_uniform(wave) + li * WAVES, 0, BOX_WORDS)],
+                                )
+                        gpu.barrier()
+                    for p in range_constexpr(passes):
+                        if const_expr(O_PLAIN):
+                            if const_expr(p > 0):
+                                gpu.barrier()
+                            stage_plain_part(mb("o_plain"), K, K // passes, p)
+                        else:
+                            stage_rows_part(mb("o_in"), K, K // passes, p)
+                        gpu.barrier()
+                        accs = run_units_rg(
+                            lambda c, p=p: u_o(c, p),
+                            CPP,
+                            min(ahead, CPP),
+                            K // passes // 2,
+                            pre=pre,
+                            accs=accs,
+                        )
+                        if const_expr(p + 1 < passes):
+                            pre = [u_o(c, p + 1) for c in range(min(ahead, CPP))]
+                            gpu.barrier()
+                else:
+                    acc = [fx.Float32(0.0) for _ in range(4)]
+                    for p in range_constexpr(passes):
+                        stage_rows_part(mb("o_in"), K, K // passes, p)
+                        gpu.barrier()
+                        part = run_units(
+                            lambda c, p=p: u_o(c, p), CPP, min(ahead, CPP), pre
+                        )
+                        acc = [acc[e] + part[e] for e in range(4)]
+                        if const_expr(p + 1 < passes):
+                            pre = [u_o(c, p + 1) for c in range(min(ahead, CPP))]
+                            gpu.barrier()
+                if const_expr(WIDE):
+                    reduce_rows_rg(1, accs, emit_out(O_TILE))
+                else:
+                    reduce_rows(1, acc, emit_out(O_TILE))
                 gpu.barrier()
                 if wave < W:
                     pair_count = S * O_TILE // 2
@@ -2511,11 +3333,29 @@ def build_flash_kernel(key: FlashBuild):
                         QKV_SH,
                     )
 
-                pre = [u8(c) for c in range(4)]
-                wait_ready("box_a_in")
-                stage_plain(mb("a_in"), HIDDEN)
-                gpu.barrier()
-                acc = run_units(u8, QKV_CPW, 4, pre)
+                if const_expr(WIDE):
+
+                    def u8w(kc, lw):
+                        # proj_unit adds the chunk's own B offset
+                        return proj_unit(
+                            QKV8,
+                            r_wqkv,
+                            r_sqkv,
+                            row0,
+                            kc,
+                            HIDDEN,
+                            Q_LORA + KV_LORA,
+                            lw - kc * (64 if QKV8 else 32),
+                            QKV_SH,
+                        )
+
+                    accs = gemv_wide(u8w, QKV8, mb("a_in"), True, "box_a_in")
+                else:
+                    pre = [u8(c) for c in range(4)]
+                    wait_ready("box_a_in")
+                    stage_plain(mb("a_in"), HIDDEN)
+                    gpu.barrier()
+                    acc = run_units(u8, QKV_CPW, 4, pre)
 
                 def emit_qkv(rl, n, v):
                     row = row0 + rl
@@ -2525,7 +3365,10 @@ def build_flash_kernel(key: FlashBuild):
                     else:
                         put(mb("kva"), n * KV_LORA + row - Q_LORA, v)
 
-                reduce_rows(1, acc, emit_qkv)
+                if const_expr(WIDE):
+                    reduce_rows_rg(1, accs, emit_qkv)
+                else:
+                    reduce_rows(1, acc, emit_qkv)
                 gpu.barrier()
 
         def dsa_qkv_bf16(tv, t32):
@@ -2546,11 +3389,18 @@ def build_flash_kernel(key: FlashBuild):
                         r_wb, lrow0, kc, HIDDEN, nrows, n_sel() * XW + kc * 32
                     )
 
-                pre = [ub(c) for c in range(4)]
-                wait_ready("box_a_in")
-                stage_plain(mb("a_in"), HIDDEN)
-                gpu.barrier()
-                acc = run_units(ub, IDX_CPW, 4, pre)
+                if const_expr(WIDE):
+
+                    def ubw(kc, lw, r_wb=r_wb, lrow0=lrow0, nrows=nrows):
+                        return unit_rm(r_wb, lrow0, kc, HIDDEN, nrows, lw)
+
+                    accs = gemv_wide(ubw, False, mb("a_in"), True, "box_a_in")
+                else:
+                    pre = [ub(c) for c in range(4)]
+                    wait_ready("box_a_in")
+                    stage_plain(mb("a_in"), HIDDEN)
+                    gpu.barrier()
+                    acc = run_units(ub, IDX_CPW, 4, pre)
 
                 def emit_idx(rl, n, v):
                     row = tb * QKV_TILE + rl
@@ -2565,7 +3415,10 @@ def build_flash_kernel(key: FlashBuild):
                             bf16_round(v),
                         )
 
-                reduce_rows(1, acc, emit_idx)
+                if const_expr(WIDE):
+                    reduce_rows_rg(1, accs, emit_idx)
+                else:
+                    reduce_rows(1, acc, emit_idx)
                 gpu.barrier()
 
         # ======================================= q_a RMSNorm, one task a row
@@ -2605,6 +3458,13 @@ def build_flash_kernel(key: FlashBuild):
             KVB = t32["kv_block_tokens"]
             KVE = tv["kv_block_elems"]
             KVR = t32["kv_row_elems"]
+
+            def kv_addr(blk, off):
+                """A latent row's byte address (caches can be views of pools past
+                4 GB: 64-bit)."""
+                return tv["kv_cache"] + (
+                    fx.Int64(blk) * KVE + fx.Int64(off * KVR)
+                ) * fx.Int64(KV_BYTES)
             IPB = t32["idx_block_pools"]
             IBB = t32["idx_block_bytes"]
             TBE = t32["tail_block_elems"]
@@ -2623,6 +3483,40 @@ def build_flash_kernel(key: FlashBuild):
                         bo.buffer_load(r, i, vec_width=1, dtype=T.bf16, **ring_cm)
                     )
                 )
+
+            def kv_write(rows):
+                """Each of ``rows`` (MLA slot, live, this thread's normed value of
+                latent element ``tid``) to its cache row, bf16 or E4M3 (the bf16
+                value cast to E4M3, round to nearest even, saturating at 448)."""
+                if const_expr(KV_FP8):
+                    for j in range_constexpr(len(rows)):
+                        v = bf16_round(rows[j][2])
+                        lds_st(
+                            xs,
+                            KVX + j * KV_LORA + tid,
+                            fx.min(fx.max(v, -FP8_MAX), FP8_MAX),
+                        )
+                    gpu.barrier()
+                    for j in range_constexpr(len(rows)):
+                        slot, live = rows[j][0], rows[j][1]
+                        if live & (tid < KV_LORA // 4):
+                            e = KVX + j * KV_LORA + tid * 4
+                            bo.buffer_store(
+                                fp8_pack4(*[lds_ld(xs, e + i) for i in range(4)]),
+                                _rsrc(kv_addr(slot // KVB, slot % KVB)),
+                                tid,
+                                cache_modifier=CM_DEV,
+                            )
+                else:
+                    for j in range_constexpr(len(rows)):
+                        slot, live, v = rows[j]
+                        if live:
+                            bo.buffer_store(
+                                fx.Float32(v).to(fx.BFloat16),
+                                _rsrc(kv_addr(slot // KVB, slot % KVB)),
+                                tid,
+                                cache_modifier=CM_DEV,
+                            )
 
             def cache_row(s):
                 pos = row_word(s, ROW_POS)
@@ -2644,16 +3538,7 @@ def build_flash_kernel(key: FlashBuild):
                 # a padding row (position < 0, or MLA slot 0: SGLang's reserved
                 # dummy, which its graph runner gives pad rows) writes nothing
                 live = (pos >= 0) & (slot > 0)
-                if live:
-                    row_addr = tv["kv_cache"] + (
-                        fx.Int64(slot // KVB) * KVE + fx.Int64((slot % KVB) * KVR)
-                    ) * fx.Int64(2)
-                    bo.buffer_store(
-                        fx.Float32(kv * rstd * g).to(fx.BFloat16),
-                        _rsrc(row_addr),
-                        tid,
-                        cache_modifier=CM_DEV,
-                    )
+                kv_write([(slot, live, kv * rstd * g)])
                 mean = block_sum(lk.select(kraw, fx.Float32(0.0))) * (1.0 / INDEX_DIM)
                 cen = lk.select(kraw - mean, fx.Float32(0.0))
                 var = block_sum(cen * cen) * (1.0 / INDEX_DIM)
@@ -2739,13 +3624,174 @@ def build_flash_kernel(key: FlashBuild):
                 if tid == 0:
                     put(mb("kv_ready"), s, fx.Int32(1))
 
+            def block_sums(vals):
+                """``block_sum`` of each of ``vals`` with one pair of barriers."""
+                n = len(vals)
+                for i in range_constexpr(n):
+                    w = wave_sum(vals[i])
+                    if lane == 0:
+                        lds_st(red, i * WAVES + wave, w)
+                gpu.barrier()
+                out = []
+                for i in range_constexpr(n):
+                    t = lds_ld(red, i * WAVES)
+                    for w in range_constexpr(1, WAVES):
+                        t = t + lds_ld(red, i * WAVES + w)
+                    out.append(t)
+                gpu.barrier()
+                return out
+
+            def cache_chain(s0):
+                """``cache_row`` of a verify chain's VL rows (consecutive positions)
+                at once: one poll, the rows' norms together, then each completed
+                pool, its ring tokens from the chain's own rows or, before the
+                chain, from the ring as the launch found it."""
+                rs = [s0 + j for j in range(VL)]
+                pos = [row_word(r, ROW_POS) for r in rs]
+                slot = [row_word(r, ROW_SLOT) for r in rs]
+                pslot = [row_word(r, ROW_POOL_SLOT) for r in rs]
+                tslot = [row_word(r, ROW_TAIL_SLOT) for r in rs]
+                g = ld_bf16(r_gkv, tid)
+                d = fx.min(tid, INDEX_DIM - 1)
+                lk = tid < INDEX_DIM
+                lnw, lnb = ld_f32(r_lnw, d), ld_f32(r_lnb, d)
+                specs = []
+                for r in rs:
+                    specs += [
+                        (mb("kva"), r * KV_LORA + tid),
+                        (mb("ik"), r * INDEX_DIM + d),
+                        (mb("ig"), r * INDEX_DIM + d),
+                    ]
+                got = getf_many(specs)
+                kv = [got[3 * j] for j in range(VL)]
+                kraw = [got[3 * j + 1] for j in range(VL)]
+                graw = [got[3 * j + 2] for j in range(VL)]
+                # every row's ring rows: the chain's tail slot is its request's
+                tail_row = (
+                    fx.Int64(fx.max(tslot[0], 0) // KPOOL) * fx.Int64(TBE) * fx.Int64(2)
+                )
+                r_tail = _rsrc(tv["tail_k"] + tail_row)
+                r_gate = _rsrc(tv["tail_g"] + tail_row)
+                # the KPOOL - 1 ring tokens before the chain, before it writes any
+                old_g, old_k = [], []
+                for jj in range_constexpr(KPOOL - 1):
+                    p = fx.max(pos[0] - (KPOOL - 1) + jj, 0)
+                    ring = p % TAIL * INDEX_DIM + d
+                    old_g.append(ring_ld(r_gate, ring))
+                    old_k.append(ring_ld(r_tail, ring))
+                sums = block_sums(
+                    [v * v for v in kv] + [lk.select(k, fx.Float32(0.0)) for k in kraw]
+                )
+                cen = []
+                for j in range_constexpr(VL):
+                    mean = sums[VL + j] * (1.0 / INDEX_DIM)
+                    cen.append(lk.select(kraw[j] - mean, fx.Float32(0.0)))
+                var = block_sums([c * c for c in cen])
+                kv_write(
+                    [
+                        (
+                            slot[j],
+                            (pos[j] >= 0) & (slot[j] > 0),
+                            kv[j] * _rsq(sums[j] * (1.0 / KV_LORA) + EPS) * g,
+                        )
+                        for j in range(VL)
+                    ]
+                )
+                kn = []
+                for j in range_constexpr(VL):
+                    live = (pos[j] >= 0) & (slot[j] > 0)
+                    kn.append(
+                        bf16_round(
+                            cen[j] * _rsq(var[j] * (1.0 / INDEX_DIM) + INDEX_EPS) * lnw
+                            + lnb
+                        )
+                    )
+                    if live & (tslot[j] >= 0) & lk:
+                        e = fx.max(pos[j], 0) % TAIL * INDEX_DIM + d
+                        bo.buffer_store(
+                            kn[j].to(fx.BFloat16), r_tail, e, cache_modifier=CM_DEV
+                        )
+                        bo.buffer_store(
+                            graw[j].to(fx.BFloat16), r_gate, e, cache_modifier=CM_DEV
+                        )
+                for j in range_constexpr(VL):
+                    live = (pos[j] >= 0) & (slot[j] > 0)
+                    phase = fx.max(pos[j], 0) % KPOOL
+                    complete = live & (pslot[j] >= 0) & (phase == KPOOL - 1)
+                    if complete:
+                        if lk:
+                            sj, kj = [], []
+                            for jj in range_constexpr(KPOOL - 1):
+                                c = j - (KPOOL - 1) + jj
+                                if const_expr(c >= 0):
+                                    sj.append(bf16_round(graw[c]))
+                                    kj.append(kn[c])
+                                else:
+                                    sj.append(old_g[c + KPOOL - 1])
+                                    kj.append(old_k[c + KPOOL - 1])
+                            sj.append(graw[j])
+                            kj.append(kn[j])
+                            sj = [
+                                sj[i] + ld_f32(r_ape, i * INDEX_DIM + d)
+                                for i in range(KPOOL)
+                            ]
+                            mx = sj[0]
+                            for i in range_constexpr(1, KPOOL):
+                                mx = fx.max(mx, sj[i])
+                            num = fx.Float32(0.0)
+                            den = fx.Float32(0.0)
+                            for i in range_constexpr(KPOOL):
+                                pe = _exp(sj[i] - mx)
+                                den = den + pe
+                                num = num + kj[i] * pe
+                            lds_st(xs, d, bf16_round(div(num, den)))
+                        gpu.barrier()
+                        if wave == 0:
+                            x0, x1 = fwht128(lds_ld(xs, lane), lds_ld(xs, lane + 64))
+                            q0, q1, kscale = ue8m0_quant(bf16_round(x0), bf16_round(x1))
+                            lds_st(xs, INDEX_DIM + lane, q0)
+                            lds_st(xs, INDEX_DIM + lane + 64, q1)
+                            if lane == 0:
+                                lds_st(misc, 0, kscale)
+                        gpu.barrier()
+                        r_icache = _rsrc(
+                            tv["idx_cache"] + fx.Int64(pslot[j] // IPB) * fx.Int64(IBB)
+                        )
+                        poff = pslot[j] % IPB
+                        if tid < INDEX_DIM // 4:
+                            d4 = tid * 4
+                            word = fp8_pack4(
+                                *[lds_ld(xs, INDEX_DIM + d4 + i) for i in range(4)]
+                            )
+                            byte = (
+                                (poff // 16) * (16 * INDEX_DIM)
+                                + (d4 // 16) * 256
+                                + (poff % 16) * 16
+                                + d4 % 16
+                            )
+                            bo.buffer_store(
+                                word, r_icache, byte // 4, cache_modifier=CM_DEV
+                            )
+                        if tid == 0:
+                            bo.buffer_store(
+                                lds_ld(misc, 0),
+                                r_icache,
+                                IPB * INDEX_DIM // 4 + poff,
+                                cache_modifier=CM_DEV,
+                            )
+                        gpu.barrier()
+                rocdl.s_waitcnt(vmcnt=0)
+                gpu.barrier()
+                if tid == 0:
+                    for r in rs:
+                        put(mb("kv_ready"), r, fx.Int32(1))
+
             gpu.barrier()
             for t in range(start("cache"), S, G):
                 s = fx.Int32(t)
                 if const_expr(VERIFY):
                     if (s % VL == 0) & (s < NREQ * VL):
-                        for j in range_constexpr(VL):
-                            cache_row(s + j)
+                        cache_chain(s)
                     if const_expr(NREQ * VL < S):
                         if s >= NREQ * VL:
                             cache_row(s)
@@ -2777,8 +3823,12 @@ def build_flash_kernel(key: FlashBuild):
                 pre = [u_qb(c) for c in range(QB_AHEAD)]
                 stage_rows(mb("q_an"), Q_LORA)
                 gpu.barrier()
-                acc = run_units(u_qb, QB_CPW, QB_AHEAD, pre)
-                reduce_rows(2, acc, emit_out(QB_TILE))
+                if const_expr(WIDE):
+                    accs = run_units_rg(u_qb, QB_CPW, QB_AHEAD, Q_LORA // 2, pre=pre)
+                    reduce_rows_rg(2, accs, emit_out(QB_TILE))
+                else:
+                    acc = run_units(u_qb, QB_CPW, QB_AHEAD, pre)
+                    reduce_rows(2, acc, emit_out(QB_TILE))
                 gpu.barrier()
                 if tid < S * QB_TILE // 4:
                     s = tid // (QB_TILE // 4)
@@ -2829,24 +3879,27 @@ def build_flash_kernel(key: FlashBuild):
                 stage_rows(mb("q_an"), Q_LORA)
                 gpu.barrier()
                 zero = [fx.Float32(0.0) for _ in range(4)]
-                for c in range_constexpr(IQ_UPW):
-                    tile = mma_units(zero, [pre[c]])
-                    fx.ptr_store(
-                        fx.Vector.from_elements(tile, fx.Float32),
-                        part + ((wave * IQ_UPW + c) * 64 + lane) * 4,
-                    )
-                gpu.barrier()
-                # C[r][n] sits in lane n + 16 (r // 4), element r % 4
-                if tid < S * 16:
-                    r = tid % 16
-                    n = tid // 16
-                    tot = fx.Float32(0.0)
-                    for k in range_constexpr(WAVES * IQ_UPW):
-                        tot = tot + lds_ld(
-                            part, (k * 64 + n + 16 * (r // 4)) * 4 + r % 4
+                # (WIDE: a row group at a time through the units' tiles)
+                for g in range_constexpr(NG):
+                    GN = min(16, S - 16 * g)
+                    for c in range_constexpr(IQ_UPW):
+                        tile = mma_units(zero, [shift_unit(pre[c], g, Q_LORA // 2)])
+                        fx.ptr_store(
+                            fx.Vector.from_elements(tile, fx.Float32),
+                            part + ((wave * IQ_UPW + c) * 64 + lane) * 4,
                         )
-                    lds_st(outs, n * 16 + r, bf16_round(tot))
-                gpu.barrier()
+                    gpu.barrier()
+                    # C[r][n] sits in lane n + 16 (r // 4), element r % 4
+                    if tid < GN * 16:
+                        r = tid % 16
+                        n = tid // 16
+                        tot = fx.Float32(0.0)
+                        for k in range_constexpr(WAVES * IQ_UPW):
+                            tot = tot + lds_ld(
+                                part, (k * 64 + n + 16 * (r // 4)) * 4 + r % 4
+                            )
+                        lds_st(outs, (n + 16 * g) * 16 + r, bf16_round(tot))
+                    gpu.barrier()
                 if tid < S * 4:
                     n = tid // 4
                     r = (tid % 4) * 4
@@ -2863,23 +3916,25 @@ def build_flash_kernel(key: FlashBuild):
             for t in range(start("iq_quant"), n_heads, G):
                 head = fx.Int32(t)
                 # an instance no index_q task has: the last slice releases the wait
-                if tid < S * INDEX_DIM // 4:
-                    n = tid // (INDEX_DIM // 4)
-                    j = (tid % (INDEX_DIM // 4)) * 4
-                    v = poll(
-                        [
-                            (
-                                mb("iq"),
-                                (n * INDEX_HEADS * INDEX_DIM + head * INDEX_DIM + j)
-                                // 2,
-                                2,
-                            )
-                        ]
-                    )[0]
-                    for i in range_constexpr(2):
-                        lo, hi = bf2_f32(v[i])
-                        lds_st(xs, n * INDEX_DIM + j + 2 * i, lo)
-                        lds_st(xs, n * INDEX_DIM + j + 2 * i + 1, hi)
+                for qi in range_constexpr((S * INDEX_DIM // 4 + THREADS - 1) // THREADS):
+                    qq = tid + qi * THREADS
+                    if qq < S * INDEX_DIM // 4:
+                        n = qq // (INDEX_DIM // 4)
+                        j = (qq % (INDEX_DIM // 4)) * 4
+                        v = poll(
+                            [
+                                (
+                                    mb("iq"),
+                                    (n * INDEX_HEADS * INDEX_DIM + head * INDEX_DIM + j)
+                                    // 2,
+                                    2,
+                                )
+                            ]
+                        )[0]
+                        for i in range_constexpr(2):
+                            lo, hi = bf2_f32(v[i])
+                            lds_st(xs, n * INDEX_DIM + j + 2 * i, lo)
+                            lds_st(xs, n * INDEX_DIM + j + 2 * i + 1, hi)
                 gpu.barrier()
                 # row wave + WAVES i a wave
                 for wi in range_constexpr((S + WAVES - 1) // WAVES):
@@ -2900,15 +3955,17 @@ def build_flash_kernel(key: FlashBuild):
                                 w_h * qscale * IQW_SCALE,
                             )
                 gpu.barrier()
-                if tid < S * INDEX_DIM // 4:
-                    s = tid // (INDEX_DIM // 4)
-                    j = tid % (INDEX_DIM // 4)
-                    q8 = (S + s) * INDEX_DIM + 4 * j
-                    put(
-                        mb("iq8"),
-                        (s * INDEX_HEADS + head) * (INDEX_DIM // 4) + j,
-                        fp8_pack4(*[lds_ld(xs, q8 + i) for i in range(4)]),
-                    )
+                for qi in range_constexpr((S * INDEX_DIM // 4 + THREADS - 1) // THREADS):
+                    qq = tid + qi * THREADS
+                    if qq < S * INDEX_DIM // 4:
+                        s = qq // (INDEX_DIM // 4)
+                        j = qq % (INDEX_DIM // 4)
+                        q8 = (S + s) * INDEX_DIM + 4 * j
+                        put(
+                            mb("iq8"),
+                            (s * INDEX_HEADS + head) * (INDEX_DIM // 4) + j,
+                            fp8_pack4(*[lds_ld(xs, q8 + i) for i in range(4)]),
+                        )
                 gpu.barrier()
 
         # ========== absorbed query q_lat = W_UK^T q_nope: 128 latent rows a task
@@ -2953,16 +4010,20 @@ def build_flash_kernel(key: FlashBuild):
                                 v[j].bitcast(fx.Float32),
                             )
                 gpu.barrier()
-                acc = run_units(u_uk, UK_CPW, UK_CPW, pre)
-                if lane % 16 < S:
-                    put_bf(
-                        mb("q_lat"),
-                        ((lane % 16) * MH + head) * KV_LORA
-                        + (t % UK_PER_HEAD) * UK_TILE
-                        + wave * 16
-                        + 4 * (lane // 16),
-                        [acc[e] for e in range(4)],
-                    )
+                if const_expr(WIDE):
+                    accs = run_units_rg(u_uk, UK_CPW, UK_CPW, NOPE_DIM // 2, pre=pre)
+                else:
+                    accs = [run_units(u_uk, UK_CPW, UK_CPW, pre)]
+                for g in range_constexpr(NG):
+                    if lane % 16 + 16 * g < S:
+                        put_bf(
+                            mb("q_lat"),
+                            ((lane % 16 + 16 * g) * MH + head) * KV_LORA
+                            + (t % UK_PER_HEAD) * UK_TILE
+                            + wave * 16
+                            + 4 * (lane // 16),
+                            [accs[g][e] for e in range(4)],
+                        )
                 gpu.barrier()
 
         # ===== index scores of a row's complete pools: 256 pools a task
@@ -3156,10 +4217,273 @@ def build_flash_kernel(key: FlashBuild):
                             )
                     gpu.barrier()
 
+        # ====== top-512 pools of a row on a CTA a slice of its pools: each slice keeps
+        # its keys in registers; four byte digits, each a 256-bin histogram a slice
+        # that every slice of the row sums, fix the 512th key T and the ties it takes;
+        # then each slice's counts place its pools where the one-CTA select puts them
+        # (``dsa_iselect_one``): the keys above T's bin at the level that select
+        # resolves (20, 8 or 0 bits, by T's bins against SEL_CAP), the rest of the
+        # keys above T, then the first ties, each in pool order. A slice writes its
+        # pools' tokens, slice 0 the row's tail tokens. Rows of at most ISEL_ONE_POOLS
+        # pools run the one-CTA select in their slice 0 task.
+        ISEL_SLICE = THREADS * ISEL_ITEMS
+        ISEL_GROUPS = THREADS // 128
+
+        def dsa_iselect_slices(tv, t32):
+            hist = fx.recast_iter(fx.Int32, xs)
+            part = fx.recast_iter(fx.Int32, xs + 256)
+            r_tok = _rsrc(mb("tok_sel"), S * SEL_STRIDE * 8)
+
+            def radix_key(bits):
+                return (bits >= 0).select(bits ^ fx.Int32(-(2**31)), ~bits)
+
+            def ones(flags):
+                n = fx.Int32(0)
+                for f in flags:
+                    n = n + f.select(fx.Int32(1), fx.Int32(0))
+                return n
+
+            def block_scan(vals):
+                """Exclusive block scans of int32 ``vals`` (thread order), totals."""
+                incl = [
+                    fx.coop.warp_inclusive_scan(v, fx.ReductionOp.ADD, width=64)
+                    for v in vals
+                ]
+                if lane == 63:
+                    for i in range_constexpr(len(vals)):
+                        lds_st(keys, 256 + i * WAVES + wave, incl[i])
+                gpu.barrier()
+                excl, tots = [], []
+                for i in range_constexpr(len(vals)):
+                    before, tot = fx.Int32(0), fx.Int32(0)
+                    for w in range_constexpr(WAVES):
+                        c = lds_ld(keys, 256 + i * WAVES + w)
+                        before = before + (wave > w).select(c, fx.Int32(0))
+                        tot = tot + c
+                    excl.append(before + incl[i] - vals[i])
+                    tots.append(tot)
+                gpu.barrier()
+                return excl, tots
+
+            def select_digit(shift, prefix, remain):
+                digit = 255 - fx.min(tid, 255)
+                cnt = (tid < 256).select(lds_ld(keys, digit), fx.Int32(0))
+                inclusive = fx.coop.warp_inclusive_scan(
+                    cnt, fx.ReductionOp.ADD, width=64
+                )
+                wave_total = read_lane_i32(inclusive, 63)
+                if (wave < 4) & (lane == 63):
+                    lds_st(keys, 256 + wave, wave_total)
+                gpu.barrier()
+                before_wave = fx.Int32(0)
+                for w in range_constexpr(4):
+                    before_wave = before_wave + (wave > w).select(
+                        lds_ld(keys, 256 + w), fx.Int32(0)
+                    )
+                above = before_wave + inclusive - cnt
+                hit = (tid < 256) & (above < remain) & (above + cnt >= remain)
+                gpu.barrier()
+                if hit:
+                    lds_st(keys, 256, fx.Int32(prefix | (fx.Uint32(digit) << shift)))
+                    lds_st(keys, 257, remain - above)
+                gpu.barrier()
+                return fx.Uint32(lds_ld(keys, 256)), lds_ld(keys, 257)
+
+            def store_tokens(take, s, slot, pool):
+                """Row ``s``'s selected slot ``slot``: the pool's KPOOL tokens, if
+                ``take`` (else past num_records, dropped)."""
+                for q in range_constexpr(0, KPOOL, 2):
+                    i = take.select(
+                        s * SEL_STRIDE + slot * KPOOL + q, fx.Int32(S * SEL_STRIDE)
+                    )
+                    bo.buffer_store(
+                        fx.Vector.from_elements(
+                            [pool * KPOOL + q, tag, pool * KPOOL + q + 1, tag],
+                            fx.Int32,
+                        ),
+                        r_tok,
+                        i * 2,
+                        cache_modifier=CM_DEV,
+                    )
+
+            # task s < S: row s's slice 0 (the one-CTA build's CTA for row s), then
+            # every row's slices 1 ..
+            for t in range(start("iselect"), S * ISEL_K, G):
+                t = fx.Int32(t)
+                u = fx.max(t - S, fx.Int32(0))
+                s = (t < S).select(t, u // max(ISEL_K - 1, 1))
+                sl = (t < S).select(fx.Int32(0), 1 + u % max(ISEL_K - 1, 1))
+                pos = row_word(s, ROW_POS)
+                bound, scored, _ = row_keys(pos)
+                n_sl = (bound + ISEL_SLICE - 1) // ISEL_SLICE
+                if scored & (bound <= ISEL_ONE_POOLS) & (sl == 0):
+                    dsa_iselect_one(tv, t32, row=s)
+                if scored & (bound > ISEL_ONE_POOLS) & (sl < n_sl):
+                    count = fx.Int32(TOPK_POOLS)
+                    first = sl * ISEL_SLICE + tid * ISEL_ITEMS
+                    items = [first + j for j in range(ISEL_ITEMS)]
+                    valid = [i < bound for i in items]
+                    got = poll(
+                        [
+                            (mb("iscores"), s * MAXP + fx.min(i, bound - 1), 1)
+                            for i in items
+                        ]
+                    )
+                    kk = [fx.Uint32(radix_key(v[0])) for v in got]
+                    prefix, remain = fx.Uint32(0), count
+                    digits = (
+                        (24, 0),
+                        (16, 0xFF000000),
+                        (8, 0xFFFF0000),
+                        (0, 0xFFFFFF00),
+                    )
+                    for lv in range_constexpr(ISEL_DIGITS):
+                        shift, pmask = digits[lv]
+                        if tid < 256:
+                            lds_st(hist, tid, fx.Int32(0))
+                        gpu.barrier()
+                        for j in range_constexpr(ISEL_ITEMS):
+                            k = kk[j]
+                            if valid[j] & ((k & fx.Uint32(pmask)) == prefix):
+                                fx.atomic_add(
+                                    hist + fx.Int32((k >> shift) & fx.Uint32(255)),
+                                    fx.Int32(1),
+                                    syncscope="workgroup",
+                                )
+                        gpu.barrier()
+                        h0 = (s * ISEL_DIGITS + lv) * ISEL_K
+                        if tid < 256:
+                            put(mb("isel_h"), (h0 + sl) * 256 + tid, lds_ld(hist, tid))
+                        # thread: bins 2 b, 2 b + 1 of every ISEL_GROUPS-th slice
+                        grp, b = tid // 128, tid % 128
+                        n_per = (ISEL_K + ISEL_GROUPS - 1) // ISEL_GROUPS
+                        sls = [grp + ISEL_GROUPS * i for i in range(n_per)]
+                        hv = poll(
+                            [
+                                (
+                                    mb("isel_h"),
+                                    (h0 + fx.min(j, n_sl - 1)) * 256 + 2 * b,
+                                    2,
+                                )
+                                for j in sls
+                            ]
+                        )
+                        c0, c1 = fx.Int32(0), fx.Int32(0)
+                        for i in range_constexpr(n_per):
+                            on = sls[i] < n_sl
+                            c0 = c0 + on.select(hv[i][0], fx.Int32(0))
+                            c1 = c1 + on.select(hv[i][1], fx.Int32(0))
+                        lds_st(part, grp * 256 + 2 * b, c0)
+                        lds_st(part, grp * 256 + 2 * b + 1, c1)
+                        gpu.barrier()
+                        if tid < 256:
+                            tot = lds_ld(part, tid)
+                            for g in range_constexpr(1, ISEL_GROUPS):
+                                tot = tot + lds_ld(part, g * 256 + tid)
+                            lds_st(keys, tid, tot)
+                        gpu.barrier()
+                        prefix, remain = select_digit(shift, prefix, remain)
+                    T = prefix
+                    above20 = [v & ((k >> 20) > (T >> 20)) for v, k in zip(valid, kk)]
+                    above8 = [v & ((k >> 8) > (T >> 8)) for v, k in zip(valid, kk)]
+                    above = [v & (k > T) for v, k in zip(valid, kk)]
+                    ties = [v & (k == T) for v, k in zip(valid, kk)]
+                    bin12 = [v & ((k >> 20) == (T >> 20)) for v, k in zip(valid, kk)]
+                    bin24 = [v & ((k >> 8) == (T >> 8)) for v, k in zip(valid, kk)]
+                    _, tots = block_scan(
+                        [
+                            ones(above20) + ones(above8) * 65536,
+                            ones(above) + ones(ties) * 65536,
+                            ones(bin12) + ones(bin24) * 65536,
+                        ]
+                    )
+                    # this slice's counts: above 20 / 8 / 0, ties, T's 12- and 24-bit bins
+                    mine = [
+                        tots[0] & 0xFFFF,
+                        tots[0] >> 16,
+                        tots[1] & 0xFFFF,
+                        tots[1] >> 16,
+                        tots[2] & 0xFFFF,
+                        tots[2] >> 16,
+                    ]
+                    c0 = (s * ISEL_K + sl) * ISEL_COUNTS
+                    if tid < len(mine):
+                        v = mine[0]
+                        for i in range_constexpr(1, len(mine)):
+                            v = (tid == i).select(mine[i], v)
+                        put(mb("isel_c"), c0 + tid, v)
+                    # wave 0, lane j: slice j's counts; the slices before this one's
+                    # sums and the row's totals -> LDS keys 288 ..
+                    if wave == 0:
+                        j = fx.min(lane, n_sl - 1)
+                        on = lane < n_sl
+                        cv = poll(
+                            [
+                                (
+                                    mb("isel_c"),
+                                    (s * ISEL_K + j) * ISEL_COUNTS + 2 * q,
+                                    2,
+                                )
+                                for q in range(3)
+                            ]
+                        )
+                        w = [
+                            on.select(cv[q // 2][q % 2], fx.Int32(0)) for q in range(6)
+                        ]
+                        inc = [
+                            fx.coop.warp_inclusive_scan(v, fx.ReductionOp.ADD, width=64)
+                            for v in w
+                        ]
+                        row_tot = [read_lane_i32(v, 63) for v in inc]
+                        if lane == sl:
+                            for q in range_constexpr(4):
+                                lds_st(keys, 288 + q, inc[q] - w[q])
+                        if lane == 0:
+                            for q in range_constexpr(6):
+                                lds_st(keys, 292 + q, row_tot[q])
+                    gpu.barrier()
+                    pre = [lds_ld(keys, 288 + q) for q in range(4)]
+                    tot = [lds_ld(keys, 292 + q) for q in range(6)]
+                    gpu.barrier()
+                    use20 = tot[4] <= SEL_CAP
+                    use8 = (tot[4] > SEL_CAP) & (tot[5] <= SEL_CAP)
+                    pa = use20.select(pre[0], use8.select(pre[1], pre[2]))
+                    ta = use20.select(tot[0], use8.select(tot[1], tot[2]))
+                    pb = pre[2] - pa
+                    pe = pre[3]
+                    tie0 = count - remain
+                    ga = [
+                        use20.select(a20, use8.select(a8, a0))
+                        for a20, a8, a0 in zip(above20, above8, above)
+                    ]
+                    # above T in T's bin at that level (none at level 0)
+                    gb = [
+                        a & use20.select(b12, use8.select(b24, ti))
+                        for a, b12, b24, ti in zip(above, bin12, bin24, ties)
+                    ]
+                    excl, _ = block_scan([ones(ga) + ones(gb) * 65536, ones(ties)])
+                    ra = pa + (excl[0] & 0xFFFF)
+                    rb = ta + pb + (excl[0] >> 16)
+                    re = pe + excl[1]
+                    for j in range_constexpr(ISEL_ITEMS):
+                        take_tie = ties[j] & (re < remain)
+                        slot = ga[j].select(ra, gb[j].select(rb, tie0 + re))
+                        store_tokens(ga[j] | gb[j] | take_tie, s, slot, items[j])
+                        ra = ra + ga[j].select(fx.Int32(1), fx.Int32(0))
+                        rb = rb + gb[j].select(fx.Int32(1), fx.Int32(0))
+                        re = re + ties[j].select(fx.Int32(1), fx.Int32(0))
+                    if (sl == 0) & (tid < (pos + 1) - bound * KPOOL):
+                        put(
+                            mb("tok_sel"),
+                            s * SEL_STRIDE + TOPK_TOKENS + tid,
+                            bound * KPOOL + tid,
+                        )
+
         # ====== top-512 pools of a row (one CTA a row), then the attended tokens:
         # the pools' 2048 tokens, then the row's tail tokens past its last complete
         # pool.
-        def dsa_iselect(tv, t32):
+        def dsa_iselect_one(tv, t32, row=None):
+            """Every row a task, or only ``row`` (in a task of the slice select)."""
             hist = fx.recast_iter(fx.Int32, xs)
             r_scores = _rsrc(mb("iscores"))
 
@@ -3190,7 +4514,7 @@ def build_flash_kernel(key: FlashBuild):
                 gpu.barrier()
                 return fx.Uint32(lds_ld(keys, 256)), lds_ld(keys, 257)
 
-            for t in range(start("iselect"), S, G):
+            def one_row(t):
                 s = fx.Int32(t)
                 pos = row_word(s, ROW_POS)
                 bound, scored, _ = row_keys(pos)
@@ -3587,6 +4911,12 @@ def build_flash_kernel(key: FlashBuild):
                         if c24 > SEL_CAP:
                             full_radix()
 
+            if const_expr(row is None):
+                for t in range(start("iselect"), S, G):
+                    one_row(t)
+            else:
+                one_row(row)
+
         # ================= sparse MLA split: 64 selected keys x HT heads a task
         # Scored rows attend to the tokens the index selected plus their tail, other
         # rows to every token. Splits past the row's keys do nothing (split 0
@@ -3597,6 +4927,13 @@ def build_flash_kernel(key: FlashBuild):
             KVB = t32["kv_block_tokens"]
             KVE = tv["kv_block_elems"]
             KVR = t32["kv_row_elems"]
+
+            def kv_addr(blk, off):
+                """A latent row's byte address (caches can be views of pools past
+                4 GB: 64-bit)."""
+                return tv["kv_cache"] + (
+                    fx.Int64(blk) * KVE + fx.Int64(off * KVR)
+                ) * fx.Int64(KV_BYTES)
             KPW = SPLIT_KEYS // WAVES
             HPW = HT // WAVES
             N_TAIL = S * HG
@@ -3625,18 +4962,28 @@ def build_flash_kernel(key: FlashBuild):
                         lds_st(keys, SPLIT_KEYS + lane, tok % KVB)
 
                     def kv_row(blk, off):
-                        return fx.Vector(
-                            bo.buffer_load(
-                                _rsrc(
-                                    tv["kv_cache"]
-                                    + (fx.Int64(blk) * KVE + fx.Int64(off * KVR))
-                                    * fx.Int64(2)
-                                ),
-                                lane * 4,
-                                vec_width=4,
-                                dtype=T.i32,
+                        """The lane's 8 latent values of a key, bf16 (E4M3 bytes
+                        converted exactly)."""
+                        if const_expr(KV_FP8):
+                            raw = fx.Vector(
+                                bo.buffer_load(
+                                    _rsrc(kv_addr(blk, off)),
+                                    lane * 2,
+                                    vec_width=2,
+                                    dtype=T.i32,
+                                )
                             )
-                        )
+                            row = _fp8_to_bf16x8(raw[0], raw[1])
+                        else:
+                            row = fx.Vector(
+                                bo.buffer_load(
+                                    _rsrc(kv_addr(blk, off)),
+                                    lane * 4,
+                                    vec_width=4,
+                                    dtype=T.i32,
+                                )
+                            )
+                        return row
 
                     kidx = t * SPLIT_KEYS + lane
                     # A task that reads the selection waits for it: wave 0 polls its 64
@@ -3826,6 +5173,513 @@ def build_flash_kernel(key: FlashBuild):
                             put(mb("sp_l"), ml, m_l[j][1])
                     gpu.barrier()
 
+        def merge_split(s, head, n_used, SPH):
+            """The (row, head)'s split partials merged: bf16 pairs in LDS words
+            0 .. KV_LORA / 2."""
+            if wave == 0:  # split weights exp(m - M) / L -> misc[split]
+                spi = fx.min(lane, n_used - 1)
+                sp_ml = (s * N_SPLIT + spi) * MH + head
+                mlv = poll([(mb("sp_m"), sp_ml, 1), (mb("sp_l"), sp_ml, 1)])
+                ok_sp = lane < n_used
+                m_sp = ok_sp.select(mlv[0][0].bitcast(fx.Float32), fx.Float32(NEG))
+                l_sp = ok_sp.select(mlv[1][0].bitcast(fx.Float32), fx.Float32(0.0))
+                m_all = wave_max(m_sp)
+                w_sp = _exp(m_sp - m_all)
+                den = wave_sum(l_sp * w_sp)
+                if lane < N_SPLIT:
+                    lds_st(
+                        misc,
+                        lane,
+                        ok_sp.select(
+                            w_sp * (den > 0.0).select(_rcp(den), fx.Float32(0.0)),
+                            fx.Float32(0.0),
+                        ),
+                    )
+            gpu.barrier()
+            dp = tid % (KV_LORA // 2)
+            hf = tid // (KV_LORA // 2)
+            got = poll(
+                [
+                    (
+                        mb("sp_acc"),
+                        (
+                            (s * N_SPLIT + fx.min(hf * SPH + q, n_used - 1)) * MH
+                            + head
+                        )
+                        * (KV_LORA // 2)
+                        + dp,
+                        1,
+                    )
+                    for q in range(SPH)
+                ]
+            )
+            o0 = fx.Float32(0.0)
+            o1 = fx.Float32(0.0)
+            for q in range_constexpr(SPH):
+                wj = lds_ld(misc, hf * SPH + q)
+                a0, a1 = bf2_f32(got[q][0])
+                o0 = o0 + a0 * wj
+                o1 = o1 + a1 * wj
+            # the split past the first BASE_SPLITS (the tail's keys) joins the
+            # second half
+            if (n_used > BASE_SPLITS) & (hf == 1):
+                last = poll(
+                    [
+                        (
+                            mb("sp_acc"),
+                            ((s * N_SPLIT + BASE_SPLITS) * MH + head)
+                            * (KV_LORA // 2)
+                            + dp,
+                            1,
+                        )
+                    ]
+                )[0][0]
+                wj = lds_ld(misc, BASE_SPLITS)
+                a0, a1 = bf2_f32(last)
+                o0 = o0 + a0 * wj
+                o1 = o1 + a1 * wj
+            lds_st(red, (hf * (KV_LORA // 2) + dp) * 2, o0)
+            lds_st(red, (hf * (KV_LORA // 2) + dp) * 2 + 1, o1)
+            gpu.barrier()
+            if tid < KV_LORA // 2:
+                o0 = lds_ld(red, tid * 2) + lds_ld(red, (KV_LORA // 2 + tid) * 2)
+                o1 = lds_ld(red, tid * 2 + 1) + lds_ld(
+                    red, (KV_LORA // 2 + tid) * 2 + 1
+                )
+                lds_st(xs, tid, bf16_pair(o0, o1))
+            gpu.barrier()
+
+        def dsa_split_wide(tv, t32):
+            """WIDE: a task all MH heads of a row's 64 keys (two 16-head MFMA column
+            groups), so each key is gathered once a row, not once a head group."""
+            HTW = MH
+            NHG = HTW // 16
+            KVB = t32["kv_block_tokens"]
+            KVE = tv["kv_block_elems"]
+            KVR = t32["kv_row_elems"]
+
+            def kv_addr(blk, off):
+                """A latent row's byte address (caches can be views of pools past
+                4 GB: 64-bit)."""
+                return tv["kv_cache"] + (
+                    fx.Int64(blk) * KVE + fx.Int64(off * KVR)
+                ) * fx.Int64(KV_BYTES)
+            KPW = SPLIT_KEYS // WAVES
+            HPW = HTW // WAVES
+            N_TAIL = S
+            ktile = xs + HTW * QS
+            # the second head group's scores, past the keys
+            red2 = ktile + SPLIT_KEYS * QS
+            pl = xs  # q is dead once the scores are in ``red``
+            for tt in range(start("split"), S * N_SPLIT, G):
+                tt = fx.Int32(tt)
+                is_tail = tt < N_TAIL
+                rt = tt - N_TAIL
+                s = is_tail.select(tt, rt // BASE_SPLITS)
+                hg = fx.Int32(0)
+                t = is_tail.select(fx.Int32(BASE_SPLITS), rt % BASE_SPLITS)
+                pos = row_word(s, ROW_POS)
+                bound, long_row, nk = row_keys(pos)
+                picked_keys = long_row & (t < BASE_SPLITS)
+                n_used = fx.max((nk + SPLIT_KEYS - 1) // SPLIT_KEYS, fx.Int32(1))
+                if t < n_used:
+                    bt = row_word(s, ROW_BT)
+                    r_bt = _rsrc(
+                        page_table + fx.Int64(bt) * fx.Int64(pt_stride) * fx.Int64(4)
+                    )
+
+                    def resolve(tok):
+                        """Wave 0: lane's key's latent block and offset -> LDS keys."""
+                        lds_st(keys, lane, ld_i32(r_bt, tok // KVB))
+                        lds_st(keys, SPLIT_KEYS + lane, tok % KVB)
+
+                    def kv_row(blk, off):
+                        """The lane's 8 latent values of a key, bf16 (E4M3 bytes
+                        converted exactly)."""
+                        if const_expr(KV_FP8):
+                            raw = fx.Vector(
+                                bo.buffer_load(
+                                    _rsrc(kv_addr(blk, off)),
+                                    lane * 2,
+                                    vec_width=2,
+                                    dtype=T.i32,
+                                )
+                            )
+                            row = _fp8_to_bf16x8(raw[0], raw[1])
+                        else:
+                            row = fx.Vector(
+                                bo.buffer_load(
+                                    _rsrc(kv_addr(blk, off)),
+                                    lane * 4,
+                                    vec_width=4,
+                                    dtype=T.i32,
+                                )
+                            )
+                        return row
+
+                    kidx = t * SPLIT_KEYS + lane
+                    # A task that reads the selection waits for it: wave 0 polls its 64
+                    # tagged tokens and the cache's flag together, then acquires; the
+                    # barrier below orders the other waves' loads after it. Any other task
+                    # knows its tokens and gathers them at once; of those only the row's
+                    # own token (its last key) is written by this launch's cache task, and
+                    # it is read again once kv_ready is in.
+                    if picked_keys:
+                        if wave == 0:
+                            picked = poll(
+                                [(mb("tok_sel"), s * SEL_STRIDE + kidx, 1)]
+                                + chain_ready(s)
+                            )[0][0]
+                            fx.memory_fence(
+                                ordering=fx.AtomicOrdering.Acquire, syncscope="agent"
+                            )
+                            resolve((kidx < nk).select(picked, fx.Int32(0)))
+                    else:
+                        if wave == 0:
+                            if const_expr(VERIFY):
+                                # the chain's earlier rows' keys are among the
+                                # task's: wait for all of them first
+                                poll(chain_ready(s))
+                                fx.memory_fence(
+                                    ordering=fx.AtomicOrdering.Acquire,
+                                    syncscope="agent",
+                                )
+                            # a scored row's tail follows its last complete pool; keys
+                            # past the row's address its first token (masked)
+                            own = long_row.select(
+                                kidx - TOPK_TOKENS + bound * KPOOL, kidx
+                            )
+                            resolve((kidx < nk).select(own, fx.Int32(0)))
+                    gpu.barrier()
+                    # the wave's latent rows: every load issued before any store
+                    locs = [
+                        (
+                            _uniform(lds_ld(keys, wave * KPW + jj)),
+                            _uniform(lds_ld(keys, SPLIT_KEYS + wave * KPW + jj)),
+                        )
+                        for jj in range(KPW)
+                    ]
+                    rows_kv = [kv_row(blk, off) for blk, off in locs]
+                    for jj in range_constexpr(KPW):
+                        fx.ptr_store(
+                            rows_kv[jj].bitcast(fx.Float32),
+                            ktile + ((wave * KPW + jj) * QS + lane * 4),
+                        )
+                    # q_lat of the task's HT heads -> Q[h] (words h * QS ..)
+                    NQ = HTW * KV_LORA // 4 // THREADS
+                    qv = poll(
+                        [
+                            (
+                                mb("q_lat"),
+                                ((s * MH) * KV_LORA + (tid + i * THREADS) * 4)
+                                // 2,
+                                2,
+                            )
+                            for i in range(NQ)
+                        ]
+                    )
+                    for i in range_constexpr(NQ):
+                        q4 = tid + i * THREADS
+                        qw = (q4 // (KV_LORA // 4)) * QS + (q4 % (KV_LORA // 4)) * 2
+                        lds_st(xs, qw, qv[i][0].bitcast(fx.Float32))
+                        lds_st(xs, qw + 1, qv[i][1].bitcast(fx.Float32))
+                    gpu.barrier()
+                    # (a verify row waited for its chain's keys before loading them)
+                    own_j = (
+                        fx.Int32(-1)
+                        if VERIFY
+                        else picked_keys.select(fx.Int32(-1), nk - 1 - t * SPLIT_KEYS)
+                    )
+                    if (own_j >= 0) & (own_j < SPLIT_KEYS):
+                        if wave == 0:
+                            if lane == 0:
+                                get(mb("kv_ready"), s)
+                            fx.memory_fence(
+                                ordering=fx.AtomicOrdering.Acquire, syncscope="agent"
+                            )
+                            own_row = kv_row(
+                                _uniform(lds_ld(keys, own_j)),
+                                _uniform(lds_ld(keys, SPLIT_KEYS + own_j)),
+                            )
+                            fx.ptr_store(
+                                own_row.bitcast(fx.Float32),
+                                ktile + (own_j * QS + lane * 4),
+                            )
+                        gpu.barrier()
+                    # scores = K Q^T: wave (16-key row group wave % 4, K half wave / 4)
+                    rgk = wave % 4
+                    for g in range_constexpr(NHG):
+                        hn = lane % 16 + 16 * g
+                        c = fx.Vector.filled(4, 0.0, fx.Float32)
+                        for st in range_constexpr(KV_LORA // 32 // 2):
+                            kst = (wave // 4) * (KV_LORA // 32 // 2) + st
+                            key = rgk * 16 + lane % 16
+                            a = fx.ptr_load(
+                                ktile + (key * QS + kst * 16 + (lane // 16) * 4),
+                                result_type=v4f,
+                            ).bitcast(fx.BFloat16)
+                            b = fx.ptr_load(
+                                xs + (hn * QS + kst * 16 + (lane // 16) * 4),
+                                result_type=v4f,
+                            ).bitcast(fx.BFloat16)
+                            c = fx.Vector(
+                                rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, b, c])
+                            )
+                        fx.ptr_store(
+                            c, (red if g == 0 else red2) + (wave * 64 + lane) * 4
+                        )
+                    gpu.barrier()
+                    # split-local softmax: heads wave + WAVES j, lane = key
+                    valid = (t * SPLIT_KEYS + lane) < nk
+                    r16 = lane % 16
+                    krg = lane // 16
+                    m_l = []
+                    for j in range_constexpr(HPW):
+                        hj = WAVES * j  # + wave: head wave + WAVES j
+                        rb = red if hj < 16 else red2
+                        cl = wave + hj % 16 + 16 * (r16 // 4)
+                        raw_s = lds_ld(rb, (krg * 64 + cl) * 4 + r16 % 4) + lds_ld(
+                            rb, ((krg + 4) * 64 + cl) * 4 + r16 % 4
+                        )
+                        sc_v = valid.select(raw_s * MLA_SCALE, fx.Float32(NEG))
+                        m = wave_max(sc_v)
+                        p = valid.select(_exp(sc_v - m), fx.Float32(0.0))
+                        m_l.append((m, wave_sum(p)))
+                        p_n = _xshfl(p, 1)
+                        if lane % 2 == 0:
+                            lds_st(
+                                pl,
+                                (wave + WAVES * j) * (SPLIT_KEYS // 2) + lane // 2,
+                                bf16_pair(p, p_n),
+                            )
+                    gpu.barrier()
+                    # O = P V: heads M, keys K, latent dim pairs N (even / odd MFMAs)
+                    for gq in range_constexpr(KV_LORA // 32 // WAVES * NHG):
+                        g = gq % NHG
+                        hn = lane % 16 + 16 * g
+                        dw = (wave * (KV_LORA // 32 // WAVES) + gq // NHG) * 16 + lane % 16
+                        c0 = fx.Vector.filled(4, 0.0, fx.Float32)
+                        c1 = fx.Vector.filled(4, 0.0, fx.Float32)
+                        for js in range_constexpr(SPLIT_KEYS // 32):
+                            a = fx.ptr_load(
+                                pl
+                                + (hn * (SPLIT_KEYS // 2) + js * 16 + (lane // 16) * 4),
+                                result_type=v4f,
+                            ).bitcast(fx.BFloat16)
+                            ws = [
+                                fx.ptr_load(
+                                    ktile + ((js * 32 + (lane // 16) * 8 + i) * QS + dw)
+                                ).bitcast(fx.Int32)
+                                for i in range(8)
+                            ]
+                            w_lo = [
+                                (ws[2 * i] & 0xFFFF) | (ws[2 * i + 1] << 16)
+                                for i in range(4)
+                            ]
+                            w_hi = [
+                                fx.Int32(fx.Uint32(ws[2 * i]) >> 16)
+                                | (ws[2 * i + 1] & -65536)
+                                for i in range(4)
+                            ]
+                            b0 = fx.Vector.from_elements(w_lo, fx.Int32).bitcast(
+                                fx.BFloat16
+                            )
+                            b1 = fx.Vector.from_elements(w_hi, fx.Int32).bitcast(
+                                fx.BFloat16
+                            )
+                            c0 = fx.Vector(
+                                rocdl.mfma_f32_16x16x32_bf16(
+                                    T.vec(4, T.f32), [a, b0, c0]
+                                )
+                            )
+                            c1 = fx.Vector(
+                                rocdl.mfma_f32_16x16x32_bf16(
+                                    T.vec(4, T.f32), [a, b1, c1]
+                                )
+                            )
+                        if lane < 64:
+                            for e in range_constexpr(4):
+                                hh = 16 * g + (lane // 16) * 4 + e
+                                put_bf(
+                                    mb("sp_acc"),
+                                    ((s * N_SPLIT + t) * MH + hh) * KV_LORA + dw * 2,
+                                    [c0[e], c1[e]],
+                                )
+                    if lane == 0:
+                        for j in range_constexpr(HPW):
+                            ml = (s * N_SPLIT + t) * MH + wave + WAVES * j
+                            put(mb("sp_m"), ml, m_l[j][0])
+                            put(mb("sp_l"), ml, m_l[j][1])
+                    gpu.barrier()
+
+        def merge_split(s, head, n_used, SPH):
+            """The (row, head)'s split partials merged: bf16 pairs in LDS words
+            0 .. KV_LORA / 2."""
+            if wave == 0:  # split weights exp(m - M) / L -> misc[split]
+                spi = fx.min(lane, n_used - 1)
+                sp_ml = (s * N_SPLIT + spi) * MH + head
+                mlv = poll([(mb("sp_m"), sp_ml, 1), (mb("sp_l"), sp_ml, 1)])
+                ok_sp = lane < n_used
+                m_sp = ok_sp.select(mlv[0][0].bitcast(fx.Float32), fx.Float32(NEG))
+                l_sp = ok_sp.select(mlv[1][0].bitcast(fx.Float32), fx.Float32(0.0))
+                m_all = wave_max(m_sp)
+                w_sp = _exp(m_sp - m_all)
+                den = wave_sum(l_sp * w_sp)
+                if lane < N_SPLIT:
+                    lds_st(
+                        misc,
+                        lane,
+                        ok_sp.select(
+                            w_sp * (den > 0.0).select(_rcp(den), fx.Float32(0.0)),
+                            fx.Float32(0.0),
+                        ),
+                    )
+            gpu.barrier()
+            dp = tid % (KV_LORA // 2)
+            hf = tid // (KV_LORA // 2)
+            got = poll(
+                [
+                    (
+                        mb("sp_acc"),
+                        (
+                            (s * N_SPLIT + fx.min(hf * SPH + q, n_used - 1)) * MH
+                            + head
+                        )
+                        * (KV_LORA // 2)
+                        + dp,
+                        1,
+                    )
+                    for q in range(SPH)
+                ]
+            )
+            o0 = fx.Float32(0.0)
+            o1 = fx.Float32(0.0)
+            for q in range_constexpr(SPH):
+                wj = lds_ld(misc, hf * SPH + q)
+                a0, a1 = bf2_f32(got[q][0])
+                o0 = o0 + a0 * wj
+                o1 = o1 + a1 * wj
+            # the split past the first BASE_SPLITS (the tail's keys) joins the
+            # second half
+            if (n_used > BASE_SPLITS) & (hf == 1):
+                last = poll(
+                    [
+                        (
+                            mb("sp_acc"),
+                            ((s * N_SPLIT + BASE_SPLITS) * MH + head)
+                            * (KV_LORA // 2)
+                            + dp,
+                            1,
+                        )
+                    ]
+                )[0][0]
+                wj = lds_ld(misc, BASE_SPLITS)
+                a0, a1 = bf2_f32(last)
+                o0 = o0 + a0 * wj
+                o1 = o1 + a1 * wj
+            lds_st(red, (hf * (KV_LORA // 2) + dp) * 2, o0)
+            lds_st(red, (hf * (KV_LORA // 2) + dp) * 2 + 1, o1)
+            gpu.barrier()
+            if tid < KV_LORA // 2:
+                o0 = lds_ld(red, tid * 2) + lds_ld(red, (KV_LORA // 2 + tid) * 2)
+                o1 = lds_ld(red, tid * 2 + 1) + lds_ld(
+                    red, (KV_LORA // 2 + tid) * 2 + 1
+                )
+                lds_st(xs, tid, bf16_pair(o0, o1))
+            gpu.barrier()
+
+        # ===== split merge, one (row, head) a task -> mailbox ``o_lat``; then W_UV,
+        # 64 v rows of one head a task, every row (each row's values as dsa_uv's)
+        def dsa_uv_rows(tv, t32):
+            r_wkvb = _rsrc(tv["w_kvb"])
+            UV_R = UV_TILE // 16
+            UV_WPR = WAVES // UV_R
+            UV_CPW = KV_LORA // 64 // UV_WPR
+            SPH = BASE_SPLITS // 2
+            LW = KV_LORA // 2
+            for tt in range(start("uvm"), S * MH, G):
+                tt = fx.Int32(tt)
+                s = tt // MH
+                head = tt % MH
+                pos = row_word(s, ROW_POS)
+                _, _, nk = row_keys(pos)
+                n_used = fx.max((nk + SPLIT_KEYS - 1) // SPLIT_KEYS, fx.Int32(1))
+                merge_split(s, head, n_used, SPH)
+                if tid < LW:
+                    put(mb("o_lat"), (s * MH + head) * LW + tid, lds_ld(xs, tid))
+                gpu.barrier()
+            NVT = V_DIM // UV_TILE
+            for t in range(start("uvg"), MH * NVT, G):
+                t = fx.Int32(t)
+                head = t // NVT
+                tile = t % NVT
+
+                def u_uv(c):
+                    row0 = head * (NOPE_DIM + V_DIM) + NOPE_DIM + tile * UV_TILE
+                    row0 = row0 + (wave // UV_WPR) * 16
+                    kc = (wave % UV_WPR) * UV_CPW + c
+                    return unit_rm(
+                        r_wkvb,
+                        row0,
+                        kc,
+                        KV_LORA,
+                        MH * (NOPE_DIM + V_DIM),
+                        n_sel(min(S, 16)) * LW + kc * 32,
+                    )
+
+                pre = [u_uv(c) for c in range(UV_CPW)]
+                # every row's merged latent of the head -> LDS rows (LW words)
+                NQ = S * LW // 2
+                got = poll(
+                    [
+                        (
+                            mb("o_lat"),
+                            ((q // (LW // 2)) * MH + head) * LW + (q % (LW // 2)) * 2,
+                            2,
+                        )
+                        for q in [tid + i * THREADS for i in range(NQ // THREADS)]
+                    ]
+                )
+                for i in range_constexpr(NQ // THREADS):
+                    for j in range_constexpr(2):
+                        lds_st(
+                            xs, (tid + i * THREADS) * 2 + j, got[i][j].bitcast(fx.Float32)
+                        )
+                gpu.barrier()
+                accs = run_units_rg(None, UV_CPW, UV_CPW, LW, pre=pre)
+                # a row group at a time through ``outs``
+                for g in range_constexpr(NG):
+                    GN = min(16, S - 16 * g)
+                    reduce_rows(UV_R, accs[g], emit_out(UV_TILE), GN)
+                    gpu.barrier()
+                    if tid < GN * UV_TILE // 4:
+                        n = tid // (UV_TILE // 4)
+                        r = (tid % (UV_TILE // 4)) * 4
+                        o4 = [lds_ld(outs, n * UV_TILE + r + i) for i in range(4)]
+                        oi = ((n + 16 * g) * MH + head) * V_DIM + tile * UV_TILE + r
+                        if const_expr(O_PLAIN):
+                            bo.buffer_store(
+                                fx.Vector.from_elements(
+                                    [
+                                        bf16_pair(o4[0], o4[1]).bitcast(fx.Int32),
+                                        bf16_pair(o4[2], o4[3]).bitcast(fx.Int32),
+                                    ],
+                                    fx.Int32,
+                                ),
+                                _rsrc(mb("o_plain")),
+                                oi // 2,
+                                cache_modifier=CM_DEV,
+                            )
+                        else:
+                            put_bf(mb("o_in"), oi, o4)
+                    gpu.barrier()
+                if const_expr(O_PLAIN):
+                    # the task's word in every o_proj CTA's box, after its stores
+                    rocdl.s_waitcnt(vmcnt=0)
+                    gpu.barrier()
+                    if _uniform(wave) == 0:
+                        signal("box_o_dsa", t)
+
         # ===== split merge + W_UV: 64 v rows of one (row, head) a task
         def dsa_uv(tv, t32):
             r_wkvb = _rsrc(tv["w_kvb"])
@@ -3855,78 +5709,7 @@ def build_flash_kernel(key: FlashBuild):
                 pre = [
                     [u_uv(tile0 + j, c) for c in range(UV_CPW)] for j in range(UV_TPT)
                 ]
-                if wave == 0:  # split weights exp(m - M) / L -> misc[split]
-                    spi = fx.min(lane, n_used - 1)
-                    sp_ml = (s * N_SPLIT + spi) * MH + head
-                    mlv = poll([(mb("sp_m"), sp_ml, 1), (mb("sp_l"), sp_ml, 1)])
-                    ok_sp = lane < n_used
-                    m_sp = ok_sp.select(mlv[0][0].bitcast(fx.Float32), fx.Float32(NEG))
-                    l_sp = ok_sp.select(mlv[1][0].bitcast(fx.Float32), fx.Float32(0.0))
-                    m_all = wave_max(m_sp)
-                    w_sp = _exp(m_sp - m_all)
-                    den = wave_sum(l_sp * w_sp)
-                    if lane < N_SPLIT:
-                        lds_st(
-                            misc,
-                            lane,
-                            ok_sp.select(
-                                w_sp * (den > 0.0).select(_rcp(den), fx.Float32(0.0)),
-                                fx.Float32(0.0),
-                            ),
-                        )
-                gpu.barrier()
-                dp = tid % (KV_LORA // 2)
-                hf = tid // (KV_LORA // 2)
-                got = poll(
-                    [
-                        (
-                            mb("sp_acc"),
-                            (
-                                (s * N_SPLIT + fx.min(hf * SPH + q, n_used - 1)) * MH
-                                + head
-                            )
-                            * (KV_LORA // 2)
-                            + dp,
-                            1,
-                        )
-                        for q in range(SPH)
-                    ]
-                )
-                o0 = fx.Float32(0.0)
-                o1 = fx.Float32(0.0)
-                for q in range_constexpr(SPH):
-                    wj = lds_ld(misc, hf * SPH + q)
-                    a0, a1 = bf2_f32(got[q][0])
-                    o0 = o0 + a0 * wj
-                    o1 = o1 + a1 * wj
-                # the split past the first BASE_SPLITS (the tail's keys) joins the
-                # second half
-                if (n_used > BASE_SPLITS) & (hf == 1):
-                    last = poll(
-                        [
-                            (
-                                mb("sp_acc"),
-                                ((s * N_SPLIT + BASE_SPLITS) * MH + head)
-                                * (KV_LORA // 2)
-                                + dp,
-                                1,
-                            )
-                        ]
-                    )[0][0]
-                    wj = lds_ld(misc, BASE_SPLITS)
-                    a0, a1 = bf2_f32(last)
-                    o0 = o0 + a0 * wj
-                    o1 = o1 + a1 * wj
-                lds_st(red, (hf * (KV_LORA // 2) + dp) * 2, o0)
-                lds_st(red, (hf * (KV_LORA // 2) + dp) * 2 + 1, o1)
-                gpu.barrier()
-                if tid < KV_LORA // 2:
-                    o0 = lds_ld(red, tid * 2) + lds_ld(red, (KV_LORA // 2 + tid) * 2)
-                    o1 = lds_ld(red, tid * 2 + 1) + lds_ld(
-                        red, (KV_LORA // 2 + tid) * 2 + 1
-                    )
-                    lds_st(xs, tid, bf16_pair(o0, o1))
-                gpu.barrier()
+                merge_split(s, head, n_used, SPH)
                 for j in range_constexpr(UV_TPT):
                     acc = run_units(None, UV_CPW, UV_CPW, pre[j])
                     reduce_rows(UV_R, acc, emit_out(UV_TILE), 1)
@@ -3945,14 +5728,26 @@ def build_flash_kernel(key: FlashBuild):
             r_wo, r_so = _rsrc(tv["w_o"]), _rsrc(tv["s_o"])
             OK = MH * V_DIM
             O8_CPW = OK // (128 if O8 else 64) // WAVES
-            run_oproj(
-                lambda row0, kc: proj_unit(
-                    O8, r_wo, r_so, row0, kc, OK, HIDDEN, n_sel() * (OK // 2), O_SH
-                ),
-                OK,
-                O8_CPW,
-                min(4, O8_CPW),
-            )
+            if const_expr(O_PASSES == 1):
+                run_oproj(
+                    lambda row0, kc: proj_unit(
+                        O8, r_wo, r_so, row0, kc, OK, HIDDEN, n_sel() * (OK // 2), O_SH
+                    ),
+                    OK,
+                    O8_CPW,
+                    min(4, O8_CPW),
+                )
+            else:
+                # part p's rows hold K values p * OKP ..: chunk kc's B words start at
+                # the row's (kc - p * chunks a part) chunk
+                OKP = OK // O_PASSES
+                PCH = OKP // (128 if O8 else 64)
+
+                def o_unit(row0, kc, p):
+                    lw = n_sel() * (OKP // 2) - p * PCH * (64 if O8 else 32)
+                    return proj_unit(O8, r_wo, r_so, row0, kc, OK, HIDDEN, lw, O_SH)
+
+                run_oproj(o_unit, OK, O8_CPW, min(4, O8_CPW), passes=O_PASSES)
 
         def run_dsa():
             # the layer's argument table (entry i in lane i): pointers, then int32 geometry
@@ -3965,178 +5760,49 @@ def build_flash_kernel(key: FlashBuild):
                 | fx.Int64(fx.Uint32(t32[n]))
                 for i, n in enumerate(DSA_TAB)
             }
+            mark("start")
             run_seam("aseam", "attn", early_seam)
+            mark("aseam")
             run_gate("agate", "attn", early_gate)
+            mark("agate")
             # the step's row table -> LDS, read from the cache stage on (which
             # begins with a barrier)
             if tid < S * ROW_WORDS:
                 lds_st(rows_lds, tid, row_words)
             dsa_qkv_fp8(tv, t32)
             dsa_qkv_bf16(tv, t32)
+            mark("qkv_a")
             dsa_qnorm(tv, t32)
+            mark("qnorm")
             dsa_cache(tv, t32)
+            mark("cache")
             dsa_q_b(tv, t32)
+            mark("q_b")
             dsa_index_q(tv, t32)
+            mark("index_q")
             dsa_iq_quant(tv, t32)
+            mark("iq_quant")
             dsa_uk(tv, t32)
+            mark("uk")
             dsa_iscore(tv, t32)
-            dsa_iselect(tv, t32)
-            dsa_split(tv, t32)
-            dsa_uv(tv, t32)
+            mark("iscore")
+            if const_expr(key.select_ctas):
+                dsa_iselect_slices(tv, t32)
+            else:
+                dsa_iselect_one(tv, t32)
+            mark("iselect")
+            if const_expr(WIDE):
+                dsa_split_wide(tv, t32)
+            else:
+                dsa_split(tv, t32)
+            mark("split")
+            if const_expr(uv_rows(S)):
+                dsa_uv_rows(tv, t32)
+            else:
+                dsa_uv(tv, t32)
+            mark("uv")
             dsa_oproj(tv, t32)
-
-        # ===================== the model's tail: mHC post, stream mean, final norm, LM head
-        # hpost: one task a 32-column tile, every row: the four streams as the terminal
-        # layer's hc_post rounds them, their mean (hc_contract) to mailbox ``hc``, and the
-        # tile's sum of squares of it to ``hss``. lmhead: every CTA normalizes the rows
-        # (rstd from the tiles' sums in a fixed order; bf16 as SGLang's RMSNorm stores
-        # them), then runs 16-row tiles of this rank's vocabulary and pushes the bf16
-        # logits to every rank. gather: each CTA turns its slice of the gathered logits
-        # into f32.
-        VR = SH.vocab
-        N_VT = VR // HEAD_TILE
-        HD_CPW = HIDDEN // 64 // WAVES
-        HD_AHEAD = HD_CPW if S <= 4 else HD_CPW // 2
-        HD_ROUNDS = (N_VT + G - 1) // G
-        G_PAIRS = S * VOCAB // 2
-        G_PER = (G_PAIRS + G - 1) // G
-        assert VR % HEAD_TILE == 0 and N_ROW_TILES <= 2 * 64
-
-        def run_head():
-            r_x, r_res = _rsrc(attn_part), _rsrc(res_in)
-            r_post, r_comb = _rsrc(post_in), _rsrc(comb_in)
-            for t in range(start("hpost"), N_ROW_TILES, G):
-                t = fx.Int32(t)
-                col0 = t * ROW_TILE
-                if tid < S * (ROW_TILE // 2):
-                    s = tid // (ROW_TILE // 2)
-                    c = (tid % (ROW_TILE // 2)) * 2
-                    x0, x1 = ld_pair(r_x, s * HIDDEN + col0 + c)
-                    rs = [
-                        ld_pair(r_res, (s * HC_MULT + i) * HIDDEN + col0 + c)
-                        for i in range(HC_MULT)
-                    ]
-                    h = []
-                    for e in range_constexpr(2):
-                        xe = x0 if e == 0 else x1
-                        tot = fx.Float32(0.0)
-                        for j in range_constexpr(HC_MULT):
-                            acc = fx.Float32(0.0)
-                            for i in range_constexpr(HC_MULT):
-                                acc = (
-                                    acc
-                                    + ld_f32(r_comb, (s * HC_MULT + i) * HC_MULT + j)
-                                    * rs[i][e]
-                                )
-                            tot = tot + bf16_round(
-                                acc + ld_f32(r_post, s * HC_MULT + j) * xe
-                            )
-                        h.append(bf16_round(tot * (1.0 / HC_MULT)))
-                    put(mb("hc"), (s * HIDDEN + col0 + c) // 2, bf16_pair(h[0], h[1]))
-                    ss = h[0] * h[0] + h[1] * h[1]
-                    for off in (1, 2, 4, 8):
-                        ss = _xred(ss, off, lambda a, b: a + b)
-                    if c == 0:
-                        put(mb("hss"), s * N_ROW_TILES + t, ss)
-                gpu.barrier()
-            r_wh, r_g = _rsrc(w_r), _rsrc(g_norm)
-            logits_base = fx.Int64(SY["logits"]) + fx.Int64(peer_slot) * fx.Int64(
-                SY["_logits_stride"]
-            )
-            t0 = start("lmhead")
-
-            def u_h(row0, c):
-                kc = wave * HD_CPW + c
-                return unit_rm(
-                    r_wh, row0, kc, HIDDEN, VR, n_sel() * (HIDDEN // 2) + kc * 32
-                )
-
-            def ahead(tile):
-                # past the last tile: the last row only (dropped)
-                row0 = (tile < N_VT).select(tile * HEAD_TILE, fx.Int32(VR))
-                return [u_h(row0, c) for c in range(HD_AHEAD)]
-
-            def tile_task(k, tile, pre):
-                acc = run_units(
-                    lambda c: u_h(tile * HEAD_TILE, c), HD_CPW, HD_AHEAD, pre
-                )
-                nxt = ahead(tile + G) if k + 1 < HD_ROUNDS else None
-                reduce_rows(1, acc, emit_out(HEAD_TILE))
-                gpu.barrier()
-                if wave < W:
-                    for li in range_constexpr((S * HEAD_TILE // 2 + 63) // 64):
-                        pq = lane + li * 64
-                        if pq < S * HEAD_TILE // 2:
-                            si = pq // (HEAD_TILE // 2)
-                            ri = (pq % (HEAD_TILE // 2)) * 2
-                            put_bf(
-                                peer_dst + logits_base,
-                                si * VOCAB + rank * VR + tile * HEAD_TILE + ri,
-                                [
-                                    bf16_round(lds_ld(outs, si * HEAD_TILE + ri)),
-                                    bf16_round(lds_ld(outs, si * HEAD_TILE + ri + 1)),
-                                ],
-                                CM_SYS,
-                            )
-                gpu.barrier()
-                if const_expr(k + 1 < HD_ROUNDS):
-                    if tile + G < N_VT:
-                        tile_task(k + 1, tile + G, nxt)
-
-            pre = ahead(t0)
-            gam = ld_bf16s(r_g, tid * CPT, CPT)
-            # the rows' rstd: wave w sums rows w, w + WAVES, ..'s tile sums (lanes l,
-            # l + 64), then the wave in a fixed order
-            for wi in range_constexpr((S + WAVES - 1) // WAVES):
-                sw = wave + wi * WAVES
-                if sw < S:
-                    parts = getf_many(
-                        [
-                            (
-                                mb("hss"),
-                                sw * N_ROW_TILES
-                                + fx.min(lane + 64 * i, N_ROW_TILES - 1),
-                            )
-                            for i in range(2)
-                        ]
-                    )
-                    tot = parts[0] + (lane + 64 < N_ROW_TILES).select(
-                        parts[1], fx.Float32(0.0)
-                    )
-                    tot = wave_sum(tot)
-                    if lane == 0:
-                        lds_st(misc, sw, _rsq(tot * (1.0 / HIDDEN) + EPS))
-            stage_rows(mb("hc"), HIDDEN)
-            gpu.barrier()
-            # normalize in place: thread tid holds columns tid * CPT .. of every row
-            for s in range_constexpr(S):
-                rstd = lds_ld(misc, s)
-                for q in range_constexpr(CPT // 2):
-                    wd = s * (HIDDEN // 2) + tid * (CPT // 2) + q
-                    v0, v1 = bf2_f32(lds_ld(xs, wd).bitcast(fx.Int32))
-                    lds_st(
-                        xs,
-                        wd,
-                        bf16_pair(
-                            (v0 * rstd) * gam[2 * q], (v1 * rstd) * gam[2 * q + 1]
-                        ),
-                    )
-            gpu.barrier()
-            tile_task(0, t0, pre)
-            own = sym + logits_base
-            r_out = _rsrc(x_out)
-            n_g = (G_PER + THREADS - 1) // THREADS
-            qs = [
-                fx.min(bid * G_PER + fx.min(tid + i * THREADS, G_PER - 1), G_PAIRS - 1)
-                for i in range(n_g)
-            ]
-            got = poll([(own, q, 1) for q in qs], "one-as")
-            for i in range_constexpr(n_g):
-                if tid + i * THREADS < G_PER:
-                    v0, v1 = bf2_f32(got[i][0])
-                    bo.buffer_store(
-                        fx.Vector.from_elements([v0, v1], fx.Float32), r_out, qs[i] * 2
-                    )
+            mark("oproj")
 
         # ------------------------------------------------------------ the epoch
         # The first stage's loads that wait for nothing go out with the prologue's, then
@@ -4150,20 +5816,40 @@ def build_flash_kernel(key: FlashBuild):
             peer_dst = read_peer(pv)
             launch_guard = new_guard()
 
-        if const_expr(head):
-            run_head()
-            return
         if const_expr(kda):
             r_wo_kda = _rsrc(w_o)
             O_CPW = P // 64 // WAVES
+            mark("start")
             if const_expr(tokens):
                 write_step_tables()
             run_seam("aseam", "attn", early_seam)
+            mark("aseam")
             run_gate("agate", "attn", early_gate)
+            mark("agate")
             run_inproj()
+            mark("inproj")
             run_fgb()
+            mark("fgb")
 
             def kda_oproj(done=None):
+                if const_expr(KO_PASSES > 1):
+                    # part p's rows hold K values p * KPP ..
+                    KPP = P // KO_PASSES
+
+                    def ko_unit(row0, kc, p):
+                        return unit_rm(
+                            r_wo_kda,
+                            row0,
+                            kc,
+                            P,
+                            HIDDEN,
+                            n_sel() * (KPP // 2) + (kc - p * (KPP // 64)) * 32,
+                        )
+
+                    run_oproj(
+                        ko_unit, P, O_CPW, min(4, O_CPW), done, passes=KO_PASSES
+                    )
+                    return
                 run_oproj(
                     lambda row0, kc: unit_rm(
                         r_wo_kda, row0, kc, P, HIDDEN, n_sel() * (P // 2) + kc * 32
@@ -4175,19 +5861,25 @@ def build_flash_kernel(key: FlashBuild):
                 )
 
             # a CTA with a kda task (at most one) runs its o_proj task inside it
-            assert S * H <= G
-            if const_expr(VERIFY):
+            assert not OPROJ_IN_KDA or S * H <= G
+            if const_expr(FOLD):
+                run_kda_fold_verify()
+            elif const_expr(VERIFY):
                 run_kda_verify()
             else:
                 run_kda(kda_oproj)
+            mark("kda")
             kda_oproj(start("kda") < S * H if OPROJ_IN_KDA else None)
+            mark("oproj")
             run_seam("seam", "ffn_own")
         elif const_expr(dsa):
             run_dsa()
             run_seam("seam", "ffn_own")
         else:
             run_seam("seam", "ffn")
+        mark("seam")
         run_gate("gate", "ffn")
+        mark("gate")
         # ======== dense MLP (layers 0-2): FP8 gate | up + clamped SiLU, FP8 down + TP reduce
         # bf16 activations; gate and up rounded to bf16 as SGLang's GEMM stores them, mid
         # rounded to bf16 as its activation stores it
@@ -4227,12 +5919,52 @@ def build_flash_kernel(key: FlashBuild):
                         DENSE_SH,
                     )
 
-                pre = [u_gu(c) for c in range(DUG_AHEAD)]
-                wait_ready("box_a")
-                stage_rows(mb("a"), HIDDEN)
-                gpu.barrier()
-                acc = run_units(u_gu, DUG_CPW, DUG_AHEAD, pre)
-                reduce_rows(2, acc, emit_out(2 * DUG_TILE))
+                if const_expr(WIDE):
+                    # part p: K blocks p * KB .., wave w % 4 its CPP of them
+                    KPD = HIDDEN // XH
+                    KB = KPD // FP8_BLOCK
+                    CPP = KB // (WAVES // 2)
+
+                    def u_guw(c, p):
+                        kl = (wave % (WAVES // 2)) * CPP + c
+                        return unit_fp8_rm(
+                            r_gu,
+                            r_gus,
+                            row0,
+                            p * KB + kl,
+                            HIDDEN,
+                            2 * DI,
+                            n_sel(16) * (KPD // 2) + kl * 64,
+                            HIDDEN // FP8_BLOCK,
+                            DENSE_SH,
+                        )
+
+                    pre = [u_guw(c, 0) for c in range(min(CPP, 4))]
+                    wait_ready("box_a")
+                    accs = None
+                    for p in range_constexpr(XH):
+                        if const_expr(p > 0):
+                            gpu.barrier()
+                        stage_rows_part(mb("a"), HIDDEN, KPD, p)
+                        gpu.barrier()
+                        accs = run_units_rg(
+                            lambda c, p=p: u_guw(c, p),
+                            CPP,
+                            min(CPP, 4),
+                            KPD // 2,
+                            pre=pre,
+                            accs=accs,
+                        )
+                        if const_expr(p + 1 < XH):
+                            pre = [u_guw(c, p + 1) for c in range(min(CPP, 4))]
+                    reduce_rows_rg(2, accs, emit_out(2 * DUG_TILE))
+                else:
+                    pre = [u_gu(c) for c in range(DUG_AHEAD)]
+                    wait_ready("box_a")
+                    stage_rows(mb("a"), HIDDEN)
+                    gpu.barrier()
+                    acc = run_units(u_gu, DUG_CPW, DUG_AHEAD, pre)
+                    reduce_rows(2, acc, emit_out(2 * DUG_TILE))
                 gpu.barrier()
                 if tid < S * DUG_TILE // 2:
                     n = tid // (DUG_TILE // 2)
@@ -4286,11 +6018,59 @@ def build_flash_kernel(key: FlashBuild):
                         unit = (fmt, wv, live.select(sc, fx.Float32(0.0)), bw)
                     return unit
 
-                pre = [u_dn(c) for c in range(DDN_CPW)]
-                stage_rows(mb("dmid"), DI)
-                gpu.barrier()
-                acc = run_units(u_dn, DDN_CPW, DDN_CPW, pre)
-                reduce_rows(1, acc, emit_out(DN_TILE))
+                if const_expr(DN_PASSES == 1):
+                    pre = [u_dn(c) for c in range(DDN_CPW)]
+                    stage_rows(mb("dmid"), DI)
+                    gpu.barrier()
+                    acc = run_units(u_dn, DDN_CPW, DDN_CPW, pre)
+                else:
+                    # pass p: K blocks p * DKP .., wave w its CPP blocks of them; the
+                    # LDS rows hold the pass's DKP blocks
+                    DKP = DDN_KB // DN_PASSES
+                    CPP = DKP // WAVES
+                    assert CPP * WAVES == DKP
+
+                    def u_dnp(c, p):
+                        kb = p * DKP + wave * CPP + c
+                        return unit_fp8_rm(
+                            r_dn,
+                            r_dns,
+                            row0,
+                            kb,
+                            DI,
+                            HIDDEN,
+                            n_sel() * (DKP * 64) + (wave * CPP + c) * 64,
+                            DDN_KB,
+                            DENSE_SH,
+                        )
+
+                    pre = [u_dnp(c, 0) for c in range(CPP)]
+                    acc = [fx.Float32(0.0) for _ in range(4)]
+                    accs = None
+                    for p in range_constexpr(DN_PASSES):
+                        stage_rows_part(mb("dmid"), DI, DI // DN_PASSES, p)
+                        gpu.barrier()
+                        if const_expr(WIDE):
+                            accs = run_units_rg(
+                                lambda c, p=p: u_dnp(c, p),
+                                CPP,
+                                CPP,
+                                DKP * 64,
+                                pre=pre,
+                                accs=accs,
+                            )
+                        else:
+                            part = run_units(
+                                lambda c, p=p: u_dnp(c, p), CPP, CPP, pre
+                            )
+                            acc = [acc[e] + part[e] for e in range(4)]
+                        if const_expr(p + 1 < DN_PASSES):
+                            pre = [u_dnp(c, p + 1) for c in range(CPP)]
+                            gpu.barrier()
+                if const_expr(WIDE):
+                    reduce_rows_rg(1, accs, emit_out(DN_TILE))
+                else:
+                    reduce_rows(1, acc, emit_out(DN_TILE))
                 gpu.barrier()
                 peer_reduce("ffn", t, store_x, DN_TILE)
                 gpu.barrier()
@@ -4488,6 +6268,7 @@ def build_flash_kernel(key: FlashBuild):
             # ---- up/gate: a wave the gate and up row groups of 4 of the 32 K units
             N_UG_C = expert_inter // UG_BLK
             ug_red = xs + UNIT_ROWS * XW if UG_RED_IN_X else red
+            mark("table")
             lo, hi = cta_tasks("ug", n_units * N_UG_C)
             for ti in range(lo, hi, 1):
                 ti = fx.Int32(ti)
@@ -4607,6 +6388,7 @@ def build_flash_kernel(key: FlashBuild):
             GDN_S_BYTES = HIDDEN * MB
             NWQ = UNIT_ROWS * MW // 2 // THREADS
             assert NWQ * THREADS * 2 == UNIT_ROWS * MW and UNIT_ROWS * MB <= THREADS
+            mark("ug")
             lo, hi = cta_tasks("down", n_units * N_HC)
             for ti in range(lo, hi, 1):
                 ti = fx.Int32(ti)
@@ -4673,6 +6455,7 @@ def build_flash_kernel(key: FlashBuild):
                         put2(mb("dpart"), o, acc[0], acc[1])
                         put2(mb("dpart"), o + 2, acc[2], acc[3])
 
+            mark("down")
             # ---- sum: 16 hidden rows of every row, slots in order, route-weighted
             ST = GROUPED_SUM_TILE
 
@@ -4710,8 +6493,10 @@ def build_flash_kernel(key: FlashBuild):
                 peer_reduce("ffn", t, store_x, ST)
                 gpu.barrier()
 
+        mark("router")
         if const_expr(GROUPED):
             run_grouped()
+            mark("dsum")
             return
         # the shared expert needs only the activation blocks: it runs before the router
         # scores, its weights loading before the gate's flag on CTAs that run no router
@@ -4922,6 +6707,7 @@ def build_flash_kernel(key: FlashBuild):
                             lds_ld(dnw, s * MOE_SLOTS + slot),
                         )
 
+        mark("ug")
         # ======== 4. mid MXFP8 quant + expert down + route weighting + MoE TP reduce
         DN_R = (DN_TILE + 15) // 16
         DN_WPR = WAVES // DN_R
@@ -5073,6 +6859,7 @@ def build_flash_kernel(key: FlashBuild):
 
             peer_reduce("ffn", t, store_x, DN_TILE)
             gpu.barrier()
+        mark("down")
 
     @flyc.jit
     def launch(

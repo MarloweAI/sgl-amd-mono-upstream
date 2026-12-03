@@ -17,7 +17,7 @@ from typing import Optional, Union
 import msgspec
 import torch
 
-from .config import HC_MULT, HIDDEN, KPOOL, VOCAB
+from .config import HC_MULT, HIDDEN, KPOOL
 from .layout import DSA_TAB, ROW_WORDS, STEP_TAB
 
 
@@ -55,14 +55,6 @@ class FlashDenseWeights(msgspec.Struct, frozen=True):
     hc_base: torch.Tensor
     g_norm: torch.Tensor
     shuffled: bool = False
-
-
-class FlashHeadWeights(msgspec.Struct, frozen=True):
-    """The model's tail: the final RMSNorm weight [HIDDEN] bf16 and this rank's rows
-    of the vocab-parallel LM head [VOCAB / TP, HIDDEN] bf16, row-major."""
-
-    g_norm: torch.Tensor
-    w_head: torch.Tensor
 
 
 class FlashEmbedding(msgspec.Struct, frozen=True):
@@ -155,6 +147,52 @@ class FlashKdaState(msgspec.Struct, frozen=True):
     rec_state: torch.Tensor
     inter_rec: Optional[torch.Tensor] = None
     inter_conv: Optional[torch.Tensor] = None
+    # fold-in-verify (``FlashBuild.fold``): the layer's fold table, in place of
+    # the verify scratch
+    fold: Optional["FlashKdaFold"] = None
+
+
+class FlashKdaFold(msgspec.Struct, frozen=True):
+    """One KDA layer's fold-in-verify buffers (SGLang's ``KdaFoldState``, ring
+    layer i), as the launch reads them: an int64 table on the device of the
+    layer's ring rows (raw pre-conv q | k | v [R, 4, 3P], gate input a [R, 4, P],
+    beta input b [R, 4, H], all bf16; the width bit [R, H] int32), the kept counts
+    by state slot (int32), the step's ring row a request (int32, an
+    address-stable buffer) and the three rings' row strides in elements."""
+
+    table: torch.Tensor
+    # the tensors the table names, held while it is
+    buffers: tuple = ()
+
+    @staticmethod
+    def make(ring_x, ring_a, ring_b, ring_half, fold_len, ring_rows) -> "FlashKdaFold":
+        R = ring_x.shape[0]
+        for name, t, dt, shape in (
+            ("ring_x", ring_x, torch.bfloat16, (R, 4, ring_x.shape[2])),
+            ("ring_a", ring_a, torch.bfloat16, (R, 4, ring_a.shape[2])),
+            ("ring_b", ring_b, torch.bfloat16, (R, 4, ring_b.shape[2])),
+            ("ring_half", ring_half, torch.int32, (R, ring_b.shape[2])),
+        ):
+            if t.dtype != dt or tuple(t.shape) != shape or not t.is_contiguous():
+                raise ValueError(
+                    f"fold-in-verify {name}: {t.dtype} {tuple(t.shape)}, needs "
+                    f"contiguous {dt} {shape}"
+                )
+        for name, t in (("fold_len", fold_len), ("ring_rows", ring_rows)):
+            if t.dtype != torch.int32 or t.dim() != 1 or t.stride(0) != 1:
+                raise ValueError(f"fold-in-verify {name}: needs int32 [n] contiguous")
+        host = [
+            *(t.data_ptr() for t in (ring_x, ring_a, ring_b, ring_half)),
+            fold_len.data_ptr(),
+            ring_rows.data_ptr(),
+            ring_x.stride(0),
+            ring_a.stride(0),
+            ring_b.stride(0),
+        ]
+        return FlashKdaFold(
+            table=torch.tensor(host, dtype=torch.int64, device=ring_x.device),
+            buffers=(ring_x, ring_a, ring_b, ring_half, fold_len, ring_rows),
+        )
 
 
 # Rows of SGLang's DSA page table an index block spans: an index page holds 64
@@ -210,29 +248,17 @@ class FlashRuntime:
         self._scratch = PeerBuffer(self.sc["_bytes"], group, rank, 1, device)
         self.scratch = self._scratch.bytes
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
-        # the tail's gathered logits; a layer's two output sets, by layer parity: a
-        # layer never writes what it reads
+        # a layer's two output sets, by layer parity: a layer never writes what it reads
         w = key.rows
-        self.logits = (
-            torch.empty(w, VOCAB, dtype=torch.float32, device=device)
-            if key.head
-            else None
-        )
-        self.outs = []
-        if not key.head:
-            self.outs = [
-                (
-                    torch.empty(w, HIDDEN, dtype=torch.bfloat16, device=device),
-                    torch.empty(
-                        w, HC_MULT, HIDDEN, dtype=torch.bfloat16, device=device
-                    ),
-                    torch.empty(w, HC_MULT, 1, dtype=torch.float32, device=device),
-                    torch.empty(
-                        w, HC_MULT, HC_MULT, dtype=torch.float32, device=device
-                    ),
-                )
-                for _ in range(2)
-            ]
+        self.outs = [
+            (
+                torch.empty(w, HIDDEN, dtype=torch.bfloat16, device=device),
+                torch.empty(w, HC_MULT, HIDDEN, dtype=torch.bfloat16, device=device),
+                torch.empty(w, HC_MULT, 1, dtype=torch.float32, device=device),
+                torch.empty(w, HC_MULT, HC_MULT, dtype=torch.float32, device=device),
+            )
+            for _ in range(2)
+        ]
 
     def set_deadline(self, seconds: float) -> None:
         """Every wait's deadline (below the server's watchdog timeout)."""
@@ -465,7 +491,11 @@ class FlashLayerOp:
             _check("state_idx", state_idx, (n,), torch.int32)
             k = self.kda
             inter = [0, 0, 0, 0]
-            if self.rt.key.verify > 1:
+            if self.rt.key.fold:
+                if state.fold is None:
+                    raise ValueError("a fold-in-verify launch needs the fold table")
+                inter = [p(state.fold.table), 0, 0, 0]
+            elif self.rt.key.verify > 1:
                 ir, ic = state.inter_rec, state.inter_conv
                 if ir is None or ic is None:
                     raise ValueError("a verify launch needs the verify scratch")
@@ -514,52 +544,3 @@ class FlashLayerOp:
             torch.cuda.current_stream(),
         )
         return x_out, res_out, post_out, comb_out
-
-
-class FlashHeadOp:
-    """The tail launch: the terminal layer's pending mHC post, the mean of the four
-    streams, the final norm, the LM head and the logits' all-gather; ``layer`` is its
-    ordinal among the runtime's launches a step."""
-
-    def __init__(
-        self, runtime: FlashRuntime, weights: FlashHeadWeights, layer: int = 0
-    ):
-        if not runtime.key.head:
-            raise ValueError("the tail needs a head runtime")
-        self.rt, self.w, self.layer = runtime, weights, layer
-
-    def launch(self, x, residual, post, comb) -> torch.Tensor:
-        """The terminal layer's (x, residual, post, comb); returns the gathered f32
-        logits [S, VOCAB] (the runtime's buffer)."""
-        rt, w, S = self.rt, self.w, self.rt.width
-        _check("x", x, (S, HIDDEN), torch.bfloat16)
-        _check("residual", residual, (S, HC_MULT, HIDDEN), torch.bfloat16)
-        _check("post", post, (S, HC_MULT, 1), torch.float32)
-        _check("comb", comb, (S, HC_MULT, HC_MULT), torch.float32)
-        p = lambda t: t.data_ptr()  # noqa: E731
-        rt.dispatch(
-            p(x),
-            p(residual),
-            p(post),
-            p(comb),
-            0,
-            0,
-            0,
-            p(w.g_norm),
-            0,
-            0,
-            0,
-            p(rt.logits),
-            p(w.w_head),
-            *[0] * 9,
-            *[0] * KDA_ARGS,
-            *[0] * 4,
-            p(rt.scratch),
-            rt.peer.local,
-            p(rt.peer.addresses),
-            p(rt.epoch),
-            rt.rank,
-            self.layer,
-            torch.cuda.current_stream(),
-        )
-        return rt.logits
