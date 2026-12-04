@@ -25,7 +25,7 @@ SGLANG_READS = {
         "TargetVerifyExecutor",
         "begin_simulated_step",
         "_simulate_acc_len",
-        "_simulated_correct_len",
+        "_simulated_num_correct_drafts",
         "gamma",
         "target_worker",
         "SIMULATE_ACC_METHOD",
@@ -68,7 +68,12 @@ def _epilogue_init(orig, self, *args, **kwargs):
 def _begin_simulated_step(orig, self):
     """The simulated length from one seeded stream, alike on every rank: with the
     broadcast off, nothing else makes the ranks agree."""
-    if self._simulated_correct_len is None:
+    # sglang#54528 renamed _simulated_correct_len; this route runs only on the older
+    # SGLang without simulated_acc_len_generator, which has the old name
+    correct = getattr(self, "_simulated_num_correct_drafts", None)
+    if correct is None:
+        correct = getattr(self, "_simulated_correct_len", None)
+    if correct is None:
         return orig(self)
     if not _GEN:
         seed = int(self.target_worker.random_seed)
@@ -80,7 +85,7 @@ def _begin_simulated_step(orig, self):
         self.gamma + 1,
         generator=_GEN[0],
     )
-    self._simulated_correct_len.fill_(n - 1)
+    correct.fill_(n - 1)
 
 
 def install() -> None:
