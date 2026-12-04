@@ -162,8 +162,12 @@ class TestMonokernelVerify(_Serving, CustomTestCase):
     RUNS = (
         "monokernel deepseek_v41_hip on gfx950 runs target_verify steps of batch "
         "size [1, 2, 3, 4, 5, 6, 7, 8] x 6 tokens",
-        "monokernel deepseek_v41_dspark_draft_hip on gfx950 runs target_verify steps "
-        "of batch size [1, 2, 3, 4, 5, 6, 7, 8",
+        # the draft reports its own captured steps (sgl-project/sglang#53137)
+        *(
+            "monokernel deepseek_v41_dspark_draft_hip on gfx950 runs target_verify "
+            f"steps of batch size {bs} x "
+            for bs in range(1, 9)
+        ),
         # the glue under real acceptance, its GSM8K and KL checks below
         "DSV4.1 glue verify_meta: one launch",
         "DSV4.1 glue draft_block_meta: one launch",
