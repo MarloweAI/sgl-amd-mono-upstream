@@ -85,8 +85,15 @@ def _sglang_imports(path: Path) -> set:
     }
 
 
+# Ergo's launches build on the Ergo SGLang fork's own kernel modules (its device
+# runtime, MoE routing front and experts), which SGLang does not have
+FORK_READERS = ("ergo",)
+
 READERS = [
-    p for p in sorted(PACKAGE.rglob("*.py")) if _declared(p) or _sglang_imports(p)
+    p
+    for p in sorted(PACKAGE.rglob("*.py"))
+    if p.relative_to(PACKAGE).parts[0] not in FORK_READERS
+    and (_declared(p) or _sglang_imports(p))
 ]
 
 
