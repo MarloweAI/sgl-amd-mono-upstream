@@ -126,37 +126,37 @@ TAIL_STAGES = (
     # The two MoE stages share one LDS layout (158,432 B at 7 and 14 rows); experts runs the shared down in its
     # up -> down hand-off and leaves the routes table and the down sums for route_sum. VGPR 188: 64 more held across
     # experts (128 across route_sum) fit without a spill.
-    StageSpec("experts", "E2 (moe-stream)", "prev", (), lds_words=39608, vgprs=188, stub=False,
+    StageSpec("experts", "moe_stream", "prev", (), lds_words=39608, vgprs=188, stub=False,
               fn=f"{_MOE}:experts", lds_keep=("route_sum",)),
-    StageSpec("route_sum", "E2 (moe-stream)", "prev", ("experts",), lds_words=39608, vgprs=188, stub=False,
+    StageSpec("route_sum", "moe_stream", "prev", ("experts",), lds_words=39608, vgprs=188, stub=False,
               fn=f"{_MOE}:route_sum"),
-    StageSpec("moe_ar", "ar-glue (ar_stages)", "prev", ("route_sum", "experts"), all_ranks=True),
-    StageSpec("out_norm", "lowb", "prev", ("moe_ar",)),
+    StageSpec("moe_ar", "ar_stages", "prev", ("route_sum", "experts"), all_ranks=True),
+    StageSpec("out_norm", "layer", "prev", ("moe_ar",)),
 )
 ATTENTION_STAGES = {
     Kind.SWA: (
-        StageSpec("qkv", "lowb (P2)", "this", ("out_norm",), lds_words=37184, vgprs=179, stub=False),
-        StageSpec("kv_head", "lowb (P2)", "this", ("qkv",), stub=False),
-        StageSpec("q_head", "lowb (P2)", "this", ("qkv", "kv_head"), stub=False),
-        StageSpec("o", "lowb (P2)", "this", ("kv_head", "q_head"), stub=False),
+        StageSpec("qkv", "swa_segment", "this", ("out_norm",), lds_words=37184, vgprs=179, stub=False),
+        StageSpec("kv_head", "swa_segment", "this", ("qkv",), stub=False),
+        StageSpec("q_head", "swa_segment", "this", ("qkv", "kv_head"), stub=False),
+        StageSpec("o", "swa_segment", "this", ("kv_head", "q_head"), stub=False),
     ),
     # The global attention: one function runs qkv .. o (its own plan: `global_segment.check_plan`) and
     # puts O into the attention all-reduce's cells. It reads lc.rows, lc.tag, lc.guard, lc.attn (a GlobalAttnIo),
     # lc.attn_par (the attention rows' copy, alternating between consecutive global layers), lc.x_wait (the
     # out-norm's release of x, acquiring) and lc.ar. LDS 153,088 B at either width; VGPR 256 at 14 rows, 215 at 7.
     Kind.GLOBAL: (
-        StageSpec("qkv", "E3 (global)", "this", ("out_norm",), lds_words=38272, vgprs=256, stub=False,
+        StageSpec("qkv", "global_segment", "this", ("out_norm",), lds_words=38272, vgprs=256, stub=False,
                   fn=f"{_GLOBAL}:global_attention"),
-        StageSpec("head", "E3 (global)", "this", ("qkv",), stub=False),
-        StageSpec("split", "E3 (global)", "this", ("head",), stub=False),
-        StageSpec("combine", "E3 (global)", "this", ("split", "head"), stub=False),
-        StageSpec("o", "E3 (global)", "this", ("combine",), stub=False),
+        StageSpec("head", "global_segment", "this", ("qkv",), stub=False),
+        StageSpec("split", "global_segment", "this", ("head",), stub=False),
+        StageSpec("combine", "global_segment", "this", ("split", "head"), stub=False),
+        StageSpec("o", "global_segment", "this", ("combine",), stub=False),
     ),
 }
 FRONT_STAGES = (
-    StageSpec("attn_ar", "ar-glue (ar_stages)", "this", ("o",), all_ranks=True),
-    StageSpec("block_norm", "lowb", "this", ("attn_ar",)),
-    StageSpec("front", "moe (front_stage)", "this", ("block_norm",)),
+    StageSpec("attn_ar", "ar_stages", "this", ("o",), all_ranks=True),
+    StageSpec("block_norm", "layer", "this", ("attn_ar",)),
+    StageSpec("front", "ergo_decode_front", "this", ("block_norm",)),
 )
 
 

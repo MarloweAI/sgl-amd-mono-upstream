@@ -38,7 +38,7 @@ def test_check_rejects_a_forward_wait():
 def test_check_rejects_an_lds_keep_across_another_owner():
     p = L.Plan(L.Kind.SWA, L.Boundary.LAYER, 14)
     i = [s.name for s in p.stages].index("route_sum")
-    p.stages.insert(i, L.StageSpec("between", "another lane", "prev"))
+    p.stages.insert(i, L.StageSpec("between", "another module", "prev"))
     with pytest.raises(AssertionError, match="another owner"):
         p.check()
 
