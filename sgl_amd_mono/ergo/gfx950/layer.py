@@ -248,7 +248,7 @@ from flydsl.expr.typing import T  # noqa: E402
 
 from sgl_amd_mono.ergo.gfx950 import ar_stages as ars  # noqa: E402
 from sglang.kernels.mono.common import ops  # noqa: E402
-from sglang.kernels.mono.common.ops import CM_SYS  # noqa: E402
+from sglang.kernels.mono.common.ops import CM_SYS, bf16_pair  # noqa: E402
 from sgl_amd_mono.ergo.gfx950 import swa_segment as _S  # noqa: E402
 from sgl_amd_mono.ergo.gfx950 import sync as sy  # noqa: E402
 from sglang.kernels.ops.moe import ergo_decode_front_gfx950 as fr  # noqa: E402
@@ -272,6 +272,8 @@ class Ids(NamedTuple):
     S_RS: int
     S_F0: int = 0
     S_F1: int = 0
+    S_ROUTE: int = 0
+    S_SORT: int = 0
 
 
 class LV(NamedTuple):
@@ -358,13 +360,45 @@ def _f32s(r_, at, cm=0):
 
 def moe_reduce(c, wg, tid, lds):
     """Stage ``moe_ar``, the producers' side: with the AR stages every workgroup runs ``moe_reduce`` (the summing
-    workgroups sum, the others return); one-GPU stub: this workgroup's word to the norm workgroups (``L_M``)."""
+    workgroups sum and norm, the others return); one-GPU stub: this workgroup's word to the norm workgroups
+    (``L_M``)."""
     if c.v.ar:
         rocdl.s_waitcnt(0)
         gpu.barrier()
-        ars.moe_reduce(c.ar_ctx)
+        _moe_reduce_norm(c.v, c.ar_ctx, tid)
     else:
         c.publish(c.v.ids.L_M * sy.BOX_WORDS + wg, heads_only=len(c.v.norm_ctas))
+
+
+@flyc.jit
+def _moe_reduce_norm(lc, ar_ctx, tid):
+    """The MoE all-reduce's summing workgroups with the out-norm's first step in the gather: workgroup 2 r + p sums
+    this rank's columns of row r for the out-norm's warps 4 rank + 2 p + w (its waves w < 2, a thread each), takes
+    the shared row's RMS from the row's 16 warp sums of squares in the reference's order (exchanged across ranks),
+    and pushes the branch, bf16(routed + shared / rms * shared_norm), to every rank (``_out_norm`` with the AR
+    stages reads it)."""
+    rows = ar_ctx.rows
+    if lc.wg < _S._i32(ars.MOE_PARTS * rows):
+        row, part = lc.wg // _S._i32(ars.MOE_PARTS), lc.wg % _S._i32(ars.MOE_PARTS)
+        if tid < _S._i32(128):
+            j = part * 128 + tid
+            n = ar_ctx.rank * 256 + j  # the out-norm's thread
+            cols = (4 * n, _S.HID // 2 + 4 * n)
+            r_sn = _S._rsrc(lc.t_sn, _S.HID * 4)
+            sns = _f32s(r_sn, cols[0]) + _f32s(r_sn, cols[1])
+            sh, rt = ars.moe_take(ar_ctx, row, j)
+            w = _S._row_tree(_S._sq8(sh))
+            if lc.lane == _S._i32(0):
+                ars.moe_publish_sq(ar_ctx, row, ar_ctx.rank * 4 + part * 2 + lc.wave, w)
+            ws = ars.moe_wait_sq(ar_ctx, row)
+            na = [ws[k] + ws[k + 8] for k in range(8)]
+            tot0 = ((na[0] + na[4]) + (na[2] + na[6])) + ((na[1] + na[5]) + (na[3] + na[7]))
+            rms0 = _S._f32(rocdl.sqrt(T.f32, _to_raw(fx.fma(tot0, _S._f32(1.0 / _S.HID), lc.eps))))
+            br = [_S._bf16(rt[e] + _S._opaque_f32(sh[e] / rms0 * sns[e])) for e in range(8)]
+            for h in range_constexpr(2):
+                ars.moe_push_branch(ar_ctx, row, cols[h], [bf16_pair(br[4 * h + 2 * k], br[4 * h + 2 * k + 1])
+                                                           .bitcast(fx.Int32) for k in range(2)])  # fmt: skip
+        ars.moe_done(ar_ctx, row, part)
 
 
 @flyc.jit
@@ -373,7 +407,7 @@ def _out_norm(lc, wg, tid, lds, ar_ctx, stamp, publish, await_lines):
     ``ergo_moe_out_norm_residual_norm`` (bitwise): the shared part normed in fp32 (its own norm weight) and added to
     the routed sum, rounded to bf16 once (the branch); the branch normed, blended into the fp32 residual and normed
     with layer L's attention norm. Reads ``lc.t_sh`` / ``lc.t_rt`` (the stub's summed rows; with the AR stages the
-    stages' rows), ``lc.t_res`` (the stream before it) and the weights ``lc.t_sn``, ``t_bn``, ``t_bc``, ``t_rc``,
+    branch rows, normed in the gather by ``_moe_reduce_norm``), ``lc.t_res`` (the stream before it) and the weights ``lc.t_sn``, ``t_bn``, ``t_bc``, ``t_rc``,
     ``t_nn``; writes ``lc.residual`` (the stream after it) and ``lc.x`` (layer L's attention input rows), then the
     row's word to every workgroup (``L_XR``; ``x_wait`` waits for them)."""
 
@@ -389,34 +423,41 @@ def _out_norm(lc, wg, tid, lds, ar_ctx, stamp, publish, await_lines):
         sns = [_f32s(r_sn, c0) for c0 in c0s]
         bbs = [(_f32s(r_tb, c0), _f32s(r_tc, c0), _f32s(r_tr, c0)) for c0 in c0s]
         nns = [_f32s(r_tn, c0) for c0 in c0s]
-        sh_rows, rt_rows, t_cm = lc.t_sh, lc.t_rt, 0
         stamp("wait_begin", lc.ids.S_T, lc.ids.S_RS)
         if const_expr(lc.ar):
-
-            sh_rows, rt_rows = ars.moe_wait_rows(ar_ctx)
-            t_cm = CM_SYS
-        elif const_expr(lc.moe):
-            # every workgroup's MoE columns: 16 lines, one vector poll
-            if lc.wave == _S._i32(0):
-                sy.await_lines_vec(lc.box, lc.lines, wg, lc.ids.L_M, _S.GRID // sy.BOX_WORDS, lc.tag, lc.guard,
-                                   lc.ids.W_M, lc.lane)  # fmt: skip
-            gpu.barrier()
-        stamp("wait_end", lc.ids.S_T, lc.ids.S_RS)
-        stamp("stage_begin", lc.ids.S_T)
-        r_sh, r_rt = (_S._rsrc(a_, lc.rows * _S.HID * 4) for a_ in (sh_rows, rt_rows))
-        shs = [_f32s(r_sh, nrow * _S.HID + c0, t_cm) for c0 in c0s]
-        rts = [_f32s(r_rt, nrow * _S.HID + c0, t_cm) for c0 in c0s]
-        # the shared part's sum of squares in the reference's order: with fp32 parts its thread nt holds elements
-        # 4 nt .. 4 nt + 3 and HID / 2 + 4 nt .. + 3 (fused_rmsnorm's layout), in register order
-        sq0 = [_S._sq8(_f32s(r_sh, nrow * _S.HID + 4 * nt, t_cm) + _f32s(r_sh, nrow * _S.HID + _S.HID // 2 + 4 * nt, t_cm))
-               for nt in nts]  # fmt: skip
-        tot0 = _wave_sum(lc, lds, sq0)
-        rms0 = _S._f32(rocdl.sqrt(T.f32, _to_raw(fx.fma(tot0, _S._f32(1.0 / _S.HID), lc.eps))))
-        br = []
-        for q in range_constexpr(len(c0s)):
-            # fp32 parts: the normed shared value stays fp32 (its product rounded on its own), the branch is rounded
-            # to bf16 once
-            br.append([_S._bf16(rts[q][e] + _S._opaque_f32(shs[q][e] / rms0 * sns[q][e])) for e in range(4)])
+            # the branch, normed in the gather (``_moe_reduce_norm``)
+            r_br = _S._rsrc(ars.moe_wait_rows(ar_ctx, nrow), lc.rows * _S.HID * 2)
+            stamp("wait_end", lc.ids.S_T, lc.ids.S_RS)
+            stamp("stage_begin", lc.ids.S_T)
+            br = []
+            for c0 in c0s:
+                w_ = fx.Vector(bo.buffer_load(r_br, (nrow * _S.HID + c0) // 2, vec_width=2, dtype=T.i32,
+                                              cache_modifier=CM_SYS))  # fmt: skip
+                pr = fx.Vector.from_elements([fx.Int32(w_[0]), fx.Int32(w_[1])], fx.Int32).bitcast(fx.BFloat16)
+                br.append([fx.Float32(pr[e]) for e in range(4)])
+        else:
+            if const_expr(lc.moe):
+                # every workgroup's MoE columns: 16 lines, one vector poll
+                if lc.wave == _S._i32(0):
+                    sy.await_lines_vec(lc.box, lc.lines, wg, lc.ids.L_M, _S.GRID // sy.BOX_WORDS, lc.tag, lc.guard,
+                                       lc.ids.W_M, lc.lane)  # fmt: skip
+                gpu.barrier()
+            stamp("wait_end", lc.ids.S_T, lc.ids.S_RS)
+            stamp("stage_begin", lc.ids.S_T)
+            r_sh, r_rt = (_S._rsrc(a_, lc.rows * _S.HID * 4) for a_ in (lc.t_sh, lc.t_rt))
+            shs = [_f32s(r_sh, nrow * _S.HID + c0) for c0 in c0s]
+            rts = [_f32s(r_rt, nrow * _S.HID + c0) for c0 in c0s]
+            # the shared part's sum of squares in the reference's order: with fp32 parts its thread nt holds elements
+            # 4 nt .. 4 nt + 3 and HID / 2 + 4 nt .. + 3 (fused_rmsnorm's layout), in register order
+            sq0 = [_S._sq8(_f32s(r_sh, nrow * _S.HID + 4 * nt) + _f32s(r_sh, nrow * _S.HID + _S.HID // 2 + 4 * nt))
+                   for nt in nts]  # fmt: skip
+            tot0 = _wave_sum(lc, lds, sq0)
+            rms0 = _S._f32(rocdl.sqrt(T.f32, _to_raw(fx.fma(tot0, _S._f32(1.0 / _S.HID), lc.eps))))
+            br = []
+            for q in range_constexpr(len(c0s)):
+                # fp32 parts: the normed shared value stays fp32 (its product rounded on its own), the branch is
+                # rounded to bf16 once
+                br.append([_S._bf16(rts[q][e] + _S._opaque_f32(shs[q][e] / rms0 * sns[q][e])) for e in range(4)])
         tot1 = _wave_sum(lc, lds, [_S._sq8(br[2 * hf] + br[2 * hf + 1]) for hf in range(2)])
         inv1 = _S._rsq(fx.fma(tot1, _S._f32(1.0 / _S.HID), lc.eps))
         r_rm = _S._rsrc(lc.residual, lc.rows * _S.HID * 4)
@@ -443,7 +484,7 @@ def _x_wait(lc, limit, await_lines):
     """Wave 0 waits for every row the out-norm wrote (``L_XR``); the caller's barrier follows. The attention stage's
     first wait (QKV's input rows); read them at device scope (written by other workgroups in this launch)."""
     if lc.wave == _S._i32(0):
-        await_lines([(lc.ids.L_XR, 0, lc.nb * _S.L_EXT)], lc.ids.W_XR, limit=limit)
+        await_lines(_S.row_lines(lc.ids.L_XR, lc.nb * _S.L_EXT), lc.ids.W_XR, limit=limit)
 
 
 @flyc.jit
@@ -495,7 +536,7 @@ def _block_norm(lc, wg, tid, lds, ar_ctx, stamp, publish):
         b_cm = _S.CM_DEVICE
         if const_expr(lc.ar):
 
-            r_br = _S._rsrc(ars.attn_wait_rows(ar_ctx), lc.rows * _S.HID * 2)
+            r_br = _S._rsrc(ars.attn_wait_rows(ar_ctx, nrow), lc.rows * _S.HID * 2)
             b_cm = CM_SYS
         elif lc.wave == _S._i32(0):
             # every O workgroup's word: 16 lines, one vector poll
@@ -543,10 +584,14 @@ def _front_wait(lc, await_lines, acquire):
     acquire the front's plain reads of ``lc.x_next`` need."""
 
     if lc.wave == _S._i32(0):
-        await_lines([(lc.ids.L_N, 0, lc.nb * _S.L_EXT)], lc.ids.W_F_N)
+        await_lines(_S.row_lines(lc.ids.L_N, lc.nb * _S.L_EXT), lc.ids.W_F_N)
     gpu.barrier()
     if const_expr(acquire):
         _S._acquire()
+    else:
+        # the FFN input's loads stay after the wait (a compiler memory barrier: the workgroup barrier alone does not
+        # keep loads from moving above it)
+        llvm.InlineAsmOp(None, [], "", "~{memory}", has_side_effects=True)
 
 
 def front_item(c, item, weights, x_vals, on_sorted=None):
@@ -613,11 +658,28 @@ def _pin(vals):
 UNIT_SH = 8  # a unit's shared-up columns (operand rows 0-7); row 8 is its router expert
 
 
+def front_ksplit(nb):
+    """Workgroups a front unit's K range is split over: 1 up to 2 requests; 2 in the wide layout (a workgroup pair
+    runs two units, each half of K, so each reads half of the FFN input's rows)."""
+    return 2 if nb > 2 else 1
+
+
+def _slot(c, slot):
+    """(unit, K split) of weight slot ``slot`` of this workgroup: one unit's 8 splits, or with the K split a pair's
+    two units' 4 splits each (the workgroup's half of K)."""
+    cfg, v = c.fcfg, c.v
+    if front_ksplit(v.nb) == 1:
+        return v.wg, slot
+    half = cfg.splits // 2
+    return (v.wg // _S._i32(2)) * 2 + slot // half, (v.wg % _S._i32(2)) * half + slot % half
+
+
 def front_lowb_issue(c, shared_up, splits=None):
-    """This workgroup's unit weights for the K splits ``splits`` (default all), issued and not consumed:
-    ``[split][part][step]`` 16-byte vectors (lane (r16, grp): operand row r16, K elements k0 + 32 i + 8 grp .. + 8).
-    Rows 0-7: rows 8 wg .. 8 wg + 7 of ``shared_up`` (the rank's shared-up slice, bf16 [256 * 8, K], row pitch K);
-    row 8: router gate row wg (``c.front.gate``, at or after ``shared_up``, less than 2 GiB on); rows 9-15 zero."""
+    """This workgroup's unit weights for the weight slots ``splits`` (default all; see ``_slot``), issued and not
+    consumed: ``[slot][part][step]`` 16-byte vectors (lane (r16, grp): operand row r16, K elements k0 + 32 i + 8 grp
+    .. + 8). Rows 0-7: rows 8 u .. 8 u + 7 of ``shared_up`` (the rank's shared-up slice, bf16 [256 * 8, K], row pitch
+    K), u the slot's unit; row 8: router gate row u (``c.front.gate``, at or after ``shared_up``, less than 2 GiB on);
+    rows 9-15 zero."""
     cfg, v = c.fcfg, c.v
     lane = v.lane
     r16, grp = lane % 16, lane // 16
@@ -626,10 +688,11 @@ def front_lowb_issue(c, shared_up, splits=None):
     gate_at = fx.Int32((fx.Int64(c.front.gate) - fx.Int64(shared_up)) >> 2)  # the gate's first word
     r_w = _S._rsrc(shared_up, (gate_at + _S._i32(_S.GRID * pitch)) * _S._i32(4))
     sh = r16 < _S._i32(UNIT_SH)
-    row = sh.select((v.wg * _S._i32(UNIT_SH) + r16) * _S._i32(pitch), gate_at + v.wg * _S._i32(pitch))
     ok = r16 <= _S._i32(UNIT_SH)
     out = []
-    for ks in range(cfg.splits) if splits is None else splits:
+    for sl in range(cfg.splits) if splits is None else splits:
+        unit, ks = _slot(c, sl)
+        row = sh.select((unit * _S._i32(UNIT_SH) + r16) * _S._i32(pitch), gate_at + unit * _S._i32(pitch))
         out.append([[fx.Vector(bo.buffer_load(r_w, row + k0 // 2 + grp * 4 + i * 16, vec_width=4, dtype=T.i32, mask=ok,
                                                cache_modifier=fr.CM_NT))
                      for i in range(steps)] for k0 in fr._k0s(cfg, ks, v.wave)])  # fmt: skip
@@ -644,62 +707,411 @@ FRONT_X_AHEAD = 4  # K splits whose input loads a wave keeps in flight
 
 
 @flyc.jit
-def _front_lowb_run(lc, cfg, steps, wts, tid, lds, logits, sh_out, stamp, s_mma, s_sum):
+def _front_lowb_run(lc, cfg, steps, wts, tid, lds, logits, sh_out, xch, bias, ids_out, w_out, sids, eids, npost, stamp,
+                    s_mma, s_sum, first):  # fmt: skip
     vpw = cfg.k_parts // (cfg.threads // 64)  # K parts a wave runs a split
+    nrt = _S.row_tiles(lc.nb)
+    ksp = front_ksplit(lc.nb)
+    nsl = cfg.splits  # weight slots: (unit, K split)s of this workgroup (see _slot)
+    half = cfg.splits // ksp  # K splits this workgroup runs a unit
+    kh = lc.wg % _S._i32(ksp)  # this workgroup's half of K (K split)
+    k_split = cfg.k // cfg.splits
     p_at = lds + _S._i32(FRONT_P)
-    s_at = lds + _S._i32(FRONT_P + cfg.splits * cfg.k_parts * 64 * 4)
+    s_at = lds + _S._i32(FRONT_P + nsl * cfg.k_parts * 64 * 4)
     # this workgroup's copy of the FFN input (one an XCD: every CU reading one small copy hot-spots it)
     r_x = _S._rsrc(lc.x_next + fx.Int64((lc.wg % _S._i32(lc.x_copies)) * _S._i32(lc.x_stride)),
                    lc.rows * (cfg.k * 2))  # rows past the batch read as zeros
-    r_lg = _S._rsrc(logits, lc.rows * cfg.num_experts * 4)
+    wide = nrt > 1
+    r_lg = _S._rsrc(logits, route_words(lc.nb * _S.L_EXT) * 4 if wide else lc.rows * cfg.num_experts * 4)
     r_so = _S._rsrc(sh_out, lc.rows * (cfg.sh_n * 2))
+    r_xc = _S._rsrc(xch, _S.GRID // 2 * 2 * 2 * 64 * 8 * 4)
     lane, wave = lc.lane, lc.wave
     r16, grp = lane % 16, lane // 16
-    # every split's parts into their own LDS words: no barrier between splits
+    u0 = lc.wg if ksp == 1 else (lc.wg // _S._i32(ksp)) * ksp
     stamp("stage_begin", s_mma)
-    xs = {}
-    # the FFN input at device scope (sc1): written write-through by the norm workgroups, no cache invalidate
-    for ks in range_constexpr(min(FRONT_X_AHEAD, cfg.splits)):
-        xs[ks] = fr._operand(r_x, 0, cfg.k, fr._k0s(cfg, ks, wave), steps, lane, _S.CM_DEVICE)
-    for ks in range_constexpr(cfg.splits):
-        if const_expr(ks + FRONT_X_AHEAD < cfg.splits):
-            xs[ks + FRONT_X_AHEAD] = fr._operand(r_x, 0, cfg.k, fr._k0s(cfg, ks + FRONT_X_AHEAD, wave), steps, lane,
-                                                 _S.CM_DEVICE)  # fmt: skip
-        accs = fr._chains(wts[ks], xs.pop(ks))
-        for v in range_constexpr(vpw):
-            fx.ptr_store(accs[v].bitcast(fx.Int32), p_at + (((ks * cfg.k_parts) + wave * vpw + v) * 64 + lane) * 4)
-    gpu.barrier()
-    stamp("stage_end", s_mma)
-    stamp("stage_begin", s_sum)
-    # wave w sums split w's parts in part order (one split a wave: splits == waves)
-    stot = fx.Vector(fx.ptr_load(p_at + ((wave * cfg.k_parts) * 64 + lane) * 4,
-                                 result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)  # fmt: skip
-    for p in range_constexpr(1, cfg.k_parts):
-        stot = stot + fx.Vector(fx.ptr_load(p_at + ((wave * cfg.k_parts + p) * 64 + lane) * 4,
-                                            result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)  # fmt: skip
-    fx.ptr_store(stot.bitcast(fx.Int32), s_at + (wave * 64 + lane) * 4)
-    gpu.barrier()
-    if tid < 64:
-        # the splits in split order
-        tot = fx.Vector(fx.ptr_load(s_at + tid * 4, result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)
-        for ks in range_constexpr(1, cfg.splits):
-            tot = tot + fx.Vector(fx.ptr_load(s_at + (ks * 64 + tid) * 4,
-                                              result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)  # fmt: skip
-        # lane (r16 = row, grp): operand rows 4 grp + c; rows 0-7 shared columns, row 8 the router expert
-        live = r16 < lc.rows
-        bo.buffer_store(fr._relu2_bf16(tot), r_so, (r16 * cfg.sh_n + lc.wg * UNIT_SH + grp * 4) // 2,
-                        mask=live & (grp < _S._i32(2)))  # fmt: skip
-        bo.buffer_store(fx.Float32(tot[0]).bitcast(fx.Int32), r_lg, r16 * cfg.num_experts + lc.wg,
-                        mask=live & (grp == _S._i32(2)))  # fmt: skip
+    # the row tiles in turn, the weights held (the partials of one tile fill the LDS)
+    for rt in range_constexpr(nrt):
+        # every slot's parts into their own LDS words: no barrier between slots; the K split's input serves every
+        # unit of the slot
+        xs = {}
+
+        def x_of(ksl):
+            k0s = [(kh * half + ksl) * k_split + (wave * vpw + v) * (k_split // cfg.k_parts) for v in range(vpw)]
+            return fr._operand(r_x, rt * fr.TILE, cfg.k, k0s, steps, lane, _S.CM_DEVICE)
+
+        # the FFN input at device scope (sc1): written write-through by the norm workgroups, no cache invalidate
+        for ksl in range_constexpr(min(FRONT_X_AHEAD, half)):
+            xs[ksl] = x_of(ksl)
+        for ksl in range_constexpr(half):
+            if const_expr(ksl + FRONT_X_AHEAD < half):
+                xs[ksl + FRONT_X_AHEAD] = x_of(ksl + FRONT_X_AHEAD)
+            xv = xs.pop(ksl)
+            for u in range_constexpr(ksp):
+                sl = u * half + ksl
+                accs = fr._chains(wts[sl], xv)
+                for v in range_constexpr(vpw):
+                    fx.ptr_store(accs[v].bitcast(fx.Int32), p_at + (((sl * cfg.k_parts) + wave * vpw + v) * 64 + lane) * 4)
+        gpu.barrier()
+        if const_expr(rt == nrt - 1):
+            stamp("stage_end", s_mma)
+            stamp("stage_begin", s_sum)
+        # wave w sums slot w's parts in part order (one slot a wave: slots == waves)
+        stot = fx.Vector(fx.ptr_load(p_at + ((wave * cfg.k_parts) * 64 + lane) * 4,
+                                     result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)  # fmt: skip
+        for p in range_constexpr(1, cfg.k_parts):
+            stot = stot + fx.Vector(fx.ptr_load(p_at + ((wave * cfg.k_parts + p) * 64 + lane) * 4,
+                                                result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)  # fmt: skip
+        fx.ptr_store(stot.bitcast(fx.Int32), s_at + (wave * 64 + lane) * 4)
+        gpu.barrier()
+        if tid < 64:
+            for u in range_constexpr(ksp):
+
+                def split_sum(ksl):
+                    return fx.Vector(fx.ptr_load(s_at + ((u * half + ksl) * 64 + tid) * 4,
+                                                 result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)  # fmt: skip
+
+                # the K splits in split order; the second half of K continues the first half's sum
+                tot = split_sum(0)
+                for ksl in range_constexpr(1, half):
+                    tot = tot + split_sum(ksl)
+                if const_expr(ksp > 1):
+                    # the first half's sum goes to the pair's second workgroup as tagged words; the second
+                    # continues it with its own splits (the pair's sum in split order, as one workgroup's)
+                    xat = (((lc.wg // _S._i32(ksp)) * ksp + u) * nrt + rt) * 64 * 8 + tid * 8
+                    tmp = s_at + (nsl * 64 + tid) * 4
+                    if kh == _S._i32(0):
+                        ti = tot.bitcast(fx.Int32)
+                        for hp in range_constexpr(2):
+                            bo.buffer_store(fx.Vector.from_elements(
+                                [fx.Int32(ti[2 * hp]), lc.tag, fx.Int32(ti[2 * hp + 1]), lc.tag], fx.Int32),
+                                r_xc, xat + 4 * hp, cache_modifier=fr.CM_COHERENT)  # fmt: skip
+                    else:
+                        fx.ptr_store(_xch_poll(lc, r_xc, xat).bitcast(fx.Int32), tmp)
+                    part = fx.Vector(fx.ptr_load(tmp, result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)
+                    tot2 = part + split_sum(0)
+                    for ksl in range_constexpr(1, half):
+                        tot2 = tot2 + split_sum(ksl)
+                    tot = fx.Vector.from_elements([(kh == _S._i32(1)).select(fx.Float32(tot2[e]), fx.Float32(tot[e]))
+                                                   for e in range(4)], fx.Float32)  # fmt: skip
+                # lane (r16 = row, grp): operand rows 4 grp + c; rows 0-7 shared columns, row 8 the router expert
+                unit = u0 + u
+                row = rt * fr.TILE + r16
+                live = (row < lc.rows) & (kh == _S._i32(ksp - 1))
+                bo.buffer_store(fr._relu2_bf16(tot), r_so, (row * cfg.sh_n + unit * UNIT_SH + grp * 4) // 2,
+                                mask=live & (grp < _S._i32(2)))  # fmt: skip
+                lg = fx.Float32(tot[0]).bitcast(fx.Int32)
+                if const_expr(wide):
+                    # tagged (logit, tag): the row owner polls the logits themselves
+                    bo.buffer_store(fx.Vector.from_elements([lg, lc.tag], fx.Int32), r_lg,
+                                    (row * cfg.num_experts + unit) * 2, mask=live & (grp == _S._i32(2)),
+                                    cache_modifier=fr.CM_COHERENT)  # fmt: skip
+                else:
+                    bo.buffer_store(lg, r_lg, row * cfg.num_experts + unit, mask=live & (grp == _S._i32(2)),
+                                    cache_modifier=fr.CM_COHERENT)  # fmt: skip
     stamp("stage_end", s_sum)
+    if const_expr(wide):
+        # the wide layout: the routed experts run after the launch, on the graph path's expert kernel. Row owner r (workgroup r)
+        # routes row r once its 256 tagged logits are out; workgroup 0 then sorts every row's tagged routes
+        # (bitwise to the routing front's _route_tile and _sort)
+        rows = lc.nb * _S.L_EXT
+        rc = RouteCfg(rows, cfg.scale, cfg.num_local)
+        if lc.wg < _S._i32(rows):
+            stamp("stage_begin", lc.ids.S_ROUTE)
+            if wave == _S._i32(0):
+                _route_row(lc, rc, cfg, logits, bias, ids_out, w_out, first, stamp)
+            stamp("stage_end", lc.ids.S_ROUTE)
+        if lc.wg == _S._i32(0):
+            gpu.barrier()  # the table's LDS: wave 0's split sums and its row's routing are done
+            stamp("stage_begin", lc.ids.S_SORT)
+            _gather_tab(lc, rc, tid, lds, logits)
+            gpu.barrier()
+            _sort_tab(rc, wide_tab(rows, rc.num_local), tid, tid == tid, lds, ids_out, w_out, sids, eids, npost,
+                      routes=False)  # fmt: skip
+            stamp("stage_end", lc.ids.S_SORT)
+
+
+def route_words(rows):
+    """Words of the wide layout's tagged routing buffer: (logit, tag) a (row, expert) over whole row tiles, then
+    (id, tag, weight, tag) a route."""
+    return -(-rows // fr.TILE) * fr.TILE * fr.NUM_EXPERTS * 2 + rows * fr.TOP_K * 4
+
+
+def _xch_poll(lc, r_xc, at):
+    """The pair's first half-K sums (4 fp32 a lane) from its tagged words at ``at`` (wave 0), once they carry the
+    launch's tag."""
+
+    def load_all():
+        a = fx.Vector(bo.buffer_load(r_xc, at, vec_width=4, dtype=T.i32, cache_modifier=_S.CM_DEVICE))
+        b = fx.Vector(bo.buffer_load(r_xc, at + 4, vec_width=4, dtype=T.i32, cache_modifier=_S.CM_DEVICE))
+        return fx.Vector.from_elements([fx.Int32(a[e]) for e in range(4)] + [fx.Int32(b[e]) for e in range(4)],
+                                       fx.Int32)
+
+    def pending(v):
+        bad = ((fx.Int32(v[1]) != lc.tag) | (fx.Int32(v[3]) != lc.tag) | (fx.Int32(v[5]) != lc.tag)
+               | (fx.Int32(v[7]) != lc.tag))  # fmt: skip
+        return fx.Int64(rocdl.ballot(T.i64, _to_raw(bad))) != fx.Int64(0)
+
+    v = sy.spin(load_all, pending, lc.guard, lc.ids.W_F_N, sy.G_DEADLINE)
+    return fx.Vector.from_elements([fx.Int32(v[e]) for e in (0, 2, 4, 6)], fx.Int32).bitcast(fx.Float32)
+
+
+def _route_row(lc, rc, cfg, logits, bias, ids_out, w_out, first, stamp):
+    """Wave 0 of row owner ``lc.wg``: once its row's 256 tagged logits are out, its top-8 (ids local to the rank's
+    experts from ``first``, weights) into the outputs and as tagged route words (``route_words``) for the sort."""
+    lane, rows = lc.lane, rc.rows
+    per_lane = cfg.num_experts // 64
+    r_lg = _S._rsrc(logits, route_words(rows) * 4)
+    r_b = _S._rsrc(bias, cfg.num_experts * 4)
+    bias_l = [fx.Float32(bo.buffer_load(r_b, lane + 64 * j, vec_width=1, dtype=T.f32)) for j in range(per_lane)]
+
+    def load_all():
+        ws = []
+        for j in range_constexpr(per_lane):
+            v = fx.Vector(bo.buffer_load(r_lg, (lc.wg * cfg.num_experts + lane + 64 * j) * 2, vec_width=2, dtype=T.i32,
+                                         cache_modifier=_S.CM_DEVICE))  # fmt: skip
+            ws += [fx.Int32(v[0]), fx.Int32(v[1])]
+        return fx.Vector.from_elements(ws, fx.Int32)
+
+    def pending(v):
+        bad = fx.Int32(v[1]) != lc.tag
+        for j in range_constexpr(1, per_lane):
+            bad = bad | (fx.Int32(v[2 * j + 1]) != lc.tag)
+        return fx.Int64(rocdl.ballot(T.i64, _to_raw(bad))) != fx.Int64(0)
+
+    stamp("wait_begin", lc.ids.S_ROUTE, lc.ids.S_F1)
+    v = sy.spin(load_all, pending, lc.guard, lc.ids.W_M, sy.G_DEADLINE)
+    stamp("wait_end", lc.ids.S_ROUTE, lc.ids.S_F1)
+    lgs = [fx.Int32(v[2 * j]).bitcast(fx.Float32) for j in range(per_lane)]
+    _, loc, w = _pick_rows(rc, lane, lc.wg, [lgs], bias_l, first)[0]
+    ok = lane < _S._i32(fr.TOP_K)
+    bo.buffer_store(loc, _S._rsrc(ids_out, rows * fr.TOP_K * 4), lc.wg * fr.TOP_K + lane, mask=ok,
+                    cache_modifier=fr.CM_COHERENT)  # fmt: skip
+    bo.buffer_store(w.bitcast(fx.Int32), _S._rsrc(w_out, rows * fr.TOP_K * 4), lc.wg * fr.TOP_K + lane, mask=ok,
+                    cache_modifier=fr.CM_COHERENT)  # fmt: skip
+    rw = route_words(rows) - rows * fr.TOP_K * 4
+    bo.buffer_store(fx.Vector.from_elements([loc, lc.tag, w.bitcast(fx.Int32), lc.tag], fx.Int32), r_lg,
+                    rw + (lc.wg * fr.TOP_K + lane) * 4, mask=ok, cache_modifier=fr.CM_COHERENT)  # fmt: skip
+
+
+@flyc.jit
+def _gather_tab(lc, rc, tid, lds, logits):
+    """Every row's tagged routes (``_route_row``'s), once out, into the wide table's LDS ids and weights."""
+    tab = wide_tab(rc.rows, rc.num_local)
+    n_r = rc.rows * fr.TOP_K
+    r_lg = _S._rsrc(logits, route_words(rc.rows) * 4)
+    rw = route_words(rc.rows) - n_r * 4
+    live = tid < _S._i32(n_r)
+    at = rw + live.select(tid, _S._i32(0)) * 4
+    if lc.wave < _S._i32(-(-n_r // 64)):
+
+        def load_all():
+            return fx.Vector(bo.buffer_load(r_lg, at, vec_width=4, dtype=T.i32, cache_modifier=_S.CM_DEVICE))
+
+        def pending(v):
+            bad = live & ((fx.Int32(v[1]) != lc.tag) | (fx.Int32(v[3]) != lc.tag))
+            return fx.Int64(rocdl.ballot(T.i64, _to_raw(bad))) != fx.Int64(0)
+
+        v = sy.spin(load_all, pending, lc.guard, lc.ids.W_M, sy.G_DEADLINE)
+        lds[live.select(_S._i32(tab.ids) + tid, _S._i32(tab.scratch))] = fx.Int32(v[0])
+        lds[live.select(_S._i32(tab.wts) + tid, _S._i32(tab.scratch))] = fx.Int32(v[2])
+
+
+# ---------------------------------------------------------------- the wide layout's MoE tail (layer L-1)
+#
+# The routed experts ran after the previous launch on the graph path's expert kernel (route rows [rows * 8, 8192] bf16 and
+# their sums of squares a 16 columns). At the launch's start: the route sum (the graph path's
+# ``_expert_rmsnorm_route_sum_kernel``, bitwise: workgroup (token, 1024-column chunk)) and the shared expert's down
+# projection of the front's shared-up rows (every workgroup 32 output columns, wave w the K eighth w; fp32, not
+# bitwise to hipBLASLt), into the out-norm's inputs. A wave's loads return in issue order, so the route sum's go
+# first, then the shared-up rows, then the down weights (the bytes that bound the tail).
+
+RS_TREE = (8, 4, 2, 1, 16, 32)  # Triton's tl.sum of a wave's lanes: DPP row shifts 8..1, then the row broadcasts
+
+
+class WideTail(NamedTuple):
+    """The wide layout's MoE-tail inputs (device addresses): route rows, their sums of squares, local ids, weights,
+    the local experts' output norm scales, the shared-up rows, the shared down weight (row pitch ``sh_ld``)."""
+
+    routes: object
+    sumsq: object
+    ids: object
+    wts: object
+    nscale: object
+    sh_mid: object
+    sh_w: object
+    eps: object
+
+
+SH_INTER = 2048  # the shared expert slice's width (its down projection's K)
+SD_K = SH_INTER // 8  # a wave's K eighth
+SD_STEPS = SD_K // 32  # its MFMA steps
+
+
+class TailIssued(NamedTuple):
+    """The tail's loads, issued: the token's local ids and weights, this wave's slot's sums of squares
+    (4 pairs), this thread's route columns (8 slots) and norm scales (8 pairs), the shared-up rows
+    ([row tile][step]) and the down weights ([column tile][step])."""
+
+    ids: list
+    wts: list
+    sq: list
+    x: list
+    sc: list
+    mid: list
+    w: list
+
+
+def wide_tail_issue(lc, wt, sh_ld):
+    """Every load of the tail, in the order the stages consume them (see above). The scales' rows are the ids': their
+    loads wait for the ids (the first loads back) between the two halves of the down weights."""
+    rows = lc.nb * _S.L_EXT
+    nrt = _S.row_tiles(lc.nb)
+    lane, wave, tid = lc.lane, lc.wave, lc.tid
+    r16, grp = lane % 16, lane // 16
+    tok, ch = lc.wg // _S._i32(8), lc.wg % _S._i32(8)
+    on = tok < _S._i32(rows)
+    tk = on.select(tok, _S._i32(0))
+    r_ids = _S._rsrc(wt.ids, rows * 8 * 4)
+    r_w = _S._rsrc(wt.wts, rows * 8 * 4)
+    idv = [fx.Vector(bo.buffer_load(r_ids, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)]
+    wtv = [fx.Vector(bo.buffer_load(r_w, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)]
+    r_sq = _S._rsrc(wt.sumsq, rows * 8 * (_S.HID // 16) * 4)
+    sq = [fx.Vector(bo.buffer_load(r_sq, (tk * 8 + wave) * (_S.HID // 16) + 2 * (64 * w + lane), vec_width=2,
+                                   dtype=T.f32, mask=on)) for w in range(4)]  # fmt: skip
+    col = ch * 1024 + 2 * tid
+    r_rt = _S._rsrc(wt.routes, rows * 8 * _S.HID * 2)
+    x = [_S._i32(bo.buffer_load(r_rt, ((tk * 8 + k) * _S.HID + col) // 2, vec_width=1, dtype=T.i32, mask=on))
+         for k in range(8)]  # fmt: skip
+    r_mid = _S._rsrc(wt.sh_mid, rows * SH_INTER * 2)
+    k0 = wave * SD_K
+    mid = [[fx.Vector(bo.buffer_load(r_mid, ((rt * 16 + r16) * SH_INTER + k0 + 32 * i + 8 * grp) // 2, vec_width=4,
+                                     dtype=T.i32, mask=rt * 16 + r16 < _S._i32(rows)))
+            for i in range(SD_STEPS)] for rt in range(nrt)]  # fmt: skip
+    r_sw = _S._rsrc(wt.sh_w, _S.HID * sh_ld * 2)
+
+    def w_tile(ct):
+        rocdl.sched_barrier(0)
+        out = [fx.Vector(bo.buffer_load(r_sw, ((lc.wg * 32 + ct * 16 + r16) * sh_ld + k0 + 32 * i + 8 * grp) // 2,
+                                        vec_width=4, dtype=T.i32, ))
+               for i in range(SD_STEPS)]  # fmt: skip
+        rocdl.sched_barrier(0)
+        return out
+
+    w0 = w_tile(0)
+    ids = [_S._i32(idv[k // 4][k % 4]) for k in range(8)]
+    r_ns = _S._rsrc(wt.nscale, em.NUM_LOCAL * _S.HID * 4)
+    sc = []
+    for k in range(8):
+        ok = on & (ids[k] >= _S._i32(0)) & (ids[k] < _S._i32(em.NUM_LOCAL))
+        sc.append(fx.Vector(bo.buffer_load(r_ns, ok.select(ids[k], _S._i32(0)) * _S.HID + col, vec_width=2,
+                                           dtype=T.f32, mask=ok)))  # fmt: skip
+    w1 = w_tile(1)
+    return TailIssued(ids, [_S._i32(wtv[k // 4][k % 4]) for k in range(8)], sq, x, sc, mid, [w0, w1])
+
+
+@flyc.jit
+def _wide_route_sum(lc, ti, tid, lds, eps, ar_ctx):
+    """The route sum: workgroup (token, chunk), bitwise to ``_expert_rmsnorm_route_sum_kernel``; into ``lc.t_rt``, or
+    with the AR stages into their cells (a bf16 pair a thread: the sum is bf16-valued)."""
+    rows = lc.nb * _S.L_EXT
+    lane, wave = lc.lane, lc.wave
+    tok, ch = lc.wg // _S._i32(8), lc.wg % _S._i32(8)
+    if tok < _S._i32(rows):
+        # wave k: slot k's rstd from its 512 sums of squares in Triton's order (thread t of 256 holds 2 t, 2 t + 1:
+        # here lane l holds the 4 warps' pairs)
+        wv = []
+        for w in range_constexpr(4):
+            v = fx.Float32(ti.sq[w][0]) + fx.Float32(ti.sq[w][1])
+            for off in RS_TREE:
+                v = v + ops.xshfl(v, off) if off < 16 else ops.xred(v, off, lambda a_, b_: a_ + b_)
+            wv.append(v)
+        tot = (wv[0] + wv[2]) + (wv[1] + wv[3])  # the 4 warps' sums: quad_perm (2, 3, 0, 1), then (1, 0, 3, 2)
+        lds[_S._i32(0) + wave] = ops.hw_rsq(tot * fx.Float32(1.0 / _S.HID) + eps).bitcast(fx.Int32)
+        gpu.barrier()
+        # thread t: columns 1024 ch + 2 t, + 1, every slot in order
+        acc = [fx.Float32(0.0), fx.Float32(0.0)]
+        for k in range_constexpr(8):
+            ok = (ti.ids[k] >= _S._i32(0)) & (ti.ids[k] < _S._i32(em.NUM_LOCAL))
+            xr = fx.Vector.from_elements([ti.x[k]], fx.Int32).bitcast(fx.BFloat16)
+            rs = lds[_S._i32(k)].bitcast(fx.Float32)
+            wk = ti.wts[k].bitcast(fx.Float32)
+            for e in range_constexpr(2):
+                nrm = ok.select((fx.Float32(xr[e]) * rs) * fx.Float32(ti.sc[k][e]), fx.Float32(0.0))
+                nrm = fx.Float32(nrm.to(fx.BFloat16))
+                acc[e] = acc[e] + nrm * wk  # a multiply, then an add (no fma)
+        pair = fx.Vector.from_elements([fx.Float32(a_) for a_ in acc], fx.Float32).to(fx.BFloat16)
+        if const_expr(lc.ar):
+            ars.moe_publish_routed(ar_ctx, tok, ch * 1024 + 2 * tid, pair.bitcast(fx.Int32)[0])
+        else:
+            out = fx.Vector.from_elements([fx.Float32(pair[e]) for e in range(2)], fx.Float32)
+            bo.buffer_store(out.bitcast(fx.Int32), _S._rsrc(lc.t_rt, rows * _S.HID * 4),
+                            tok * _S.HID + ch * 1024 + 2 * tid, cache_modifier=_S.CM_COHERENT)  # fmt: skip
+
+
+@flyc.jit
+def _wide_shared_down(lc, ti, tid, lds, ar_ctx):
+    """The shared down: wave w the K eighth w, both column tiles, every row tile; the eighths summed in order, into
+    ``lc.t_sh`` or with the AR stages into their cells."""
+    rows = lc.nb * _S.L_EXT
+    nrt = _S.row_tiles(lc.nb)
+    lane, wave = lc.lane, lc.wave
+    r16, grp = lane % 16, lane // 16
+    for ct in range_constexpr(2):
+        for rt in range_constexpr(nrt):
+            acc = fx.full(4, 0.0, fx.Float32)
+            for i in range_constexpr(SD_STEPS):
+                acc = fx.Vector(rocdl.mfma_f32_16x16x32_bf16(
+                    T.f32x4, [_to_raw(ti.w[ct][i].bitcast(fx.BFloat16)), _to_raw(ti.mid[rt][i].bitcast(fx.BFloat16)),
+                              _to_raw(acc), 0, 0, 0]))  # fmt: skip
+            # LDS from word 64: [eighth][column tile][row tile][lane][4]
+            fx.ptr_store(acc.bitcast(fx.Int32), lds + _S._i32(64) + (((wave * 2 + ct) * nrt + rt) * 64 + lane) * 4)
+    gpu.barrier()
+    if tid < _S._i32(2 * nrt * 64):
+        q, ln = tid // 64, tid % 64
+        tot = fx.Vector(fx.ptr_load(lds + _S._i32(64) + (q * 64 + ln) * 4,
+                                    result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)  # fmt: skip
+        for e8 in range_constexpr(1, 8):
+            tot = tot + fx.Vector(fx.ptr_load(lds + _S._i32(64) + ((e8 * 2 * nrt + q) * 64 + ln) * 4,
+                                              result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)  # fmt: skip
+        ct, rt = q // nrt, q % nrt
+        row = rt * 16 + ln % 16
+        col = lc.wg * 32 + ct * 16 + (ln // 16) * 4
+        if const_expr(lc.ar):
+            if row < _S._i32(rows):
+                ars.moe_publish_shared(ar_ctx, row, col, *[tot[e] for e in range(4)])
+        else:
+            bo.buffer_store(tot.bitcast(fx.Int32), _S._rsrc(lc.t_sh, rows * _S.HID * 4), row * _S.HID + col,
+                            mask=row < _S._i32(rows), cache_modifier=_S.CM_COHERENT)  # fmt: skip
+
+
+def wide_tail(c, wg, tid, lds, wt, ti, stamp, s_rs, s_sd):
+    """The wide layout's MoE tail of layer L-1 (see above) into the out-norm's inputs ``t_rt`` / ``t_sh`` (one GPU:
+    then every workgroup's word to the norm workgroups) or into the MoE all-reduce (``moe_reduce``)."""
+    stamp("stage_begin", s_rs)
+    _wide_route_sum(c.v, ti, tid, lds, wt.eps, c.ar_ctx)
+    stamp("stage_end", s_rs)
+    stamp("stage_begin", s_sd)
+    _wide_shared_down(c.v, ti, tid, lds, c.ar_ctx)
+    gpu.barrier()
+    moe_reduce(c, wg, tid, lds)
+    stamp("stage_end", s_sd)
+
+
+def _no_stamp(kind, stage, dep=63):
+    pass
 
 
 def front_lowb_run(c, wts):
     """This workgroup's front unit after the block norm (``front_wait`` first): MFMAs over its issued weights and the
-    FFN input, its shared-up columns (ReLU²) and its router logit (into ``c.front.f_part``, [rows, 256] fp32)."""
-    assert c.fcfg.splits == c.fcfg.threads // 64, "one K split a wave in the split sums"
-    _front_lowb_run(c.v, c.fcfg, fr._steps(c.fcfg), wts, c.v.tid, c.lds, c.front.f_part, c.front.sh_out, c.stamp,
-                    c.v.ids.S_F0, c.v.ids.S_F1)  # fmt: skip
+    FFN input (a 16-row tile at a time), its shared-up columns (ReLU²) and its router logit (into ``c.front.f_part``,
+    [rows, 256] fp32). In the wide layout (more than one row tile) ``f_part`` is the tagged routing buffer
+    (``route_words``): the row owners route and workgroup 0 sorts into ``c.front``'s routes (the experts run after
+    the launch)."""
+    assert c.fcfg.splits == c.fcfg.threads // 64, "one weight slot a wave in the split sums"
+    fb = c.front
+    _front_lowb_run(c.v, c.fcfg, fr._steps(c.fcfg), wts, c.v.tid, c.lds, fb.f_part, fb.sh_out, fb.sh_part,
+                    fb.gbias, fb.ids_out, fb.w_out, fb.sids, fb.eids, fb.npost, c.stamp, c.v.ids.S_F0, c.v.ids.S_F1,
+                    fb.first_local)  # fmt: skip
 
 
 class RouteCfg(NamedTuple):
@@ -710,36 +1122,47 @@ class RouteCfg(NamedTuple):
     num_local: int
 
 
-# LDS words of the routing's own arrays, in the MoE experts stage's partials region (free until its up stream)
-R_GMASK = 0  # [group][mask word]: a bit a route
-R_CUM = R_GMASK + 65 * 4
-R_CNT = R_CUM + 65 * 4
-R_PRE = R_CNT + 68
+class RouteTab(NamedTuple):
+    """LDS word offsets of a routes table (``_routes_lds`` fills it): local ids, weights, the sort, its expert of a
+    block, misc (word 1: the padded count), and the sort's scratch."""
+
+    ids: int
+    wts: int
+    sids: int
+    eids: int
+    misc: int
+    scratch: int
+
+
+def e2_tab():
+    """The MoE experts stage's table (``MoeStreamConfig.routes_lds``); the scratch in its partials region (free until
+    its up stream)."""
+    return RouteTab(em.IDS, em.WTS, em.SIDS, em.EIDS, em.MISC, em.PART)
+
+
+def wide_tab(rows, num_local):
+    """A table from LDS word 0 (the wide layout's routing, after the front)."""
+    routes = rows * fr.TOP_K
+    cap = fr.sort_capacity(routes, num_local)
+    ids, wts = 0, routes
+    sids = wts + routes
+    eids = sids + cap
+    misc = eids + -(-cap // fr.BLOCK)
+    return RouteTab(ids, wts, sids, eids, misc, misc + 16)
 
 
 # a lane's 4 router candidates sorted (key descending, then id ascending: within a lane ids ascend with the slot)
 SORT4 = ((0, 1), (2, 3), (0, 2), (1, 3), (1, 2))
 
 
-@flyc.jit
-def _routes_lds(rc, tid, wg, buf, loaded, first_local, stamp, s_sel, d_ids, d_wts, d_sids, d_eids, d_np):
-    rows, top_k, num_local = rc.rows, fr.TOP_K, rc.num_local
-    waves = _S.THREADS // 64
+def _pick_rows(rc, lane, wave, lgss, bias_l, first_local, waves=8):
+    """The routing front's _route_tile top-k of rows wave + waves rr (lgss[rr]: this lane's experts lane + 64 j): the sigmoid
+    score plus bias as an order-preserving key (unsigned here), the 8 largest keys with ties to the lowest id, in
+    (key, id) order, picked one at a time as the wave maximum of every lane's best remaining candidate (a lane's 4
+    sorted); no LDS, no barrier. Returns [(row, local id, weight)] a row, valid in lanes < 8 (route lane)."""
+    top_k = fr.TOP_K
     per_lane = fr.NUM_EXPERTS // 64
-    num_routes = rows * top_k
-    cap = fr.sort_capacity(num_routes, num_local)
-    groups = num_local + 1  # bucket 0: other ranks' experts; bucket e + 1: local expert e
-    mask_words = -(-num_routes // 32)
-    n_blocks = -(-cap // fr.BLOCK)
-    base = em.PART
-    assert R_PRE + groups + 1 <= em.PART_WORDS
-    lane, wave = tid % 64, tid // 64
-    rpw = -(-rows // waves)  # rows a wave routes: wave w routes rows w, w + waves, ...
-    bias_l, lgss = loaded
-    stamp("stage_begin", s_sel)
-    # the routing front's _route_tile top-k, one row a wave: the sigmoid score plus bias as an order-preserving key (unsigned
-    # here), the 8 largest keys with ties to the lowest id, in (key, id) order; picked one at a time as the wave
-    # maximum of every lane's best remaining candidate (a lane's 4 sorted), so no LDS and no barrier
+    rpw = len(lgss)
     keys, eids_, scs = [], [], []
     for rr in range_constexpr(rpw):
         k_, e_, s_ = [], [], []
@@ -778,6 +1201,7 @@ def _routes_lds(rc, tid, wg, buf, loaded, first_local, stamp, s_sel, d_ids, d_wt
             keys[rr] = [hit.select(k_[i + 1], k_[i]) for i in range(n)] + [k_[n]]
             eids_[rr] = [hit.select(e_[i + 1], e_[i]) for i in range(n)] + [e_[n]]
             scs[rr] = [hit.select(s_[i + 1], s_[i]) for i in range(n)] + [s_[n]]
+    out = []
     for rr in range_constexpr(rpw):
         r = wave + rr * waves
         total = fr._router_sum([sc for _, sc in picks[rr]])
@@ -786,28 +1210,67 @@ def _routes_lds(rc, tid, wg, buf, loaded, first_local, stamp, s_sel, d_ids, d_wt
         for k in range_constexpr(1, top_k):
             on = lane == _S._i32(k)
             my_e, my_s = on.select(picks[rr][k][0], my_e), on.select(picks[rr][k][1], my_s)
+        w = my_s / norm * fx.Float32(rc.scale)
+        loc = my_e - first_local
+        loc = ((loc >= _S._i32(0)) & (loc < _S._i32(rc.num_local))).select(loc, _S._i32(-1))
+        out.append((r, loc, w))
+    return out
+
+
+@flyc.jit
+def _routes_lds(rc, tab, tid, dump, buf, loaded, first_local, stamp, s_sel, d_ids, d_wts, d_sids, d_eids, d_np):
+    rows, top_k, num_local = rc.rows, fr.TOP_K, rc.num_local
+    waves = _S.THREADS // 64
+    per_lane = fr.NUM_EXPERTS // 64
+    num_routes = rows * top_k
+    cap = fr.sort_capacity(num_routes, num_local)
+    groups = num_local + 1  # bucket 0: other ranks' experts; bucket e + 1: local expert e
+    mask_words = -(-num_routes // 32)
+    n_blocks = -(-cap // fr.BLOCK)
+    base = tab.scratch
+    lane, wave = tid % 64, tid // 64
+    rpw = -(-rows // waves)  # rows a wave routes: wave w routes rows w, w + waves, ...
+    bias_l, lgss = loaded
+    stamp("stage_begin", s_sel)
+    # the routing front's _route_tile top-k, one row a wave: the sigmoid score plus bias as an order-preserving key (unsigned
+    # here), the 8 largest keys with ties to the lowest id, in (key, id) order; picked one at a time as the wave
+    # maximum of every lane's best remaining candidate (a lane's 4 sorted), so no LDS and no barrier
+    for rr, (r, loc, w) in enumerate(_pick_rows(rc, lane, wave, lgss, bias_l, first_local)):
         if (r < _S._i32(rows)) & (lane < _S._i32(top_k)):
-            route = r * top_k + lane
-            w = my_s / norm * fx.Float32(rc.scale)
-            loc = my_e - first_local
-            loc = ((loc >= _S._i32(0)) & (loc < _S._i32(num_local))).select(loc, _S._i32(-1))
-            buf[em.IDS + route] = loc
-            buf[em.WTS + route] = w.bitcast(fx.Int32)
+            buf[tab.ids + r * top_k + lane] = loc
+            buf[tab.wts + r * top_k + lane] = w.bitcast(fx.Int32)
     gpu.barrier()
     stamp("stage_end", s_sel)
+    _sort_tab(rc, tab, tid, dump, buf, d_ids, d_wts, d_sids, d_eids, d_np)
+
+
+@flyc.jit
+def _sort_tab(rc, tab, tid, dump, buf, d_ids, d_wts, d_sids, d_eids, d_np, routes=True):
+    """The routing front's _sort on the table's ids (LDS), into its sort, expert of a block and padded count; with ``dump`` the
+    table to device memory (the ids and weights too with ``routes``)."""
+    rows, top_k, num_local = rc.rows, fr.TOP_K, rc.num_local
+    num_routes = rows * top_k
+    cap = fr.sort_capacity(num_routes, num_local)
+    groups = num_local + 1  # bucket 0: other ranks' experts; bucket e + 1: local expert e
+    mask_words = -(-num_routes // 32)
+    n_blocks = -(-cap // fr.BLOCK)
+    base = tab.scratch
     # the routing front's _sort: each group's routes as a bit set, group sizes padded to the block, then each route at its group's
     # offset plus the routes of its group before it
-    gmask, cum, cnt, pre = base + R_GMASK, base + R_CUM, base + R_CNT, base + R_PRE
+    gmask = base  # [group][mask word]: a bit a route
+    cum = gmask + groups * mask_words
+    cnt = cum + groups * mask_words
+    pre = cnt + groups + 3
     if tid < _S._i32(groups * mask_words):
         buf[gmask + tid] = _S._i32(0)
     for j in range_constexpr(-(-cap // _S.THREADS)):
         p = tid + j * _S.THREADS
         if p < _S._i32(cap):
-            buf[em.SIDS + p] = _S._i32(num_routes)
+            buf[tab.sids + p] = _S._i32(num_routes)
     gpu.barrier()
     gmask_base = fx.Int64(fx.ptrtoint(buf + _S._i32(gmask)))
     if tid < _S._i32(num_routes):
-        word = gmask_base + fx.Int64((buf[em.IDS + tid] + 1) * mask_words + tid // 32) * 4
+        word = gmask_base + fx.Int64((buf[tab.ids + tid] + 1) * mask_words + tid // 32) * 4
         fr.comm.atomic_add_workgroup(word, _S._i32(1) << (tid % 32))
     gpu.barrier()
     if tid < _S._i32(groups):
@@ -824,32 +1287,33 @@ def _routes_lds(rc, tid, wg, buf, loaded, first_local, stamp, s_sel, d_ids, d_wt
         buf[pre + tid] = off
     gpu.barrier()
     if tid < _S._i32(num_routes):
-        g = buf[em.IDS + tid] + 1
+        g = buf[tab.ids + tid] + 1
         at = g * mask_words + tid // 32
-        buf[em.SIDS + buf[pre + g] + buf[cum + at]
+        buf[tab.sids + buf[pre + g] + buf[cum + at]
             + _S._i32(fx.ctpop(buf[gmask + at] & ((_S._i32(1) << (tid % 32)) - 1)))] = tid  # fmt: skip
     if tid < _S._i32(groups):
         for blk in range(buf[pre + tid] // fr.BLOCK, buf[pre + tid + 1] // fr.BLOCK, 1):
-            buf[em.EIDS + blk] = tid - 1
+            buf[tab.eids + blk] = tid - 1
     if tid == _S._i32(0):
-        buf[em.MISC + 1] = buf[pre + groups]
+        buf[tab.misc + 1] = buf[pre + groups]
     gpu.barrier()
-    if wg == _S._i32(0):
-        # workgroup 0's table to device memory (the launch's routes for a caller that reads them)
-        if tid < _S._i32(num_routes):
-            bo.buffer_store(buf[em.IDS + tid], _S._rsrc(d_ids, num_routes * 4), tid)
-            bo.buffer_store(buf[em.WTS + tid], _S._rsrc(d_wts, num_routes * 4), tid)
+    if dump:
+        # the table to device memory (the launch's routes for a caller that reads them)
+        if const_expr(routes):
+            if tid < _S._i32(num_routes):
+                bo.buffer_store(buf[tab.ids + tid], _S._rsrc(d_ids, num_routes * 4), tid)
+                bo.buffer_store(buf[tab.wts + tid], _S._rsrc(d_wts, num_routes * 4), tid)
         for j in range_constexpr(-(-cap // _S.THREADS)):
             p = tid + j * _S.THREADS
-            bo.buffer_store(buf[em.SIDS + fx.min(p, _S._i32(cap - 1))], _S._rsrc(d_sids, cap * 4), p,
+            bo.buffer_store(buf[tab.sids + fx.min(p, _S._i32(cap - 1))], _S._rsrc(d_sids, cap * 4), p,
                             mask=p < _S._i32(cap))  # fmt: skip
         if tid < _S._i32(n_blocks):
-            bo.buffer_store(buf[em.EIDS + tid], _S._rsrc(d_eids, n_blocks * 4), tid)
+            bo.buffer_store(buf[tab.eids + tid], _S._rsrc(d_eids, n_blocks * 4), tid)
         if tid == _S._i32(0):
-            bo.buffer_store(buf[em.MISC + 1], _S._rsrc(d_np, 4), _S._i32(0))
+            bo.buffer_store(buf[tab.misc + 1], _S._rsrc(d_np, 4), _S._i32(0))
 
 
-def routes_issue(rc, tid, logits, bias):
+def routes_issue(rc, tid, logits, bias, cm=0):
     """``routes_lds``'s loads (the router logits and bias, ``logits`` fp32 [rows, 256], ``bias`` fp32 [256]), issued
     ahead of the loads the caller issues before ``routes_lds``: lane l of wave w holds experts l + 64 j of rows
     w, w + 8, ..."""
@@ -860,7 +1324,7 @@ def routes_issue(rc, tid, logits, bias):
     r_b = _S._rsrc(bias, fr.NUM_EXPERTS * 4)
     bias_l = [fx.Float32(bo.buffer_load(r_b, lane + 64 * j, vec_width=1, dtype=T.f32)) for j in range(per_lane)]
     lgss = [[fx.Float32(bo.buffer_load(r_lg, (wave + rr * waves) * fr.NUM_EXPERTS + lane + 64 * j, vec_width=1,
-                                       dtype=T.f32))
+                                       dtype=T.f32, cache_modifier=cm))
              for j in range(per_lane)] for rr in range(-(-rc.rows // waves))]  # fmt: skip
     return bias_l, lgss
 
@@ -871,4 +1335,4 @@ def routes_lds(rc, tid, wg, buf, loaded, first_local, dump, stamp, s_sel):
     ``EIDS``, the padded count at ``MISC + 1``; its ``routes_lds`` build), bitwise to the routing front's
     ``_route_tile`` and ``_sort``; ``first_local``: the rank's first expert. Ends with a workgroup barrier. Workgroup 0 also stores the
     table to ``dump`` (ids, weights, sorted ids, expert ids, padded count: device addresses)."""
-    _routes_lds(rc, tid, wg, buf, loaded, first_local, stamp, s_sel, *dump)
+    _routes_lds(rc, e2_tab(), tid, wg == _S._i32(0), buf, loaded, first_local, stamp, s_sel, *dump)
