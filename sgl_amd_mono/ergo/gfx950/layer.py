@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Ergo verify layer launch at 7 or 14 rows (1 or 2 requests x 7 draft rows), TP4, gfx950.
 
-Span (lane.md §16/§21, K3.1's wide-launch template, `kimi_k31/gfx950/layer.py`): launch L of a step runs
+Span: launch L of a step runs
 
     [layer L-1's MoE tail]   routed experts (up, shared down, down), route norm + sum,
                              MoE all-reduce, out-norm + residual blend + layer L's attention norm
@@ -18,7 +18,7 @@ A step's launches (64 layers; layer 0 has a dense FFN and stays on SGLang's path
     leave   launch 64 (`TAIL`): layer 63's MoE tail only; its out-norm applies the model's final norm, and the run
             hands SGLang the residual stream and the normed rows
 
-Execution model (as P2-P4 and K3.1): 256 workgroups x 512 threads, one a CU (LDS sized past half a CU's), all
+Execution model: 256 workgroups x 512 threads, one a CU (LDS sized past half a CU's), all
 resident; no grid barrier and no cooperative launch. Every workgroup walks the launch's stages in order; a stage's
 tasks spread over the workgroups (its own mapping). A task waits only for words that stages before it (or its own
 stage) store (`Plan.check`), so a resident grid cannot deadlock. Waits are guarded spins with a deadline (layer
@@ -28,8 +28,8 @@ Tag: `mono.common.tag.step_tag(epoch, slot)`, the AR stages' epoch word (`ArStag
 launcher outside the graph) and slot = the launch's index in the step (1 .. 64). Every box word and AR cell of a
 launch carries it; nothing is zeroed between launches.
 
-Stage contract (what a stage function provides; E2's MoE stages, E3's global attention and moe's front plug in
-here):
+Stage contract (what a stage function provides; the MoE stages (`moe_stream`), the global attention
+(`global_segment`) and the routing front's items plug in here):
   * a `@flyc.jit` function called by every workgroup of the launch, in the stage order below, with
     `(lc, wg, tid, lds)`: the launch context (`LaunchCtx`: tag, rank, rows, requests, scratch and buffer
     addresses, the guard, the AR stage context), the workgroup id, the thread id and the LDS base (Int32 words, 16-B
@@ -106,7 +106,7 @@ class StageSpec:
     """One stage of a launch: who builds it, what it waits for, its budget."""
 
     name: str
-    owner: str  # the lane whose stage function it is
+    owner: str  # who provides the stage function (an LDS keep spans one owner's stages only)
     layer: str  # "prev" (layer L-1's) or "this" (layer L's)
     waits_on: tuple = ()  # stages whose stores its tasks read
     all_ranks: bool = False  # a task waits for a word from every rank
@@ -120,10 +120,10 @@ class StageSpec:
 _MOE = "sgl_amd_mono.ergo.gfx950.moe_stream"
 _GLOBAL = "sgl_amd_mono.ergo.gfx950.global_segment"
 
-# The span's stages in walk order. Budgets are the measured ones of the source kernels at 512 threads (P2 / P3
-# segments, moe's front at 256 threads x 2, E2's stream) and are updated as stages land.
+# The span's stages in walk order. Budgets are the measured ones of the source kernels at 512 threads (the
+# attention segments, the routing front at 256 threads x 2, the MoE stream) and are updated as stages land.
 TAIL_STAGES = (
-    # E2's two stages share one LDS layout (158,432 B at 7 and 14 rows); experts runs the shared down in its
+    # The two MoE stages share one LDS layout (158,432 B at 7 and 14 rows); experts runs the shared down in its
     # up -> down hand-off and leaves the routes table and the down sums for route_sum. VGPR 188: 64 more held across
     # experts (128 across route_sum) fit without a spill.
     StageSpec("experts", "E2 (moe-stream)", "prev", (), lds_words=39608, vgprs=188, stub=False,
@@ -140,7 +140,7 @@ ATTENTION_STAGES = {
         StageSpec("q_head", "lowb (P2)", "this", ("qkv", "kv_head"), stub=False),
         StageSpec("o", "lowb (P2)", "this", ("kv_head", "q_head"), stub=False),
     ),
-    # E3's global attention: one function runs qkv .. o (its own plan: `ergo_lowb_global_segment.check_plan`) and
+    # The global attention: one function runs qkv .. o (its own plan: `global_segment.check_plan`) and
     # puts O into the attention all-reduce's cells. It reads lc.rows, lc.tag, lc.guard, lc.attn (a GlobalAttnIo),
     # lc.attn_par (the attention rows' copy, alternating between consecutive global layers), lc.x_wait (the
     # out-norm's release of x, acquiring) and lc.ar. LDS 153,088 B at either width; VGPR 256 at 14 rows, 215 at 7.
@@ -161,7 +161,7 @@ FRONT_STAGES = (
 
 
 class Plan:
-    """The stages of one launch build (K3.1's `Plan`): walk order, waits, budgets."""
+    """The stages of one launch build: walk order, waits, budgets."""
 
     def __init__(self, kind: Kind, bound: Boundary, rows: int):
         assert rows in ROWS, rows
@@ -223,7 +223,7 @@ def step_plans(rows: int, num_layers: int = NUM_LAYERS) -> dict:
     return plans
 
 
-# ---------------------------------------------------------------- device stages (lowb's), shared by both layer kinds
+# ---------------------------------------------------------------- device stages, shared by both layer kinds
 #
 # A kernel builds one ``LaunchCtx`` (a plain namespace of its traced values and build constants) and calls these
 # functions with it, in its walk order; FlyDSL inlines them. Fields a kernel sets (``lc.<name>``):
@@ -550,7 +550,7 @@ def _front_wait(lc, await_lines, acquire):
 
 
 def front_item(c, item, weights, x_vals, on_sorted=None):
-    """Stage ``front``: one of moe's FrontStage items (``fr.front_stage``) on the FFN input ``lc.x_next``, with its
+    """Stage ``front``: one of the routing front's FrontStage items (``fr.front_stage``) on the FFN input ``lc.x_next``, with its
     weights issued earlier (``weights``, from ``fr.front_weights``) and its K split's input (``x_vals``). Reads the
     front's buffers from ``lc.front`` (gate, gbias, f_part, f_counter, ids_out, w_out, sids, eids, npost, sh_w,
     sh_part, sh_counter, sh_out, cap, first_local: this rank's first expert) and its config ``lc.fcfg``."""
@@ -583,24 +583,24 @@ def block_norm(c, wg, tid, lds):
 
 def front_wait(c, acquire=True):
     """Before a workgroup's front items (see ``_front_wait``). ``acquire``: invalidate this CU's caches
-    (``buffer_inv sc0 sc1``) for a stage that reads the FFN input plainly (moe's FrontStage); lowb's front reads it
-    at device scope instead (an L2-wide invalidate costs ~17 us a workgroup here)."""
+    (``buffer_inv sc0 sc1``) for a stage that reads the FFN input plainly (the routing front's FrontStage); the launch's own front
+    (``front_lowb_*``) reads it at device scope instead (an L2-wide invalidate costs ~17 us a workgroup here)."""
     _front_wait(c.v, c.await_lines, acquire)
 
 
-# ---------------------------------------------------------------- lowb's front (router logits + shared up, one unit a CU)
+# ---------------------------------------------------------------- the launch's own front (router logits + shared up, one unit a CU)
 #
 # Every workgroup w runs one unit: the router logit of expert w and shared-up columns 8 w .. 8 w + 7, over all K, as
 # one 16-row MFMA operand (rows 0-7 the shared columns, row 8 the gate row, rows 9-15 zero) read from the layer's own
 # weights through one buffer descriptor: the gate sits after the shared-up weight in one allocation
 # (``ergo_lowb_run.colocate_front_weights``), so the rank's shared-up slice and the gate are one descriptor's rows apart.
 # The weights are input independent, so a workgroup issues all of them
-# (``front_lowb_issue``) before it waits for the block norm. The sums follow moe's FrontStage exactly: per K split,
+# (``front_lowb_issue``) before it waits for the block norm. The sums follow the routing front's FrontStage exactly: per K split,
 # 16 K parts (2 a wave) each a chain of 16x16x32 MFMAs, summed in part order; the splits summed in split order (its
 # whole shared items and its router route's split sum): the logits and the shared-up rows are bitwise to it. The
 # logits go out [rows, 256] fp32; nobody routes in this launch. The next launch's every workgroup routes every row
-# from them into its own LDS (``routes_lds``, before its MoE experts stage): top-8 and the sort as moe's
-# ``_route_tile`` and ``_sort``, so no workgroup waits on another's routes.
+# from them into its own LDS (``routes_lds``, before its MoE experts stage): top-8 and the sort as the routing
+# front's ``_route_tile`` and ``_sort``, so no workgroup waits on another's routes.
 
 FRONT_PIN = True  # wait for the issued unit weights where they are issued (in the all-reduce / norm wait)
 
@@ -737,7 +737,7 @@ def _routes_lds(rc, tid, wg, buf, loaded, first_local, stamp, s_sel, d_ids, d_wt
     rpw = -(-rows // waves)  # rows a wave routes: wave w routes rows w, w + waves, ...
     bias_l, lgss = loaded
     stamp("stage_begin", s_sel)
-    # moe's _route_tile's top-k, one row a wave: the sigmoid score plus bias as an order-preserving key (unsigned
+    # the routing front's _route_tile top-k, one row a wave: the sigmoid score plus bias as an order-preserving key (unsigned
     # here), the 8 largest keys with ties to the lowest id, in (key, id) order; picked one at a time as the wave
     # maximum of every lane's best remaining candidate (a lane's 4 sorted), so no LDS and no barrier
     keys, eids_, scs = [], [], []
@@ -795,7 +795,7 @@ def _routes_lds(rc, tid, wg, buf, loaded, first_local, stamp, s_sel, d_ids, d_wt
             buf[em.WTS + route] = w.bitcast(fx.Int32)
     gpu.barrier()
     stamp("stage_end", s_sel)
-    # moe's _sort: each group's routes as a bit set, group sizes padded to the block, then each route at its group's
+    # the routing front's _sort: each group's routes as a bit set, group sizes padded to the block, then each route at its group's
     # offset plus the routes of its group before it
     gmask, cum, cnt, pre = base + R_GMASK, base + R_CUM, base + R_CNT, base + R_PRE
     if tid < _S._i32(groups * mask_words):
@@ -868,7 +868,7 @@ def routes_issue(rc, tid, logits, bias):
 def routes_lds(rc, tid, wg, buf, loaded, first_local, dump, stamp, s_sel):
     """Every row's top-8 and the sort, routed by this workgroup from the layer's router logits (``loaded``, from
     ``routes_issue``) into the MoE experts stage's LDS routes table (``IDS``, ``WTS``, ``SIDS``,
-    ``EIDS``, the padded count at ``MISC + 1``; its ``routes_lds`` build), bitwise to moe's ``_route_tile`` and
-    ``_sort``; ``first_local``: the rank's first expert. Ends with a workgroup barrier. Workgroup 0 also stores the
+    ``EIDS``, the padded count at ``MISC + 1``; its ``routes_lds`` build), bitwise to the routing front's
+    ``_route_tile`` and ``_sort``; ``first_local``: the rank's first expert. Ends with a workgroup barrier. Workgroup 0 also stores the
     table to ``dump`` (ids, weights, sorted ids, expert ids, padded count: device addresses)."""
     _routes_lds(rc, tid, wg, buf, loaded, first_local, stamp, s_sel, *dump)

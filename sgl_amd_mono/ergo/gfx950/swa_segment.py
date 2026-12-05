@@ -106,7 +106,7 @@ W_X, W_KV_QKV, W_Q_QKV, W_Q_KV, W_O, W_N_O, W_F_N, W_O_KV, W_XR, W_M = 1, 2, 3, 
 # stamp stages (mkprof)
 S_QKV, S_KV, S_ATT, S_O, S_N, S_F, S_T, S_E, S_SD, S_RS, S_F0, S_F1, S_SORT, S_ROUTE, S_SEL = range(1, 16)
 FRONT_THREADS = THREADS  # the MoE front's items run on the whole workgroup
-FRONT_PRE = 4  # lowb front K splits (of 8) a head workgroup issues before its block norm, the rest after it
+FRONT_PRE = 4  # the launch's own front: K splits (of 8) a head workgroup issues before its block norm, the rest after it
 X_COPIES = 1  # copies of the block norm's FFN input rows: workgroup w's front reads copy w % X_COPIES
 X_STRIDE = MAX_BS * L_EXT * HID * 2  # bytes between copies
 HEAD_FRONT = False  # whole shared items: the head workgroups take front items too (one item a workgroup)
@@ -134,7 +134,7 @@ def head_ctas(nb):
     return out
 
 
-# the stages every workgroup walks in order, and the stages each waits on (K3.1's ``Plan.check`` rule: a wait only
+# the stages every workgroup walks in order, and the stages each waits on (``layer.Plan.check``'s rule: a wait only
 # points to its own stage or an earlier one)
 STAGES = (("qkv", ()), ("kv_head", ("qkv",)), ("q_head", ("qkv", "kv_head")), ("o", ("kv_head", "q_head")),
           ("norm", ("o",)), ("front", ("norm",)))  # fmt: skip
@@ -362,13 +362,13 @@ def _asm_i64(text):
 
 
 def _lowb_front(front):
-    """Whether the launch runs lowb's front (one unit a workgroup, ``ergo_lowb_layer.front_lowb_*``) instead of moe's
-    FrontStage items."""
+    """Whether the launch runs its own front (one unit a workgroup, ``layer.front_lowb_*``) instead of the routing
+    front's FrontStage items."""
     return len(front) > 5 and bool(front[5])
 
 
 def _check_colocated(gate, shared_up):
-    """lowb's front reads the gate through the shared-up slice's buffer descriptor."""
+    """The launch's own front reads the gate through the shared-up slice's buffer descriptor."""
     d = gate.data_ptr() - shared_up.data_ptr()
     assert gate.is_contiguous() and gate.shape[1] == HID and 0 <= d and d % 16 == 0 and d + gate.numel() * 2 < 2**31, (
         "lowb's front: the gate must sit after the shared-up slice (ergo_lowb_run.colocate_front_weights)")
@@ -421,10 +421,10 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
     ``tail``: the launch starts with the layer before's MoE out-norm (its summed shared and routed rows given: the
     all-reduce stubbed): the norm workgroups write the attention's input rows and the residual the block norm reads,
     and the QKV stage waits for their rows.
-    ``moe`` (with ``tail``): the launch starts with the layer before's MoE stages (E2's ``experts``, with the shared
+    ``moe`` (with ``tail``): the launch starts with the layer before's MoE stages (``moe_stream``'s ``experts``, with the shared
     down, and ``route_sum``), publishing the shared and routed sums into the out-norm's inputs (the all-reduce stubbed: one
     GPU), every workgroup then signals the norm workgroups.
-    ``ar`` (with ``front``): the all-reduces are ar-glue's in-launch stages (``sgl_amd_mono.ergo.gfx950.ar_stages``, TP4):
+    ``ar`` (with ``front``): the all-reduces are the in-launch stages of ``sgl_amd_mono.ergo.gfx950.ar_stages`` (TP4):
     the MoE stages publish into the MoE all-reduce's cells and the out-norm reads the summed rows; O publishes into
     the attention all-reduce's cells and the block norm reads the summed rows.
     ``qkv_depth``: the QKV weight steps a chain wave issues before its x wait (of 32; 4 VGPRs a step), the rest
@@ -622,7 +622,7 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
         def moe_stages():
             """Returns the QKV weights' issue handle when ``qkv_at`` places the issue inside the MoE stages
             (``"route_sum"``: before the route sum), else None.
-            The layer before's MoE stages (E2's), every workgroup: their shared and routed columns go to the
+            The layer before's MoE stages (``moe_stream``), every workgroup: their shared and routed columns go to the
             out-norm's inputs (one GPU: the all-reduce stubbed), then this workgroup's word to the norm workgroups."""
             _ = em.SOURCES  # the stages' source keys this kernel's build
             io = em.MoeTailIo(m_x, m_w1, m_w1s, m_w2, m_w2s, m_ns, m_shw, m_shin, m_ids, m_wts, m_sids, m_eids,
@@ -1020,7 +1020,7 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
                 def q_operand(b):
                     """q rows of request b as the scores' B operands: lane (row r16, grp) holds dims 32 grp .. + 31 as two
                     E4M3 words, q_hi (q rounded to 3 mantissa bits, 0 below 2^-6, so exact in E4M3) and q_lo =
-                    16 (q - q_hi), scaled back by 2^-4 in its MFMA (E3's global stage: about bf16's precision)."""
+                    16 (q - q_hi), scaled back by 2^-4 in its MFMA (as the global stage: about bf16's precision)."""
                     qrow = b * L_EXT + r16
                     qok = r16 < L_EXT
                     qh, ql = [], []
@@ -1502,7 +1502,7 @@ def ergo_lowb_swa_segment(
     [width, 8192], unit column stride), ``scale`` (routed scaling), ``num_local``, ``ahead`` (front items an O
     workgroup issues into the attention window) and ``first_local`` (this rank's first expert; default 0). Then also
     returns a dict of the new residual, the FFN input row, the routes (ids, weights, sorted ids, expert ids, padded
-    count) and the shared slice's ReLU² up rows; with ``front["lowb"]`` (lowb's front, reading ``gate`` through
+    count) and the shared slice's ReLU² up rows; with ``front["lowb"]`` (the launch's own front, reading ``gate`` through
     ``shared_up``'s descriptor: the gate sits after it, ``ergo_lowb_run.colocate_front_weights``) the router logits (fp32 [T, 256]) in place of the routes, which the next launch's MoE
     stages route from.
 
@@ -1517,10 +1517,10 @@ def ergo_lowb_swa_segment(
     layer's FFN input), ``w1``, ``w1_scale``, ``w2``, ``w2_scale``, ``norm_scale``, ``shared_down`` (bf16 [8192, 2048]
     at row pitch 8192: a view of the replicated weight), ``shared_in``, ``ids``, ``weights``, ``sorted_ids``,
     ``expert_ids``, ``num_post``, ``scratch`` (its uncached scratch's address) and ``eps``. With that layer's router
-    ``logits`` (fp32 [T, 256]; lowb's front's output) and ``bias`` (fp32 [256]) the routes come from them, every
+    ``logits`` (fp32 [T, 256]; the launch's own front's output) and ``bias`` (fp32 [256]) the routes come from them, every
     workgroup routing for itself, and ``ids`` .. ``num_post`` are outputs (workgroup 0's routes).
 
-    ``ar`` (with ``front``, TP4): the all-reduces run in the launch on ar-glue's stages (the attention's, and with
+    ``ar`` (with ``front``, TP4): the all-reduces run in the launch on ``ar_stages`` (the attention's, and with
     ``moe`` the MoE's), a dict of ``peers`` and ``epoch`` (an ``ArStages``' tensors), ``slot`` (this launch's slot in
     its step) and ``rank``; ``tail["shared"]`` / ``tail["routed"]`` and the O output are then not written (the sums
     live in the stages' rows).
@@ -1582,7 +1582,7 @@ def ergo_lowb_swa_segment(
             shared=torch.empty((rows, sh_n), dtype=torch.bfloat16, device=dev),
         )
         if lowb_front:
-            # lowb's front leaves the routing to the next launch: its outputs are the router logits
+            # the launch's own front leaves the routing to the next launch: its outputs are the router logits
             fouts = dict(residual=fouts["residual"], shared=fouts["shared"],
                          logits=torch.empty((rows, fr.NUM_EXPERTS), dtype=torch.float32, device=dev))
         res = front["residual"]

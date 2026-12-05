@@ -5,7 +5,7 @@ over each request's prefix -> merge with the draft keys -> O projection.
 QKV and the head norms are the same as ``splitk_gemm`` + ``fused_qk_rmsnorm_rope_kv_from_qkv`` (no RoPE) on ROCm. The
 attention is not bitwise to ``verify_shared_kv_fwd``: it keeps its quantization points (P as E4M3, fp32
 accumulation) and is more accurate against an fp64 reference:
-  * q is two E4M3 operands (q_hi + q_lo, about bf16's precision) where int-v2 has one;
+  * q is two E4M3 operands (q_hi + q_lo, about bf16's precision) where ``verify_shared_kv_fwd`` has one;
   * the softmax is base 2 with P scaled by 2^8 (P <= 256, so E4M3 keeps small probabilities);
   * a split's row sum is the fp32 sum of P before its E4M3 rounding;
   * splits are whole 128-key tiles, their partials fp32.
@@ -128,7 +128,7 @@ STAGE_OF = {S_QKV: "qkv", S_HEAD: "head", S_S1: "split", S_CMB: "combine", S_O: 
 
 
 def check_plan(nb):
-    """Waits only point to earlier stages (K3.1's ``Plan.check``), each edge's producer runs its stage and the waiting
+    """Waits only point to earlier stages (as ``layer.Plan.check``), each edge's producer runs its stage and the waiting
     workgroup does not run it after the wait; returns the edges."""
     order = [n for n, _ in STAGES]
     seen = set()
@@ -1370,10 +1370,10 @@ def layer_norm_ctas(nb):
 @functools.cache
 def _build_layer(gcfg: GlobalConfig, fkey, ar: bool):
     """The global layer launch: layer L-1's routes (every workgroup, from that layer's router logits, into the
-    experts stage's LDS), its MoE stages (E2's: experts with the shared down, route sum) and MoE all-reduce, the
-    out-norm, this module's global attention, the attention all-reduce, the block norm and lowb's front (one router
+    experts stage's LDS), its MoE stages (``moe_stream``: experts with the shared down, route sum) and MoE all-reduce,
+    the out-norm, this module's global attention, the attention all-reduce, the block norm and the launch's own front (one router
     expert and 8 shared-up columns a workgroup: router logits out, routed in the next launch). ``ar``: the
-    all-reduces on ar-glue's stages (TP4), else stubbed (one GPU)."""
+    all-reduces on the in-launch AR stages (``ar_stages``, TP4), else stubbed (one GPU)."""
     from sgl_amd_mono.ergo.gfx950 import layer as LY
     from sglang.kernels.mono.common.plan import kernel_sources
     from sgl_amd_mono.ergo.gfx950 import swa_segment as SW
@@ -1476,7 +1476,7 @@ def _build_layer(gcfg: GlobalConfig, fkey, ar: bool):
                              sh_counter, sh_out, cap),
         )  # fmt: skip
 
-        # ===== layer L-1's MoE tail: its routes, E2's stages, the MoE all-reduce, the out-norm
+        # ===== layer L-1's MoE tail: its routes, the MoE stages, the MoE all-reduce, the out-norm
         mio = em.MoeTailIo(m_x, m_w1, m_w1s, m_w2, m_w2s, m_ns, m_shw, m_shin, m_ids, m_wts, m_sids, m_eids, m_npost,
                            m_scratch, m_eps)  # fmt: skip
         mcfg = em.MoeStreamConfig(rows_max, em.LAYER_SH_LD, True, routes_lds=True)
@@ -1589,7 +1589,7 @@ def ergo_lowb_global_layer(
 ):  # fmt: skip
     """The global layer launch (``_build_layer``) for 1 or 2 requests of 7 rows: arguments as
     ``ergo_lowb_global_segment`` for the attention, and ``front`` / ``tail`` / ``moe`` / ``ar`` as
-    ``ergo_lowb_swa_segment``'s with lowb's front (the gate after the shared-up weight),
+    ``ergo_lowb_swa_segment``'s with the launch's own front (the gate after the shared-up weight),
     ``front["residual"]`` (the stream the out-norm writes and the block norm reads), ``moe["logits"]`` /
     ``moe["bias"]`` (the layer before's router logits and bias: the launch routes them; its routes table goes to
     ``moe``'s ids, weights, sorted ids, expert ids, count). ``x`` is written: the out-norm's attention input rows.

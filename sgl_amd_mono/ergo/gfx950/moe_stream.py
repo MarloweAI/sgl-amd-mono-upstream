@@ -18,7 +18,7 @@ CU, 512 threads, resident together) inside the caller's ``@flyc.kernel``, with a
   shared slice, up rows ``16 wg .. + 15`` of every live expert and down rows ``32 wg .. + 31``: equal bytes on every
   CU whatever the routes; and, in the route sum, local route ``wg`` (its rstd). No item queue.
   In (``io``, all device addresses, Int64):
-    * from the routing front (``ergo_decode_front`` / moe's ``front_stage``, unchanged): ``ids`` int32 ``[rows, 8]``
+    * from the routing front (``ergo_decode_front`` / its ``front_stage``, unchanged): ``ids`` int32 ``[rows, 8]``
       local expert ids (-1: another rank's), ``wts`` fp32 ``[rows, 8]``, the sort ``sids`` int32 ``[cap]``, ``eids``
       int32 ``[ceil(cap / 16)]``, ``npost`` int32 ``[1]`` (``moe_align_block_size``'s format, ``cap =
       sort_capacity(rows * 8, 64)``), and the shared slice's up output ``sh_in`` bf16 ``[rows, 2048]`` (ReLU^2
@@ -36,7 +36,7 @@ CU, 512 threads, resident together) inside the caller's ``@flyc.kernel``, with a
   visible to every wave of this workgroup (a barrier included; a no-op when the front ran in an earlier launch).
   ``publish_shared(row, col, vals, valid)`` / ``publish_routed(row, col, vals, valid)``: 4 fp32 columns ``col ..
   col + 3`` of ``row`` (``vals`` a v4f32), to be published when ``valid`` (per lane); the routed values are rounded
-  once to bf16 when ``cfg.routed_bf16`` (ar-glue's ``moe_publish_routed`` takes them as two packed bf16 pairs,
+  once to bf16 when ``cfg.routed_bf16`` (``ar_stages.moe_publish_routed`` takes them as two packed bf16 pairs,
   ``moe_publish_shared`` as two calls of 2 fp32). ``stamp(slot, when=None)``: may do nothing.
   Out: the shared slice's fp32 columns through ``publish_shared`` from ``experts`` (waves 0-1, rows r16 < rows, 4
   columns a lane); the routed sum's columns through ``publish_routed`` (thread (row t < rows, columns 32 wg + 4
@@ -52,7 +52,7 @@ CU, 512 threads, resident together) inside the caller's ``@flyc.kernel``, with a
   alone; 64 more registers held across ``experts`` (a QKV weight slice of 16 steps) fit without a spill, 128 across
   ``route_sum``. No scratch spill.
   Measured (graph of 32 launches, 7 / 14 rows): standalone 82.5 / 129.6 us with the shared slice read in place
-  (int-v2 103.1 / 152.9); in milestone 2's SWA launch see ``results/e2-moe-stream.md``.
+  (the separate expert, route-sum and shared-down kernels: 103.1 / 152.9).
 
 Work: one workgroup of 8 waves a CU (256), each owning a fixed slice of every projection's output, so every
 workgroup streams the same bytes whatever the routes:
@@ -191,7 +191,7 @@ def wait_edges():
 
 
 def check_plan():
-    """Waits only point to earlier stages (K3.1's ``Plan.check``); each edge's producer runs its stage and the waiter
+    """Waits only point to earlier stages (as ``layer.Plan.check``); each edge's producer runs its stage and the waiter
     does not run that stage after the wait. Returns the edges."""
     order = [n for n, _ in STAGES]
     for i, (name, waits) in enumerate(STAGES):
@@ -975,11 +975,11 @@ def _layer_cfg(lc):
 
 
 def experts(lc, wg, tid, lds):
-    """``ergo_lowb_layer``'s stage ``experts`` (layer L-1's routed experts and shared down, at the start of launch
-    L): reads ``lc.rows`` (static), ``lc.tag``, ``lc.guard`` (``ergo_lowb_sync`` guard words), ``lc.moe`` (a
+    """``layer``'s stage ``experts`` (layer L-1's routed experts and shared down, at the start of launch
+    L): reads ``lc.rows`` (static), ``lc.tag``, ``lc.guard`` (``sync`` guard words), ``lc.moe`` (a
     ``MoeTailIo`` of layer L-1: its weights, the parity buffers ``ffn_in`` / ``routes`` / ``sh_up`` launch L-1 wrote,
-    this rank's E2 scratch, eps) and ``lc.ar``; the shared slice goes to the MoE all-reduce's shared cells (ar-glue's
-    ``moe_publish_shared``). The routes are complete at the kernel boundary, so nothing is awaited."""
+    this rank's MoE stage scratch, eps) and ``lc.ar``; the shared slice goes to the MoE all-reduce's shared cells
+    (``ar_stages.moe_publish_shared``). The routes are complete at the kernel boundary, so nothing is awaited."""
     experts_stage(_layer_cfg(lc), lc.moe, lc.tag, lc.guard, tid, wg, lds, _no_wait,
                   lambda row, col, vals, valid: _ar_publish_shared(lc.ar, row, col, vals, valid), _no_stamp)
 
