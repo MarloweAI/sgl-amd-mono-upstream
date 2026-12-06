@@ -125,8 +125,8 @@ def _worker(rank, port, out_dir):
             ref = run(d, kind, dev, ar=None, x4=True)
             for rep in range(2):
                 stages.begin_step()
-                dist.barrier()
-                got = run(d, kind, dev, ar=dict(peers=stages.peers, epoch=stages.epoch, slot=1, rank=rank))
+                got = run(d, kind, dev, ar=dict(peers=stages.peers, epoch=stages.epoch, slot=1, rank=rank,
+                                                sync=dist.barrier))
                 for kk in sorted(set(ref) & set(got)):
                     if kind == "global" and rank != 0 and kk in ROUTE_KEYS:
                         continue
