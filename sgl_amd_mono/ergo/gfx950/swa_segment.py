@@ -81,6 +81,7 @@ RAIL_MAX = BLOCK_N * ATT_SPLITS  # 512 keys: a window sub-pool's rail at most
 O_TILES = HID // TILE  # 512
 O_K = Q_SIZE  # 2048
 O_HALF = O_K // 2
+AWAIT_LINES = 5  # box lines one scalar poll loads at most (16 SGPRs a line)
 O_GROUP = 2  # row tiles of attention rows O holds in LDS at a time (its row tiles run in groups of these)
 DEPTH = 16
 STAGE_BUFS = 4
@@ -127,6 +128,12 @@ def stage_bufs(nb):
     """QKV's staging buffers a chain wave: 4, or 1 at four row tiles (the x rows take the LDS; a wave's LDS ops run in
     order, so one buffer serves a step pair after the last)."""
     return STAGE_BUFS if row_tiles(nb) <= 3 else 1
+
+
+def heads_sum(nb):
+    """Whether a head workgroup is one of the attention all-reduce's summing workgroups (workgroups 0 .. 2 rows - 1,
+    ``ar_stages.attn_reduce``): past 5 requests the q heads' K chunks reach them."""
+    return min(c for c, _, _ in head_ctas(nb)) < 2 * nb * L_EXT
 
 
 def o_rounds(nb):
@@ -1271,6 +1278,11 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
                 aux_stamp(1, 1)
                 publish(L_ATT * sy.BOX_WORDS + h * nb + breq)
                 stamp("stage_end", S_ATT)
+            if fx.const_expr(ar and heads_sum(nb)):
+                # past 5 requests some head workgroups are the attention all-reduce's summing workgroups (2 a row,
+                # from workgroup 0): they sum their rows here, before their block norm waits for the summed rows
+                if wg < _i32(ars.ATTN_PARTS * nb * L_EXT):
+                    LY.attn_reduce(lc, wg, tid, buf)
             if fx.const_expr(lowb_front):
                 # the first FRONT_PRE K splits of this workgroup's front unit weights before its norm (they land
                 # before the norm's release drains them), the rest after it
@@ -1375,8 +1387,10 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
                 warm_front()
             stamp("wait_begin", S_O, S_ATT)
             if wave == _i32(0):
-                # every (q head, request)'s word: a line of 16
-                await_lines([(L_ATT + i, 0, sy.BOX_WORDS) for i in range(nb)], W_O)
+                # every (q head, request)'s word: a line of 16 a request, at most AWAIT_LINES lines a poll (a poll's
+                # words are scalar registers)
+                for i0 in range_constexpr(0, nb, AWAIT_LINES):
+                    await_lines([(L_ATT + i, 0, sy.BOX_WORDS) for i in range(i0, min(nb, i0 + AWAIT_LINES))], W_O)
             gpu.barrier()
             stamp("wait_end", S_O, S_ATT)
             if fx.const_expr(not ahead):
