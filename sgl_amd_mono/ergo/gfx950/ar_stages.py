@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""In-launch all-reduce stages of a TP4 decode layer (hidden 8192, at most 28
+"""In-launch all-reduce stages of a TP4 decode layer (hidden 8192, at most 56
 rows), for persistent FlyDSL launches whose CTAs are all resident.
 
 Two all-reduces, each in three device calls that every CTA of the launch makes,
@@ -88,7 +88,7 @@ from sglang.kernels.mono.common.tag import step_tag
 WORLD = 4
 HIDDEN = 8192
 QUARTER = HIDDEN // WORLD  # columns a rank sums in two-shot
-MAX_ROWS = 28
+MAX_ROWS = 56
 MAX_PARTS = 4  # summing CTAs a quarter of a row, at most
 BOX_WORDS = WORLD * MAX_ROWS * MAX_PARTS  # one a summing CTA
 ATTN_PARTS = 2  # two-shot attention: summing CTAs a quarter of a row (a pair a thread)
