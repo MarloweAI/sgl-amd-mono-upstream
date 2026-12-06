@@ -81,6 +81,7 @@ RAIL_MAX = BLOCK_N * ATT_SPLITS  # 512 keys: a window sub-pool's rail at most
 O_TILES = HID // TILE  # 512
 O_K = Q_SIZE  # 2048
 O_HALF = O_K // 2
+AWAIT_LINES = 5  # box lines one scalar poll loads at most (16 SGPRs a line)
 O_GROUP = 2  # row tiles of attention rows O holds in LDS at a time (its row tiles run in groups of these)
 DEPTH = 16
 STAGE_BUFS = 4
@@ -1375,8 +1376,10 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
                 warm_front()
             stamp("wait_begin", S_O, S_ATT)
             if wave == _i32(0):
-                # every (q head, request)'s word: a line of 16
-                await_lines([(L_ATT + i, 0, sy.BOX_WORDS) for i in range(nb)], W_O)
+                # every (q head, request)'s word: a line of 16 a request, at most AWAIT_LINES lines a poll (a poll's
+                # words are scalar registers)
+                for i0 in range_constexpr(0, nb, AWAIT_LINES):
+                    await_lines([(L_ATT + i, 0, sy.BOX_WORDS) for i in range(i0, min(nb, i0 + AWAIT_LINES))], W_O)
             gpu.barrier()
             stamp("wait_end", S_O, S_ATT)
             if fx.const_expr(not ahead):

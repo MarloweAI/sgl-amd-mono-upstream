@@ -479,12 +479,25 @@ def _out_norm(lc, wg, tid, lds, ar_ctx, stamp, publish, await_lines):
         stamp("stage_end", lc.ids.S_T)
 
 
+ROW_LINES_A_POLL = 3  # a row wait's box lines one scalar poll loads at most (16 SGPRs a line)
+
+
+def _await_rows(line, n, site, await_lines, limit=None):
+    """Wait for n rows' words from box line ``line`` on, at most ``ROW_LINES_A_POLL`` lines a poll."""
+    specs = _S.row_lines(line, n)
+    for i in range(0, len(specs), ROW_LINES_A_POLL):
+        if limit is None:
+            await_lines(specs[i:i + ROW_LINES_A_POLL], site)
+        else:
+            await_lines(specs[i:i + ROW_LINES_A_POLL], site, limit=limit)
+
+
 @flyc.jit
 def _x_wait(lc, limit, await_lines):
     """Wave 0 waits for every row the out-norm wrote (``L_XR``); the caller's barrier follows. The attention stage's
     first wait (QKV's input rows); read them at device scope (written by other workgroups in this launch)."""
     if lc.wave == _S._i32(0):
-        await_lines(_S.row_lines(lc.ids.L_XR, lc.nb * _S.L_EXT), lc.ids.W_XR, limit=limit)
+        _await_rows(lc.ids.L_XR, lc.nb * _S.L_EXT, lc.ids.W_XR, await_lines, limit)
 
 
 @flyc.jit
@@ -584,7 +597,7 @@ def _front_wait(lc, await_lines, acquire):
     acquire the front's plain reads of ``lc.x_next`` need."""
 
     if lc.wave == _S._i32(0):
-        await_lines(_S.row_lines(lc.ids.L_N, lc.nb * _S.L_EXT), lc.ids.W_F_N)
+        _await_rows(lc.ids.L_N, lc.nb * _S.L_EXT, lc.ids.W_F_N, await_lines)
     gpu.barrier()
     if const_expr(acquire):
         _S._acquire()
