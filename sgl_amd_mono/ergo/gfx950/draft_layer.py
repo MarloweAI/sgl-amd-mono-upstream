@@ -94,6 +94,7 @@ KEYS = 8192  # rail keys the splits of a (request, K/V head) cover
 O_K = Q_SIZE
 DEPTH = 32  # QKV weight steps a chain wave issues ahead (the whole slice)
 GU_DEPTH = 12  # gate/up weight steps (of each of the wave's two tiles) in flight
+GU_PRE = 4  # of them, issued before gate/up's O wait
 XROW = KS // 2 + 4  # dwords of an x row (1024 bf16) in LDS
 KROW = HEAD // 2 + 4  # dwords of a staged K row
 CM_STREAM = 3
@@ -207,9 +208,11 @@ def _lds_words(nb):
 
 
 @functools.cache
-def _build(nb: int, pos64: bool, loc64: bool, idx64: bool, first: bool, stamps: bool):
+def _build(nb: int, pos64: bool, loc64: bool, idx64: bool, first: bool, stamps: bool, ar: bool = False):
     """``nb`` requests of 6 rows; int64 (or int32) positions / cache write rows / rail indices; ``first``: no residual
-    input (the residual is h); ``stamps``: realtime stamps a stage into ``aux``."""
+    input (the residual is h); ``stamps``: realtime stamps a stage into ``aux``; ``ar``: TP 4 on 4 ranks, O's and
+    down's all-reduces in the launch (``ar_stages``' attention stages, one buffer each); without it the partials pass
+    through (one GPU standing in for a rank)."""
     nrt = row_tiles(nb)
     NS = nspl(nb)
     KP = kps(nb)
@@ -226,7 +229,13 @@ def _build(nb: int, pos64: bool, loc64: bool, idx64: bool, first: bool, stamps: 
     SSQ = 2 * XLO  # the row sums' wave partials
     ATT_V = KP * KROW
     name = (f"ergo_draft_layer_b{nb}_p{int(pos64)}{int(loc64)}{int(idx64)}{'_first' if first else ''}"
-            f"{'_st' if stamps else ''}")
+            f"{'_st' if stamps else ''}{'_ar' if ar else ''}")
+    if ar:
+        from sgl_amd_mono.ergo.gfx950 import ar_stages as ars
+        from sglang.kernels.mono.common.ops import CM_SYS, ballot
+
+        ar_src = kernel_sources("sgl_amd_mono.ergo.gfx950.ar_stages")  # the AR stages' source keys this build
+        assert nb * L_DRAFT <= ars.MAX_ROWS
 
     @fx.struct
     class Lds:
@@ -268,6 +277,10 @@ def _build(nb: int, pos64: bool, loc64: bool, idx64: bool, first: bool, stamps: 
         box: fx.Int64,
         guard: fx.Int64,
         aux: fx.Int64,
+        ar_o: fx.Int64,
+        ar_d: fx.Int64,
+        ar_epoch: fx.Int64,
+        ar_rank: fx.Int32,
         rows: fx.Int32,
         layer: fx.Int32,
         lps: fx.Int32,
@@ -299,6 +312,11 @@ def _build(nb: int, pos64: bool, loc64: bool, idx64: bool, first: bool, stamps: 
                 bo.buffer_store(t, r_aux, wg * AUX + slot, mask=tid == _i32(0))
 
         stamp(0)
+        arc_o = arc_d = None
+        if fx.const_expr(ar):
+            _ = ar_src
+            arc_o = ars.ArStageCtx(ar_o, ar_epoch, layer, ar_rank, nb * L_DRAFT)
+            arc_d = ars.ArStageCtx(ar_d, ar_epoch, layer, ar_rank, nb * L_DRAFT)
         step = _uniform(sy.sloads([(guard, 1)])[0])
         tag = step * lps + layer + 1
 
@@ -828,10 +846,19 @@ def _build(nb: int, pos64: bool, loc64: bool, idx64: bool, first: bool, stamps: 
                       for u in range(4)]  # fmt: skip
                 tot = [(_f32(qs[0][c]) + _f32(qs[1][c])) + (_f32(qs[2][c]) + _f32(qs[3][c])) for c in range(4)]
                 packed = fx.Vector.from_elements(tot, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-                bo.buffer_store(packed, r_os, ((rt * TILE + r16) * HID + o_tile * TILE + grp * 4) // 2, mask=ok_r,
-                                cache_modifier=CM_COHERENT)  # fmt: skip
+                if fx.const_expr(ar):
+                    if ok_r:
+                        ars.attn_publish(arc_o, rt * TILE + r16, o_tile * TILE + grp * 4, fx.Int32(packed[0]),
+                                         fx.Int32(packed[1]))  # fmt: skip
+                if fx.const_expr(not ar):
+                    bo.buffer_store(packed, r_os, ((rt * TILE + r16) * HID + o_tile * TILE + grp * 4) // 2, mask=ok_r,
+                                    cache_modifier=CM_COHERENT)  # fmt: skip
             gpu.barrier()
-        publish(L_O * sy.BOX_WORDS + wg)
+        if fx.const_expr(ar):
+            # the rank-order sum of the ranks' O columns (CTAs [0, 2 rows) sum this rank's quarter)
+            ars.attn_reduce(arc_o)
+        if fx.const_expr(not ar):
+            publish(L_O * sy.BOX_WORDS + wg)
         stamp(8)
 
         # ================= stage 6: post-attention norm and gate/up partials =================
@@ -847,18 +874,42 @@ def _build(nb: int, pos64: bool, loc64: bool, idx64: bool, first: bool, stamps: 
 
         xl_post = x_load(s2, w_post)  # h, r: inputs of the launch, loaded ahead of the weights
         gring = [[None] * steps for _ in range(2)]
-        for i in range_constexpr(GU_DEPTH):
+        for i in range_constexpr(GU_PRE):  # a few steps before the O wait (more would queue the O loads behind them)
             for u in range_constexpr(2):
                 gring[u][i] = gu_load(u, i)
         # the chunk's O columns: O tiles 64 s2 .. + 63 (workgroups 64 (s2 % 4) .. + 63)
-        wait_specs([(line_at(L_O + 4 * (s2 % 4) + i), sy.BOX_WORDS, sy.BOX_WORDS) for i in range(4)], W_GU,
-                   lds_only=True)
+        r_oin = r_os
+        o_cm = CM_DEVICE
+        if fx.const_expr(ar):
+            # the chunk's summed columns: quarter s2 // 2, its half s2 % 2 (one summing CTA's) of every row
+            r_ob = _rsrc(ars._addr(arc_o.own, "attn_box"), ars.WORLD * ars.MAX_ROWS * ars.MAX_PARTS * 4)
+            live_r = lane < rows
+            word_r = ((s2 // 2) * ars.MAX_ROWS + lane) * ars.MAX_PARTS + s2 % 2
+
+            def ob_load():
+                return fx.Int32(bo.buffer_load(r_ob, live_r.select(word_r, _i32(0)), vec_width=1, dtype=T.i32,
+                                               cache_modifier=CM_SYS))  # fmt: skip
+
+            def ob_pending(v):
+                return ballot((v != arc_o.tag) & live_r) != fx.Int64(0)
+
+            if wave == _i32(0):
+                sy.spin(ob_load, ob_pending, guard, W_GU, sy.G_DEADLINE)
+            bar_lds()
+            r_oin = _rsrc(ars._addr(arc_o.own, "attn_rows"), ars.MAX_ROWS * HID * 2)
+            o_cm = CM_SYS
+        if fx.const_expr(not ar):
+            wait_specs([(line_at(L_O + 4 * (s2 % 4) + i), sy.BOX_WORDS, sy.BOX_WORDS) for i in range(4)], W_GU,
+                       lds_only=True)
         stamp(9)
         col8_ = tid % (KS // 8)
-        o_cols = [fx.Vector(bo.buffer_load(r_os, ((tid // (KS // 8) + (THREADS // (KS // 8)) * j) * HID + s2 * KS
-                                                  + col8_ * 8) // 2, vec_width=4, dtype=T.i32,
+        o_cols = [fx.Vector(bo.buffer_load(r_oin, ((tid // (KS // 8) + (THREADS // (KS // 8)) * j) * HID + s2 * KS
+                                                   + col8_ * 8) // 2, vec_width=4, dtype=T.i32,
                                            mask=tid // (KS // 8) + (THREADS // (KS // 8)) * j < rows,
-                                           cache_modifier=CM_DEVICE)) for j in range(x_pieces)]  # fmt: skip
+                                           cache_modifier=o_cm)) for j in range(x_pieces)]  # fmt: skip
+        for i in range_constexpr(GU_PRE, GU_DEPTH):
+            for u in range_constexpr(2):
+                gring[u][i] = gu_load(u, i)
         # the residual output: the chunk's first workgroup's (every workgroup of the chunk forms the same rows)
         x_chunk(s2, xl_post, o_cols, res_out, cgu == _i32(0), ssq2)
         gaccs = [[fx.full(4, 0.0, fx.Float32) for _ in range(nrt)] for _ in range(2)]
@@ -964,8 +1015,21 @@ def _build(nb: int, pos64: bool, loc64: bool, idx64: bool, first: bool, stamps: 
                    + ((_f32(ws[4][c]) + _f32(ws[5][c])) + (_f32(ws[6][c]) + _f32(ws[7][c]))) for c in range(4)]
             packed = fx.Vector.from_elements(tot, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
             row = rt_ * TILE + r16
-            bo.buffer_store(packed, _rsrc(h_out, rows * HID * 2), (row * HID + (wg + GRID * oi) * TILE + grp * 4) // 2,
-                            mask=row < rows)  # fmt: skip
+            if fx.const_expr(ar):
+                if row < rows:
+                    ars.attn_publish(arc_d, row, (wg + GRID * oi) * TILE + grp * 4, fx.Int32(packed[0]),
+                                     fx.Int32(packed[1]))  # fmt: skip
+            if fx.const_expr(not ar):
+                bo.buffer_store(packed, _rsrc(h_out, rows * HID * 2), (row * HID + (wg + GRID * oi) * TILE + grp * 4) // 2,
+                                mask=row < rows)  # fmt: skip
+        if fx.const_expr(ar):
+            # the rank-order sum of the ranks' down columns into every rank's rows (the layer's output); the
+            # launch ends once this rank holds every row
+            gpu.barrier()
+            ars.attn_reduce(arc_d)
+            if wg == _i32(0):
+                for r_ in range_constexpr(nb * L_DRAFT):
+                    ars.attn_wait_rows(arc_d, r_)
         stamp(14)
 
     @flyc.jit
@@ -975,13 +1039,14 @@ def _build(nb: int, pos64: bool, loc64: bool, idx64: bool, first: bool, stamps: 
         kv_indptr: fx.Int64, kv_indices: fx.Int64, wo: fx.Int64, w_post: fx.Int64, w_gu: fx.Int64, w_down: fx.Int64,
         h_out: fx.Int64, res_out: fx.Int64, part: fx.Int64, ssq: fx.Int64, q_s: fx.Int64, k_s: fx.Int64, v_s: fx.Int64,
         a_part: fx.Int64, a_ml: fx.Int64, att: fx.Int64, o_s: fx.Int64, ssq2: fx.Int64, gu_part: fx.Int64,
-        act: fx.Int64, box: fx.Int64, guard: fx.Int64, aux: fx.Int64, rows: fx.Int32, layer: fx.Int32,
+        act: fx.Int64, box: fx.Int64, guard: fx.Int64, aux: fx.Int64, ar_o: fx.Int64, ar_d: fx.Int64,
+        ar_epoch: fx.Int64, ar_rank: fx.Int32, rows: fx.Int32, layer: fx.Int32,
         lps: fx.Int32, sm_scale: fx.Float32, eps: fx.Float32, stream: fx.Stream,
     ):  # fmt: skip
         kernel(
             h_in, r_in, w_in, wqkv, qn_w, kn_w, cos_sin, positions, k_cache, v_cache, cache_loc, kv_indptr, kv_indices,
             wo, w_post, w_gu, w_down, h_out, res_out, part, ssq, q_s, k_s, v_s, a_part, a_ml, att, o_s, ssq2, gu_part,
-            act, box, guard, aux, rows, layer, lps, sm_scale, eps,
+            act, box, guard, aux, ar_o, ar_d, ar_epoch, ar_rank, rows, layer, lps, sm_scale, eps,
         ).launch(grid=(GRID, 1, 1), block=(THREADS, 1, 1), stream=stream)  # fmt: skip
 
     return launch
@@ -1043,6 +1108,28 @@ class DraftState:
         return int(self.guard_t[sy.G_ERROR].item())
 
 
+class DraftAr:
+    """The draft launches' all-reduce buffers on one rank of the TP group (built over its CPU group, on every rank
+    together): O's, and down's two, alternating by layer parity (a layer's output rows stay in its buffer until the
+    layer after next writes it); one epoch for all of them, advanced once a draft step."""
+
+    def __init__(self, cpu_group, rank, device):
+        from sgl_amd_mono.ergo.gfx950.ar_stages import LAYOUT, ArStages
+
+        self.rank = rank
+        self.o = ArStages(cpu_group, rank, device)
+        self.down = [ArStages(cpu_group, rank, device), ArStages(cpu_group, rank, device)]
+        self.epoch = self.o.epoch
+        self._rows_off = LAYOUT["attn_rows"] * 4
+        self.device = device
+
+    def down_rows(self, layer, rows):
+        """Layer ``layer``'s output rows: bf16 [rows, 8192], a view of its down buffer's summed rows on this rank."""
+        st = self.down[layer % 2]
+        base = int(st.buffer.bytes.data_ptr()) + self._rows_off
+        return _view(base, rows * HID * 2, torch.bfloat16, self.device).view(rows, HID)
+
+
 def applies(rows: int, bs: int) -> bool:
     """Whether the launch takes a draft block of ``bs`` requests in ``rows`` rows."""
     return 1 <= bs <= MAX_BS and rows == bs * L_DRAFT
@@ -1050,7 +1137,7 @@ def applies(rows: int, bs: int) -> bool:
 
 def ergo_draft_layer(
     h, r, w_in, wqkv, q_weight, k_weight, cos_sin_cache, positions, *, k_cache, v_cache, cache_loc, kv_indptr,
-    kv_indices, wo, w_post, w_gate_up, w_down, eps, sm_scale, state, layer=0, aux=None,
+    kv_indices, wo, w_post, w_gate_up, w_down, eps, sm_scale, state, layer=0, aux=None, ar=None,
 ):  # fmt: skip
     """The draft layer's outputs (``h_out``: the MLP rows, ``res_out``: the residual after the attention; bf16
     [rows, 8192] each) for ``bs`` = ``kv_indptr.numel() - 1`` requests of 6 rows: ``h`` the hidden rows, ``r`` the
@@ -1060,7 +1147,8 @@ def ergo_draft_layer(
     sin), the block's ``positions``; ``k_cache`` / ``v_cache`` the layer's bf16 pool rows [slots, 256], ``cache_loc``
     the block's write rows, ``kv_indptr`` (int32) / ``kv_indices`` each request's window rail. ``state``: the step's
     ``DraftState``; ``layer``: this launch's place in its step (the last one advances the step). ``aux``: int64
-    [256, 16] realtime stamps a stage (a timing build)."""
+    [256, 32] realtime stamps a stage (a timing build). ``ar``: a ``DraftAr`` (TP 4 on 4 ranks): O's and down's
+    all-reduces run in the launch and ``h_out`` is a view of the summed rows (valid until the layer after next)."""
     rows = h.shape[0]
     bs = kv_indptr.numel() - 1
     assert applies(rows, bs), (rows, bs)
@@ -1077,10 +1165,15 @@ def ergo_draft_layer(
     dev = h.device
     st = state
     assert 0 <= layer < st.lps
-    h_out = torch.empty_like(h)
     res_out = torch.empty_like(h)
+    if ar is None:
+        h_out = torch.empty_like(h)
+        aargs = [0, 0, 0, 0]
+    else:
+        h_out = ar.down_rows(layer, rows)
+        aargs = [ar.o.peers.data_ptr(), ar.down[layer % 2].peers.data_ptr(), ar.epoch.data_ptr(), ar.rank]
     launch = _build(bs, positions.dtype == torch.int64, cache_loc.dtype == torch.int64,
-                    kv_indices.dtype == torch.int64, r is None, aux is not None)  # fmt: skip
+                    kv_indices.dtype == torch.int64, r is None, aux is not None, ar is not None)  # fmt: skip
     a = st.addr
     _run_compiled(
         launch, h.data_ptr(), 0 if r is None else r.data_ptr(), w_in.data_ptr(), wqkv.data_ptr(),
@@ -1088,9 +1181,11 @@ def ergo_draft_layer(
         v_cache.data_ptr(), cache_loc.data_ptr(), kv_indptr.data_ptr(), kv_indices.data_ptr(), wo.data_ptr(),
         w_post.data_ptr(), w_gate_up.data_ptr(), w_down.data_ptr(), h_out.data_ptr(), res_out.data_ptr(), a["part"],
         a["ssq"], a["q_s"], a["k_s"], a["v_s"], a["a_part"], a["a_ml"], a["att"], a["o_s"], a["ssq2"], a["gu_part"],
-        a["act"], a["box"], a["guard"], 0 if aux is None else aux.data_ptr(), rows, layer, st.lps, float(sm_scale),
+        a["act"], a["box"], a["guard"], 0 if aux is None else aux.data_ptr(), *aargs, rows, layer, st.lps, float(sm_scale),
         float(eps), fx.Stream(torch.cuda.current_stream(dev).cuda_stream),
     )  # fmt: skip
     if layer == st.lps - 1:
         st.guard_t[sy.G_STEP : sy.G_STEP + 1].add_(1)  # the step's last launch: a captured add in a graph
+        if ar is not None:
+            ar.epoch.add_(1)
     return h_out, res_out
