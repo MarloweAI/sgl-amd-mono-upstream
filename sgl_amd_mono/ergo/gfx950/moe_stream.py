@@ -51,8 +51,8 @@ CU, 512 threads, resident together) inside the caller's ``@flyc.kernel``, with a
   VGPR: 188 at 14 rows (186 at 7), the stages' peak, in the standalone launch and in a kernel running ``experts``
   alone; 64 more registers held across ``experts`` (a QKV weight slice of 16 steps) fit without a spill, 128 across
   ``route_sum``. No scratch spill.
-  Measured (graph of 32 launches, 7 / 14 rows): standalone 82.5 / 129.6 us with the shared slice read in place
-  (the separate expert, route-sum and shared-down kernels: 103.1 / 152.9).
+  Measured (graph of 32 launches, 7 / 14 rows, 11.3 / 18.0 local experts): standalone 79.1-80.6 / 121.0-122.0 us
+  with the shared slice read in place.
 
 Work: one workgroup of 8 waves a CU (256), each owning a fixed slice of every projection's output, so every
 workgroup streams the same bytes whatever the routes:
@@ -68,8 +68,10 @@ after using a group issues the same group of the next block into the same regist
 refilled a group at a time, and the loop-carried registers never move. A group's loads are issued only after its
 previous contents are used (an opaque zero derived from the accumulator joins their offsets), so no load in flight is
 copied or drained. The down stage's B operand (the up rows of the block's routes) comes as dense loads of two routes
-each, only as many as the block has routes, through LDS into the MFMA layout. The down stage's first block is issued
-before the wait on the other workgroups' up rows, its B operand after it.
+each, only as many as the block has routes, through LDS into the MFMA layout; a block's B loads (both groups') are
+issued together, after the block before's last use, so the compiler's wait counts never cover a later block's
+weights. The down stage's first group of weights is issued before the wait on the other workgroups' up rows, its B
+operand after it. The shared slice's down projection runs in the up -> down hand-off's window.
 
 Per expert and output row group, the 8 waves' fp32 partials meet in LDS and are summed in wave order by wave 0. Up:
 rounded to bf16, ReLU^2 on the rounded value, rounded to bf16 (as the reference kernels), stored to scratch. Down:
@@ -132,7 +134,7 @@ W_ROUTE, W_UP, W_SQ, W_RS = 1, 2, 3, 4
 # aux stamps (s_memrealtime, wave 0) a workgroup
 A_START, A_ROUTE, A_ISSUE, A_UP0, A_UPEND, A_UPFLAG, A_DNWAIT, A_DN0, A_DNEND, A_SH0, A_SHEND, A_SQWAIT, A_END = range(13)
 A_RSIG = 13  # workgroup 0: the routes' signal (router end)
-AUX = 64  # 16 event slots, then the times wave 0 is done with routed group k < 48 (prof builds)
+AUX = 64  # 16 event slots, then the times wave 0 is done with up block b < 24 and down block d < 24 (prof builds)
 A_SU = 16
 
 # LDS words
@@ -370,6 +372,7 @@ def experts_stage(cfg, io, tag, guard, tid, wg, buf, await_routes, publish_share
     xl = buf + (BST + wave * (X_LDS * 4 * 64 * 4) + lane * 4)
     xv = []
     x_lds = []
+
     for c in range_constexpr(8):
         got = [fx.Vector(bo.buffer_load(r_x, r16 * (HID // 2) + 2048 * (c // 4) + 256 * wave + 64 * (c % 4)
                                         + 16 * gq + 4 * s, vec_width=4, dtype=T.i32, mask=r16 < _i32(rows)))
@@ -387,10 +390,6 @@ def experts_stage(cfg, io, tag, guard, tid, wg, buf, await_routes, publish_share
     stamp(A_START)
     await_routes()
     stamp(A_ROUTE)
-    # the LDS chunks of x after the routes (a caller routing in this workgroup does so while x is in flight)
-    for c_ in range_constexpr(X_LDS):
-        for s_ in range_constexpr(4):
-            fx.ptr_store(x_lds[c_][s_], xl + (c_ * 4 + s_) * 256)
     # the sort and the routes into LDS
     if fx.const_expr(cfg.routes_lds):
         npv = _uniform(buf[MISC + 1])
@@ -447,10 +446,10 @@ def experts_stage(cfg, io, tag, guard, tid, wg, buf, await_routes, publish_share
                           + 32 * (k % 2) + 4 * lc + z, 4, live, CM_W))  # fmt: skip
         return out
 
-    def dn_group(d, k, dep=None, with_b=True):
-        """Down block d, group k (0, 1): the scales of chunks 2 k, 2 k + 1 of row groups 0 and 1 (v2 each), rows
-        8 i .. 8 i + 7 (i < 4) of the wave's 128 B run 256 w + 128 k (K 512 w + 256 k ..+ 256), then the B
-        operand of chunks 2 k, 2 k + 1: the up rows of the block's routes (column r16 = route slot)."""
+    def dn_group(d, k, dep=None):
+        """Down block d, group k (0, 1)'s weights: the scales of chunks 2 k, 2 k + 1 of row groups 0 and 1 (v2
+        each), rows 8 i .. 8 i + 7 (i < 4) of the wave's 128 B run 256 w + 128 k (K 512 w + 256 k ..+ 256). Its B
+        operand (``dn_b``) is issued apart."""
         z = _i32(0) if dep is None else _zero_after(dep)
         live = d < n_live
         e = blk_expert(d)
@@ -461,9 +460,7 @@ def experts_stage(cfg, io, tag, guard, tid, wg, buf, await_routes, publish_share
         for i in range_constexpr(4):
             out.append(ld(r_w, (DN_ROWS * wg + 8 * i + lr) * (INTER // 8) + 64 * wave + 32 * k + 4 * lc + z, 4,
                           live, CM_W))  # fmt: skip
-        if fx.const_expr(not with_b):
-            return out
-        return out + dn_b(d, k, z)
+        return out
 
     def dn_b(d, k, z=None):
         """Down block d's B operand for group k, dense: load i (issued while 2 i < the block's routes, a uniform
@@ -548,6 +545,11 @@ def experts_stage(cfg, io, tag, guard, tid, wg, buf, await_routes, publish_share
     # ================= stage: up =================
     ring = [up_group(_i32(0), k) for k in range(4)]
     stamp(A_ISSUE)
+    # the LDS chunks of x once block 0 is in flight: their stores wait for x's loads, not for the block's (a caller
+    # routing in this workgroup does so while x is in flight)
+    for c_ in range_constexpr(X_LDS):
+        for s_ in range_constexpr(4):
+            fx.ptr_store(x_lds[c_][s_], xl + (c_ * 4 + s_) * 256)
     rocdl.sched_barrier(0)
     sizes = [3] * 4
     init = flat(ring)
@@ -577,10 +579,11 @@ def experts_stage(cfg, io, tag, guard, tid, wg, buf, await_routes, publish_share
             bo.buffer_store(packed, r_up, ok.select(sid, _i32(0)) * (INTER // 2) + (UP_ROWS * wg + 4 * gq) // 2,
                             mask=ok, cache_modifier=CM_COHERENT)  # fmt: skip
         stamp(A_UP0, b == _i32(0))
+        stamp(A_SU + fx.min(b, _i32(23)), b < _i32(24))
         res = yield flat(ring)
     stamp(A_UPEND)
     # the down stage's first group (weights and scales: input independent), before the wait on the up rows
-    dring = [dn_group(_i32(0), 0, with_b=False)]
+    dring = [dn_group(_i32(0), 0)]
     if wave == _i32(0):
         # wave 0 stored every up row of this workgroup: done once only the loads issued after them are in flight
         rocdl.s_waitcnt(vmcnt=6)
@@ -596,12 +599,11 @@ def experts_stage(cfg, io, tag, guard, tid, wg, buf, await_routes, publish_share
     stamp(A_DNWAIT)
 
     # ================= stage: down =================
-    # block 0's B operand: the up rows, complete now
-    # (issued in the loop's own order: group 0's B, then group 1, so the compiler's wait counts in the loop hold
-    # for its first pass too)
-    g0 = dring[0] + dn_b(_i32(0), 0)
+    # block 0's B operand (the up rows, complete now), both groups', then group 1's weights: the loop's own order
+    b0 = dn_b(_i32(0), 0)
+    b1 = dn_b(_i32(0), 1)
     rocdl.sched_barrier(0)
-    dring = [g0, dn_group(_i32(0), 1)]
+    dring = [dring[0] + b0, dn_group(_i32(0), 1) + b1]
     rocdl.sched_barrier(0)
     dsizes = [6 + nbi + 1] * 2
     init = flat(dring)
@@ -609,12 +611,24 @@ def experts_stage(cfg, io, tag, guard, tid, wg, buf, await_routes, publish_share
     for it, st_ in range(_i32(0), n_live, _i32(1), init=init):
         d = fx.Int32(it)
         dring = split(st_, dsizes)
+        # Issue order: group 0's weights of block d + 1 after group 0's use; after group 1's use, both groups' B
+        # loads of block d + 1, then group 1's weights. A block's B loads are as many as it has routes (a uniform
+        # branch), so the compiler's wait counts assume none: the extra wait that leaves falls on the same block's
+        # other B loads (issued together), never on a later block's weights still in flight.
         acc = [zero4, zero4]
-        for k in range_constexpr(2):
-            acc = dn_use(dring[k], acc)
-            rocdl.sched_barrier(0)
-            dring[k] = dn_group(d + 1, k, acc[1])
-            rocdl.sched_barrier(0)
+        acc = dn_use(dring[0], acc)
+        rocdl.sched_barrier(0)
+        w0 = dn_group(d + 1, 0, acc[1])
+        rocdl.sched_barrier(0)
+        acc = dn_use(dring[1], acc)
+        rocdl.sched_barrier(0)
+        zb = _zero_after(acc[1])
+        b0 = dn_b(d + 1, 0, zb)
+        b1 = dn_b(d + 1, 1, zb)
+        rocdl.sched_barrier(0)
+        w1 = dn_group(d + 1, 1, acc[1])
+        rocdl.sched_barrier(0)
+        dring = [w0 + b0, w1 + b1]
         par = d % 2
         put_partials(par, acc)
         gpu.barrier()
@@ -634,6 +648,7 @@ def experts_stage(cfg, io, tag, guard, tid, wg, buf, await_routes, publish_share
             bo.buffer_store(pair, _rsrc(sq, routes * GRID * 8), (ok.select(sid, _i32(0)) * GRID + wg) * 2,
                             mask=ok & (gq == _i32(0)), cache_modifier=CM_DEV)  # fmt: skip
         stamp(A_DN0, d == _i32(0))
+        stamp(A_SU + 24 + fx.min(d, _i32(23)), d < _i32(24))
         res = yield flat(dring)
     stamp(A_DNEND)
 
