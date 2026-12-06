@@ -993,34 +993,80 @@ def _rs_token(lc, p):
     return tok, on, on.select(tok, _S._i32(0))
 
 
-def wide_tail_issue(lc, wt, sh_ld):
-    """Every load of the tail, in the order the stages consume them (see above). The scales' rows are the ids': their
-    loads wait for the ids (the first loads back) between the two halves of the down weights."""
+def _mem_fence():
+    """A compiler memory barrier: the loads after it stay after the stores and loads before it."""
+    llvm.InlineAsmOp(None, [], "", "~{memory}", has_side_effects=True)
+
+
+def late_tail(nb):
+    """Four row tiles: the route sum's later passes and the shared-up rows of tiles 2-3 load once the first pass is
+    done (holding them all from the launch's start overruns the registers)."""
+    return _S.row_tiles(nb) >= 4
+
+
+def _rs_route_loads(lc, wt, p):
+    """A route-sum pass's loads but the norm scales: (ids [2 x 4], weights [2 x 4], sums of squares [4 x 2], route
+    columns [8], whether the task is a row)."""
     rows = lc.nb * _S.L_EXT
-    nrt = _S.row_tiles(lc.nb)
     lane, wave, tid = lc.lane, lc.wave, lc.tid
-    r16, grp = lane % 16, lane // 16
-    ch = lc.wg % _S._i32(8)
+    col = (lc.wg % _S._i32(8)) * 1024 + 2 * tid
+    _, on, tk = _rs_token(lc, p)
     r_ids = _S._rsrc(wt.ids, rows * 8 * 4)
     r_w = _S._rsrc(wt.wts, rows * 8 * 4)
     r_sq = _S._rsrc(wt.sumsq, rows * 8 * (_S.HID // 16) * 4)
-    col = ch * 1024 + 2 * tid
     r_rt = _S._rsrc(wt.routes, rows * 8 * _S.HID * 2)
-    idvs, wtvs, sqs, xs, ons = [], [], [], [], []
-    for p in range(rs_passes(lc.nb)):
-        _, on, tk = _rs_token(lc, p)
-        ons.append(on)
-        idvs.append([fx.Vector(bo.buffer_load(r_ids, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)])
-        wtvs.append([fx.Vector(bo.buffer_load(r_w, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)])
-        sqs.append([fx.Vector(bo.buffer_load(r_sq, (tk * 8 + wave) * (_S.HID // 16) + 2 * (64 * w + lane), vec_width=2,
-                                             dtype=T.f32, mask=on)) for w in range(4)])  # fmt: skip
-        xs.append([_S._i32(bo.buffer_load(r_rt, ((tk * 8 + k) * _S.HID + col) // 2, vec_width=1, dtype=T.i32,
-                                          mask=on)) for k in range(8)])  # fmt: skip
+    idv = [fx.Vector(bo.buffer_load(r_ids, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)]
+    wtv = [fx.Vector(bo.buffer_load(r_w, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)]
+    sq = [fx.Vector(bo.buffer_load(r_sq, (tk * 8 + wave) * (_S.HID // 16) + 2 * (64 * w + lane), vec_width=2,
+                                   dtype=T.f32, mask=on)) for w in range(4)]  # fmt: skip
+    x = [_S._i32(bo.buffer_load(r_rt, ((tk * 8 + k) * _S.HID + col) // 2, vec_width=1, dtype=T.i32, mask=on))
+         for k in range(8)]  # fmt: skip
+    return idv, wtv, sq, x, on
+
+
+def _rs_scale_loads(lc, wt, idv, on):
+    """A route-sum pass's norm scales (their rows are the ids': the loads wait for them): (ids [8], scales [8])."""
+    col = (lc.wg % _S._i32(8)) * 1024 + 2 * lc.tid
+    r_ns = _S._rsrc(wt.nscale, em.NUM_LOCAL * _S.HID * 4)
+    ids = [_S._i32(idv[k // 4][k % 4]) for k in range(8)]
+    sc = []
+    for k in range(8):
+        ok = on & (ids[k] >= _S._i32(0)) & (ids[k] < _S._i32(em.NUM_LOCAL))
+        sc.append(fx.Vector(bo.buffer_load(r_ns, ok.select(ids[k], _S._i32(0)) * _S.HID + col, vec_width=2,
+                                           dtype=T.f32, mask=ok)))  # fmt: skip
+    return ids, sc
+
+
+def _rs_pass_loads(lc, wt, p):
+    """Every load of route-sum pass p, in order (``late_tail``): (ids, weights, sums of squares, columns, scales)."""
+    idv, wtv, sq, x, on = _rs_route_loads(lc, wt, p)
+    ids, sc = _rs_scale_loads(lc, wt, idv, on)
+    return ids, [_S._i32(wtv[k // 4][k % 4]) for k in range(8)], sq, x, sc
+
+
+def _mid_tile(lc, wt, rt):
+    """The shared-up rows of row tile rt as the shared down's B operand, this wave's K eighth ([step])."""
+    rows = lc.nb * _S.L_EXT
+    r16, grp = lc.lane % 16, lc.lane // 16
     r_mid = _S._rsrc(wt.sh_mid, rows * SH_INTER * 2)
-    k0 = wave * SD_K
-    mid = [[fx.Vector(bo.buffer_load(r_mid, ((rt * 16 + r16) * SH_INTER + k0 + 32 * i + 8 * grp) // 2, vec_width=4,
+    k0 = lc.wave * SD_K
+    return [fx.Vector(bo.buffer_load(r_mid, ((rt * 16 + r16) * SH_INTER + k0 + 32 * i + 8 * grp) // 2, vec_width=4,
                                      dtype=T.i32, mask=rt * 16 + r16 < _S._i32(rows)))
-            for i in range(SD_STEPS)] for rt in range(nrt)]  # fmt: skip
+            for i in range(SD_STEPS)]  # fmt: skip
+
+
+def wide_tail_issue(lc, wt, sh_ld):
+    """Every load of the tail, in the order the stages consume them (see above). The scales' rows are the ids': their
+    loads wait for the ids (the first loads back) between the two halves of the down weights. With ``late_tail``
+    only the first pass's and tiles 0-1's (None for the rest: the stages load them)."""
+    nrt = _S.row_tiles(lc.nb)
+    lane, wave = lc.lane, lc.wave
+    r16, grp = lane % 16, lane // 16
+    late = late_tail(lc.nb)
+    n_rs = 1 if late else rs_passes(lc.nb)
+    routes = [_rs_route_loads(lc, wt, p) for p in range(n_rs)]
+    mid = [_mid_tile(lc, wt, rt) for rt in range(2 if late else nrt)]
+    k0 = wave * SD_K
     r_sw = _S._rsrc(wt.sh_w, _S.HID * sh_ld * 2)
 
     def w_tile(ct):
@@ -1032,30 +1078,28 @@ def wide_tail_issue(lc, wt, sh_ld):
         return out
 
     w0 = w_tile(0)
-    r_ns = _S._rsrc(wt.nscale, em.NUM_LOCAL * _S.HID * 4)
-    idss, scs = [], []
-    for p in range(rs_passes(lc.nb)):
-        ids = [_S._i32(idvs[p][k // 4][k % 4]) for k in range(8)]
-        sc = []
-        for k in range(8):
-            ok = ons[p] & (ids[k] >= _S._i32(0)) & (ids[k] < _S._i32(em.NUM_LOCAL))
-            sc.append(fx.Vector(bo.buffer_load(r_ns, ok.select(ids[k], _S._i32(0)) * _S.HID + col, vec_width=2,
-                                               dtype=T.f32, mask=ok)))  # fmt: skip
-        idss.append(ids)
-        scs.append(sc)
+    scaled = [_rs_scale_loads(lc, wt, idv, on) for idv, _, _, _, on in routes]
     w1 = w_tile(1)
-    return TailIssued(idss, [[_S._i32(wtv[k // 4][k % 4]) for k in range(8)] for wtv in wtvs], sqs, xs, scs, mid,
-                      [w0, w1])
+    later = [None] * (rs_passes(lc.nb) - n_rs)
+    return TailIssued([ids for ids, _ in scaled] + later,
+                      [[_S._i32(wtv[k // 4][k % 4]) for k in range(8)] for _, wtv, _, _, _ in routes] + later,
+                      [sq for _, _, sq, _, _ in routes] + later, [x for _, _, _, x, _ in routes] + later,
+                      [sc for _, sc in scaled] + later, mid + [None] * (nrt - len(mid)), [w0, w1])
 
 
-def _wide_route_sum(lc, ti, tid, lds, eps, ar_ctx):
+def _wide_route_sum(lc, ti, wt, tid, lds, eps, ar_ctx):
     """The route sum: workgroup (token, chunk) in passes (``rs_passes``), bitwise to
     ``_expert_rmsnorm_route_sum_kernel``; into ``lc.t_rt``, or with the AR stages into their cells (a bf16 pair a
-    thread: the sum is bf16-valued)."""
+    thread: the sum is bf16-valued). A pass not issued yet (``late_tail``) loads after the one before."""
     for p in range(rs_passes(lc.nb)):
         if p > 0:
             gpu.barrier()  # every wave read the last pass's rstds
-        _wide_route_sum_task(lc, p, ti.ids[p], ti.wts[p], ti.sq[p], ti.x[p], ti.sc[p], tid, lds, eps, ar_ctx)
+        if ti.ids[p] is not None:
+            loads = (ti.ids[p], ti.wts[p], ti.sq[p], ti.x[p], ti.sc[p])
+        else:
+            _mem_fence()
+            loads = _rs_pass_loads(lc, wt, p)
+        _wide_route_sum_task(lc, p, *loads, tid, lds, eps, ar_ctx)
 
 
 @flyc.jit
@@ -1137,9 +1181,12 @@ def wide_tail(c, wg, tid, lds, wt, ti, stamp, s_rs, s_sd):
     """The wide layout's MoE tail of layer L-1 (see above) into the out-norm's inputs ``t_rt`` / ``t_sh`` (one GPU:
     then every workgroup's word to the norm workgroups) or into the MoE all-reduce (``moe_reduce``)."""
     stamp("stage_begin", s_rs)
-    _wide_route_sum(c.v, ti, tid, lds, wt.eps, c.ar_ctx)
+    _wide_route_sum(c.v, ti, wt, tid, lds, wt.eps, c.ar_ctx)
     stamp("stage_end", s_rs)
     stamp("stage_begin", s_sd)
+    if any(m is None for m in ti.mid):
+        _mem_fence()
+        ti = ti._replace(mid=[m if m is not None else _mid_tile(c.v, wt, rt) for rt, m in enumerate(ti.mid)])
     _wide_shared_down(c.v, ti, tid, lds, c.ar_ctx)
     gpu.barrier()
     moe_reduce(c, wg, tid, lds)
