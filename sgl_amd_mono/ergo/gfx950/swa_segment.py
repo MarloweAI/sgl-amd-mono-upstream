@@ -130,6 +130,12 @@ def stage_bufs(nb):
     return STAGE_BUFS if row_tiles(nb) <= 3 else 1
 
 
+def heads_sum(nb):
+    """Whether a head workgroup is one of the attention all-reduce's summing workgroups (workgroups 0 .. 2 rows - 1,
+    ``ar_stages.attn_reduce``): past 5 requests the q heads' K chunks reach them."""
+    return min(c for c, _, _ in head_ctas(nb)) < 2 * nb * L_EXT
+
+
 def o_rounds(nb):
     """Rounds of O tiles: an O workgroup takes 3 tiles a round (waves 1-6, two K halves each), so past 5 requests
     (fewer than 171 O workgroups) a second round's weights load once the first round's chains are done."""
@@ -1272,6 +1278,11 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
                 aux_stamp(1, 1)
                 publish(L_ATT * sy.BOX_WORDS + h * nb + breq)
                 stamp("stage_end", S_ATT)
+            if fx.const_expr(ar and heads_sum(nb)):
+                # past 5 requests some head workgroups are the attention all-reduce's summing workgroups (2 a row,
+                # from workgroup 0): they sum their rows here, before their block norm waits for the summed rows
+                if wg < _i32(ars.ATTN_PARTS * nb * L_EXT):
+                    LY.attn_reduce(lc, wg, tid, buf)
             if fx.const_expr(lowb_front):
                 # the first FRONT_PRE K splits of this workgroup's front unit weights before its norm (they land
                 # before the norm's release drains them), the rest after it
