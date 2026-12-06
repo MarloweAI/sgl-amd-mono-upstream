@@ -15,8 +15,7 @@ pushes the rank's into every rank's exchange cells; every program merges the ran
 step's token. Each rank's step logits go into every rank's whole-vocab step-logits buffer (the fused accept reads
 them whole); the launch ends once every rank's pushes into this rank's buffer have landed.
 
-Hand-offs are tagged words in uncached memory, stored and polled at system coherence (a wait traps after about a
-minute); tags come from a per-rank launch counter that the host advances after each launch (a captured add in a
+Hand-offs are tagged words in uncached memory, stored and polled at system coherence (a wait traps after 60 s); tags come from a per-rank launch counter that the host advances after each launch (a captured add in a
 graph), so nothing is reset between launches.
 Residency: ``programs`` is at most the CU count and nothing else runs on the stream meanwhile, so every program is
 resident at once; every wait is on a write that program 0 or a peer rank makes earlier in the same step.
@@ -52,7 +51,9 @@ X_WORDS = X_FENCE + 1024 * BB
 _GAMMA, _TILE_V, _BB = tl.constexpr(GAMMA), tl.constexpr(TILE_V), tl.constexpr(BB)
 _X_CELL1, _X_FLAG1, _X_CELL2 = tl.constexpr(X_CELL1), tl.constexpr(X_FLAG1), tl.constexpr(X_CELL2)
 _X_FLAG2, _X_DONE, _X_FENCE = tl.constexpr(X_FLAG2), tl.constexpr(X_DONE), tl.constexpr(X_FENCE)
-_SPIN_LIMIT = tl.constexpr(1 << 26)  # polls of one wait (each a memory round trip: about a minute in all)
+DEADLINE_S = 60.0  # a wait's deadline: a stalled rank only delays the step, a deadlock still stops the launch
+_DEADLINE_TICKS = tl.constexpr(int(DEADLINE_S * 100e6))  # of the 100 MHz realtime counter
+_CHECK_POLLS = tl.constexpr(1024)  # polls between two reads of the counter
 
 
 @triton.jit
@@ -100,20 +101,29 @@ def _st_sys(ptrs, val):
 
 
 @triton.jit
+def _clock(x):
+    """The 100 MHz realtime counter (``x``: any int32 tensor, for the shape; every element the same value)."""
+    return tl.inline_asm_elementwise("s_memrealtime $0\ns_waitcnt lgkmcnt(0)", "=s,v", [x], dtype=tl.int64,
+                                     is_pure=False, pack=1)
+
+
+@triton.jit
 def _wait_tags(base, idx, mask, tag):
     """Spin until every masked word ``base[idx]`` equals ``tag`` (system-coherent loads); a wait that has not seen
-    them after ``_SPIN_LIMIT`` polls (about a minute) traps, which stops the launch with a GPU fault."""
+    them ``DEADLINE_S`` after it started traps, which stops the launch with a GPU fault."""
     safe = base + tl.where(mask, idx, 0)
+    t0 = tl.max(_clock(idx), 0)
     ok = 0
     polls = 0
     while ok == 0:
         f = _ld_sys(safe)
         ok = tl.min(tl.where(mask, (f == tag).to(tl.int32), 1), 0)
         polls += 1
-        if polls > _SPIN_LIMIT:
-            tl.inline_asm_elementwise("s_trap 2\nv_mov_b32 $0, $1", "=v,v", [f], dtype=tl.int32, is_pure=False,
-                                      pack=1)
-            ok = 1
+        if polls % _CHECK_POLLS == 0:
+            if tl.max(_clock(f), 0) - t0 > _DEADLINE_TICKS:
+                tl.inline_asm_elementwise("s_trap 2\nv_mov_b32 $0, $1", "=v,v", [f], dtype=tl.int32, is_pure=False,
+                                          pack=1)
+                ok = 1
 
 
 @triton.jit(do_not_specialize=["base_stride", "anchor_stride", "bs", "vocab_start", "key", "rank"])
