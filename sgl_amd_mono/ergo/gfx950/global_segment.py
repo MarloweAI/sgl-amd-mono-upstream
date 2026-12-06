@@ -45,7 +45,7 @@ import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, _to_raw
+from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled, _run_compiled, _to_raw
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl._mlir.dialects import rocdl as _rocdl
@@ -1772,11 +1772,9 @@ def ergo_lowb_global_layer(
     aargs = [0, 0, 0, 0] if ar is None else [ar["peers"].data_ptr(), ar["epoch"].data_ptr(), int(ar["slot"]),
                                              int(ar["rank"])]  # fmt: skip
     launch = _build_layer(GlobalConfig(bs, cache_loc.dtype == torch.int64, prof, pre), fkey, ar is not None, mode)
-    if ar is not None:
-        ar["sync"]()
     a = st.addr
-    _run_compiled(
-        launch, x.data_ptr(), wqkv.data_ptr(), a["part"], a["guard"], a["box"], q.data_ptr(), k.data_ptr(),
+    args = (
+        x.data_ptr(), wqkv.data_ptr(), a["part"], a["guard"], a["box"], q.data_ptr(), k.data_ptr(),
         v.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), q_weight.data_ptr(), k_weight.data_ptr(),
         cache_loc.data_ptr(), kv_indices.data_ptr(), a["s1_out"], a["s1_lse"], a["att"], wo.data_ptr(), o.data_ptr(),
         0 if prof_buf is None else prof_buf.data_ptr(), 0 if aux is None else aux.data_ptr(), kv_indptr.data_ptr(),
@@ -1787,6 +1785,12 @@ def ergo_lowb_global_layer(
         cap, float(front["eps"]), rows, layer, st.lps, float(sm_scale), float(eps),
         fx.Stream(torch.cuda.current_stream(dev).cuda_stream),
     )  # fmt: skip
+    if ar is not None:
+        # the kernel built (compiled, not launched) before the ranks' sync: the first call's build would
+        # otherwise run after it, and a peer's waits on this launch carry deadlines
+        _preload_compiled(launch, *args)
+        ar["sync"]()
+    _run_compiled(launch, *args)
     tag = st.host_step * st.lps + layer + 1
     if layer == st.lps - 1:
         st.guard_t[sy.G_STEP : sy.G_STEP + 1].add_(1)  # the step's last launch: a captured add in a graph
