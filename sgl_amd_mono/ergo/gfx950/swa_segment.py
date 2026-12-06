@@ -1576,8 +1576,9 @@ def ergo_lowb_swa_segment(
 
     ``ar`` (with ``front``, TP4): the all-reduces run in the launch on ``ar_stages`` (the attention's, and with
     ``moe`` the MoE's), a dict of ``peers`` and ``epoch`` (an ``ArStages``' tensors), ``slot`` (this launch's slot in
-    its step) and ``rank``; ``tail["shared"]`` / ``tail["routed"]`` and the O output are then not written (the sums
-    live in the stages' rows).
+    its step), ``rank`` and ``sync`` (called once the launch is built, before it runs: a barrier of the ranks' host
+    processes, so no rank's launch waits on a peer that is still building its own); ``tail["shared"]`` /
+    ``tail["routed"]`` and the O output are then not written (the sums live in the stages' rows).
 
     ``qkv_depth``: the QKV weight steps (of 32) each chain wave issues before the x wait; 32 issues the whole slice
     there (128 VGPRs a lane), so no weight load follows the x wait. ``qkv_at``: where those steps are issued,
@@ -1689,6 +1690,8 @@ def ergo_lowb_swa_segment(
     launch = _build(positions.dtype == torch.int64, cache_loc.dtype == torch.int64, ahead, prof, bs, fkey,
                     tail is not None, None if moe is None else "logits" if moe.get("logits") is not None else "routes",
                     ar is not None, qkv_depth, qkv_at)
+    if ar is not None:
+        ar["sync"]()
     _run_compiled(
         launch, x.data_ptr(), wqkv.data_ptr(), st.part, st.guard, st.box, q.data_ptr(), k.data_ptr(), v.data_ptr(),
         k_cache.data_ptr(), v_cache.data_ptr(), q_weight.data_ptr(), k_weight.data_ptr(), cos_sin_cache.data_ptr(),

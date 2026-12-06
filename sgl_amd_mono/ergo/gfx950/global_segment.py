@@ -1772,6 +1772,8 @@ def ergo_lowb_global_layer(
     aargs = [0, 0, 0, 0] if ar is None else [ar["peers"].data_ptr(), ar["epoch"].data_ptr(), int(ar["slot"]),
                                              int(ar["rank"])]  # fmt: skip
     launch = _build_layer(GlobalConfig(bs, cache_loc.dtype == torch.int64, prof, pre), fkey, ar is not None, mode)
+    if ar is not None:
+        ar["sync"]()
     a = st.addr
     _run_compiled(
         launch, x.data_ptr(), wqkv.data_ptr(), a["part"], a["guard"], a["box"], q.data_ptr(), k.data_ptr(),
