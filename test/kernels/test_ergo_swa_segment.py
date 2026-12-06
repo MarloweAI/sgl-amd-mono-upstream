@@ -1,5 +1,5 @@
 """Residency of the one-launch SWA segment (``sgl_amd_mono.ergo.gfx950.swa_segment``), per row bucket (7 and 14 rows; 21 to
-35 in the wide layout): every wait
+56 in the wide layout): every wait
 points to an earlier stage that the waiting workgroup does not run itself later, and the grid (one workgroup a CU)
 fits the device at once: grid = CU count, and the compiled code object's LDS (with its VGPRs) leaves room for one
 workgroup a CU only."""
@@ -16,7 +16,7 @@ import torch
 from sgl_amd_mono.ergo.gfx950 import swa_segment as S
 
 LDS_PER_CU = 160 * 1024
-NBS = (1, 2, 3, 4, 5)  # requests the launches take (7 rows each)
+NBS = (1, 2, 3, 4, 5, 6, 7, 8)  # requests the launches take (7 rows each)
 WIDE_NBS = tuple(nb for nb in NBS if nb > 2)
 VGPRS_PER_SIMD = 512  # gfx950: unified VGPR + AGPR file a SIMD lane
 SIMDS = 4
@@ -253,7 +253,6 @@ class TestErgoLowbGlobalSegmentWindow(unittest.TestCase):
 
 _BUILD_GLOBAL_WIDE = r"""
 import sys, torch
-from sgl_amd_mono.ergo.gfx950 import layer as LY
 from sgl_amd_mono.ergo.gfx950 import global_segment as G
 nb = int(sys.argv[1])
 with_moe = sys.argv[2] == "1"  # layer L-1's MoE tail (route sum, shared down) at the start
@@ -274,11 +273,11 @@ ones = torch.ones(H, device=dev)
 tail = dict(shared=torch.randn((rows, H), device=dev), routed=torch.randn((rows, H), device=dev),
             residual=torch.randn((rows, H), device=dev), shared_norm=ones, branch_norm=ones, branch_coefficient=ones,
             residual_coefficient=ones, next_norm=ones)
-gate = (torch.randn((256, H), device=dev) * 0.02).to(torch.bfloat16)
-shared_up = (torch.randn((2048, H), device=dev) * 0.02).to(torch.bfloat16)
+# the launch's own front: the gate right after the shared-up rows, one allocation
+both = (torch.randn((2048 + 256, H), device=dev) * 0.02).to(torch.bfloat16)
 front = dict(residual=torch.empty((rows, H), device=dev), branch_norm=ones, branch_coefficient=ones,
-             residual_coefficient=ones, next_norm=ones, eps=1e-12, gate=gate, bias=torch.zeros(256, device=dev),
-             shared_up=shared_up, scale=2.83, num_local=64, packed=LY.front_pack(gate, shared_up))
+             residual_coefficient=ones, next_norm=ones, eps=1e-12, gate=both[2048:], bias=torch.zeros(256, device=dev),
+             shared_up=both[:2048], scale=2.83, num_local=64)
 moe = None
 if with_moe:
     sd = torch.zeros((H, H), dtype=torch.bfloat16, device=dev)

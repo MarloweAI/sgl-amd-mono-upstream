@@ -56,7 +56,7 @@ from sgl_amd_mono.ergo.gfx950 import sync as sy
 from sgl_amd_mono.ergo.gfx950.attn import _bf16, _i32, _rsrc, _uniform
 from sgl_amd_mono.ergo.gfx950.swa_segment import (
     AROW, CM_COHERENT, CM_DEVICE, CM_STREAM, DEPTH, GRID, GROUPS, HEAD, HEADS, HID, KV_SIZE, L_EXT, LDS_BYTES_PER_CU,
-    LOG2E, N_QKV, NKV, NQ, O_K, Q_SIZE, QKV_WAVES, SPLITS, STAGE_BUFS, THREADS, TILE, WAVES, WROW, XROW,
+    LOG2E, N_QKV, NKV, NQ, O_K, Q_SIZE, QKV_WAVES, SPLITS, THREADS, TILE, WAVES, WROW, XROW, stage_bufs,
     _bf16_pair, _f32, _fp8_quad, _groups, _logical_head, _merge, _opaque_zero, _sum_sq_dpp, _swap, _asm_i64,
     X_COPIES,
 )  # fmt: skip
@@ -201,7 +201,7 @@ def _lds_layout(nb):
     after the splits the ring holds the key halves' exchange."""
     ring = 0
     qkv = ring  # (no tile is issued before QKV's drain)
-    qkv_words = row_tiles(nb) * TILE * XROW + QKV_WAVES * STAGE_BUFS * TILE * WROW
+    qkv_words = row_tiles(nb) * TILE * XROW + QKV_WAVES * stage_bufs(nb) * TILE * WROW
     xch = ring  # the key halves' (acc, m, l) exchange, [request][row pair][34][lane]
     mg = ring + NSLOTS * SLOT_WORDS  # the merge's per-wave max, weight sums and partial rows
     o_sum = mg + 16 + WAVES * HEAD  # O's quarter sums, a wave's 256 words
@@ -323,6 +323,7 @@ def global_attn_stage(cfg, io, tag, apar, guard, wg, tid, lds, alloc=None, x_wai
     ks = HID // SPLITS
     steps = ks // 32
     nrt = row_tiles(nb)
+    sbufs = stage_bufs(nb)
     AS = aspl(nb)
     MS = mspl(nb)
     x_pieces = nrt * TILE * (ks // 8) // THREADS
@@ -572,7 +573,7 @@ def global_attn_stage(cfg, io, tag, apar, guard, wg, tid, lds, alloc=None, x_wai
         for i in range_constexpr(steps):
             if fx.const_expr(i + DEPTH < steps):
                 qring[i + DEPTH] = w_load(i + DEPTH)
-            sb = stage + ((((wave + QKV_WAVES - 1) % QKV_WAVES) * STAGE_BUFS + (i // 2) % STAGE_BUFS) * (TILE * WROW))
+            sb = stage + ((((wave + QKV_WAVES - 1) % QKV_WAVES) * sbufs + (i // 2) % sbufs) * (TILE * WROW))
             if fx.const_expr(i % 2 == 0):
                 for u in range_constexpr(2):
                     fx.ptr_store(qring[i + u], sb + ((8 * u + lane % 8) * WROW + (lane // 8) * 4))

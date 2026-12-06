@@ -123,6 +123,18 @@ def row_tiles(nb):
     return -(-nb * L_EXT // TILE)
 
 
+def stage_bufs(nb):
+    """QKV's staging buffers a chain wave: 4, or 1 at four row tiles (the x rows take the LDS; a wave's LDS ops run in
+    order, so one buffer serves a step pair after the last)."""
+    return STAGE_BUFS if row_tiles(nb) <= 3 else 1
+
+
+def o_rounds(nb):
+    """Rounds of O tiles: an O workgroup takes 3 tiles a round (waves 1-6, two K halves each), so past 5 requests
+    (fewer than 171 O workgroups) a second round's weights load once the first round's chains are done."""
+    return -(-O_TILES // (3 * (GRID - len(head_ctas(nb)))))
+
+
 def row_lines(line, n):
     """Box specs of n words (a word a row) from line ``line`` on, 16 a line."""
     return [(line + i, 0, min(sy.BOX_WORDS, n - sy.BOX_WORDS * i)) for i in range(-(-n // sy.BOX_WORDS))]
@@ -459,7 +471,7 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
     x_pieces = x_total // THREADS
     # O's attention rows (a 16-row tile each) and its K halves' slots; QKV's x rows and weight staging
     lds_words = max(LDS_WORDS, min(nrt, O_GROUP) * TILE * AROW + 3 * nrt * 256,
-                    nrt * TILE * XROW + QKV_WAVES * STAGE_BUFS * TILE * WROW)
+                    nrt * TILE * XROW + QKV_WAVES * stage_bufs(nb) * TILE * WROW)
     if ar:
         assert front is not None, "the attention all-reduce's rows feed the block norm"
         from sgl_amd_mono.ergo.gfx950 import ar_stages as ars
@@ -483,7 +495,8 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
     heads = head_ctas(nb)
     check_plan(nb, front is not None)
     n_o = GRID - len(heads)  # the O workgroups
-    assert 3 * n_o >= O_TILES
+    n_or = o_rounds(nb)
+    sbufs = stage_bufs(nb)
     fcfg = None if front is None else _front_cfg(front, nb)
     assert nb <= 2 or front is None or _lowb_front(front), "the wide layout runs lowb's front"
     per_split, cps, levels = (0, 1, 0) if front is None else front_items(front, nb)
@@ -784,7 +797,7 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
                     if fx.const_expr(i + qkv_depth < steps):
                         ring[i + qkv_depth] = w_load(i + qkv_depth)
                     # a step pair's 16 rows x 64 K through LDS into the MFMA layout (whole 128 B lines a row)
-                    sb = stage + ((((wave + QKV_WAVES - 1) % QKV_WAVES) * STAGE_BUFS + (i // 2) % STAGE_BUFS) * (TILE * WROW))
+                    sb = stage + ((((wave + QKV_WAVES - 1) % QKV_WAVES) * sbufs + (i // 2) % sbufs) * (TILE * WROW))
                     if fx.const_expr(i % 2 == 0):
                         for u in range_constexpr(2):
                             fx.ptr_store(ring[i + u], sb + ((8 * u + lane % 8) * WROW + (lane // 8) * 4))
@@ -875,13 +888,23 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
         rank = wg - below  # among the O workgroups
         o_i = (wave - 1) // 2  # this wave's O tile slot and K half
         o_half = (wave - 1) % 2
-        o_tile = rank + o_i * n_o
-        o_wave = (is_cons == _i32(0)) & (wave >= _i32(1)) & (wave <= _i32(6)) & (o_tile < O_TILES)
-        r_wo = _rsrc(wo, HID * O_K * 2)
-        wo_off = (o_tile * TILE + r16) * (O_K // 2) + o_half * (O_HALF // 2) + grp * 4
 
-        def o_load(i):
-            return fx.Vector(bo.buffer_load(r_wo, wo_off + i * 16, vec_width=4, dtype=T.i32, mask=o_wave,
+        def o_tile_of(r):
+            """This wave's O tile in round r (tile slots 3 r .. 3 r + 2 of the workgroup)."""
+            return rank + (o_i + 3 * r) * n_o if r else rank + o_i * n_o
+
+        def o_wave_of(r):
+            return (is_cons == _i32(0)) & (wave >= _i32(1)) & (wave <= _i32(6)) & (o_tile_of(r) < O_TILES)
+
+        o_tile = o_tile_of(0)
+        o_wave = o_wave_of(0)
+        r_wo = _rsrc(wo, HID * O_K * 2)
+
+        def o_load(i, r=0):
+            ot = o_tile if r == 0 else o_tile_of(r)
+            wo_off = (ot * TILE + r16) * (O_K // 2) + o_half * (O_HALF // 2) + grp * 4
+            return fx.Vector(bo.buffer_load(r_wo, wo_off + i * 16, vec_width=4, dtype=T.i32,
+                                            mask=o_wave if r == 0 else o_wave_of(r),
                                             cache_modifier=CM_STREAM))  # fmt: skip
 
         ov = [None] * (O_HALF // 32)
@@ -1378,43 +1401,51 @@ def _build(pos64: bool, loc64: bool, ahead: bool, prof: str, nb: int, front=None
                                   0, 0, 0]))  # fmt: skip
                 return acc
 
-            for g0 in range_constexpr(0, nrt, og):
-                g1 = min(nrt, g0 + og)
-                # (a group's rows overwrite the previous group's only after every chain read them: the slot barrier
-                # below)
-                for j in range_constexpr((g1 - g0) * TILE * (O_K // 8) // THREADS):
-                    p = tid + j * THREADS
-                    lrow = p // (O_K // 8)
-                    row = g0 * TILE + lrow
-                    q16 = p % (O_K // 8)
-                    d = fx.Vector(bo.buffer_load(r_att, row * (O_K // 2) + q16 * 4, vec_width=4, dtype=T.i32,
-                                                 mask=row < rows, cache_modifier=CM_DEVICE))  # fmt: skip
-                    fx.ptr_store(d, buf + (lrow * AROW + q16 * 4))
-                gpu.barrier()
+            for orr in range_constexpr(n_or):
+                ot, ow = (o_tile, o_wave) if orr == 0 else (o_tile_of(orr), o_wave_of(orr))
+                if fx.const_expr(orr > 0):
+                    # the next round's weights once the last round's chains are done (a compiler memory barrier: the
+                    # loads may not rise above it, so the two rounds' weights are never live at once)
+                    llvm.InlineAsmOp(None, [], "", "~{memory}", has_side_effects=True)
+                    for i in range_constexpr(O_HALF // 32):
+                        ovl[i] = o_load(i, orr)
+                for g0 in range_constexpr(0, nrt, og):
+                    g1 = min(nrt, g0 + og)
+                    # (a group's rows overwrite the previous group's only after every chain read them: the slot barrier
+                    # below)
+                    for j in range_constexpr((g1 - g0) * TILE * (O_K // 8) // THREADS):
+                        p = tid + j * THREADS
+                        lrow = p // (O_K // 8)
+                        row = g0 * TILE + lrow
+                        q16 = p % (O_K // 8)
+                        d = fx.Vector(bo.buffer_load(r_att, row * (O_K // 2) + q16 * 4, vec_width=4, dtype=T.i32,
+                                                     mask=row < rows, cache_modifier=CM_DEVICE))  # fmt: skip
+                        fx.ptr_store(d, buf + (lrow * AROW + q16 * 4))
+                    gpu.barrier()
 
-                # the tile's two K halves run at once on their two waves (each row tile in turn); the second adds the
-                # first's sum (fp32)
-                acc_h = [fx.full(4, 0.0, fx.Float32) for _ in range(g1 - g0)]
-                if o_wave:
-                    for rt in range_constexpr(g0, g1):
-                        acc_h[rt - g0] = chain(fx.full(4, 0.0, fx.Float32), o_half, rt)
-                if o_wave & (o_half == _i32(0)):
-                    for rt in range_constexpr(g0, g1):
-                        fx.ptr_store(acc_h[rt - g0].bitcast(fx.Int32), slot(rt) + lane * 4)
-                gpu.barrier()
-                if fx.const_expr(g0 == 0):
-                    aux_stamp(2, 1)
-                if o_wave & (o_half == _i32(1)):
-                    for rt in range_constexpr(g0, g1):
-                        acc0 = fx.Vector(fx.ptr_load(slot(rt) + lane * 4, result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)
-                        acc1 = [_f32(acc0[c]) + _f32(acc_h[rt - g0][c]) for c in range(4)]
-                        packed = fx.Vector.from_elements(acc1, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-                        orow = rt * TILE + r16
-                        if fx.const_expr(front is not None):
-                            LY.attn_publish(lc, orow, o_tile * TILE + grp * 4, fx.Int32(packed[0]), fx.Int32(packed[1]))
-                        else:
-                            bo.buffer_store(packed, _rsrc(o_out, rows * HID * 2), (orow * HID + o_tile * TILE + grp * 4) // 2,
-                                            mask=orow < rows)  # fmt: skip
+                    # the tile's two K halves run at once on their two waves (each row tile in turn); the second adds the
+                    # first's sum (fp32)
+                    acc_h = [fx.full(4, 0.0, fx.Float32) for _ in range(g1 - g0)]
+                    if ow:
+                        for rt in range_constexpr(g0, g1):
+                            acc_h[rt - g0] = chain(fx.full(4, 0.0, fx.Float32), o_half, rt)
+                    if ow & (o_half == _i32(0)):
+                        for rt in range_constexpr(g0, g1):
+                            fx.ptr_store(acc_h[rt - g0].bitcast(fx.Int32), slot(rt) + lane * 4)
+                    gpu.barrier()
+                    if fx.const_expr(g0 == 0):
+                        aux_stamp(2, 1)
+                    if ow & (o_half == _i32(1)):
+                        for rt in range_constexpr(g0, g1):
+                            acc0 = fx.Vector(fx.ptr_load(slot(rt) + lane * 4, result_type=fx.Vector.make_type(4, fx.Int32))).bitcast(fx.Float32)
+                            acc1 = [_f32(acc0[c]) + _f32(acc_h[rt - g0][c]) for c in range(4)]
+                            packed = fx.Vector.from_elements(acc1, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
+                            orow = rt * TILE + r16
+                            if fx.const_expr(front is not None):
+                                LY.attn_publish(lc, orow, ot * TILE + grp * 4, fx.Int32(packed[0]), fx.Int32(packed[1]))
+                            else:
+                                bo.buffer_store(packed, _rsrc(o_out, rows * HID * 2), (orow * HID + ot * TILE + grp * 4) // 2,
+                                                mask=orow < rows)  # fmt: skip
             stamp("stage_end", S_O)
             if fx.const_expr(lowb_front):
                 # O's columns out first (its release drains every load in flight), then this workgroup's front unit
