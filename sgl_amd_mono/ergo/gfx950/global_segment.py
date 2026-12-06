@@ -61,8 +61,8 @@ from sgl_amd_mono.ergo.gfx950.swa_segment import (
     X_COPIES,
 )  # fmt: skip
 
-MAX_BS = 4
-RT = 32  # rows of the QKV partials (two 16-row tiles)
+MAX_BS = 8
+RT = 64  # rows of the QKV partials (up to four 16-row tiles)
 NG = NKV  # K/V heads: head groups of 8 q heads
 GQ = NQ // NG  # q heads a group
 ASPLITS = 128  # splits a (request, K/V head): one a workgroup of the head
@@ -97,7 +97,7 @@ def head_cta(j):
 
 
 def wide(nb):
-    """2-4 requests: a split workgroup folds one request's split ((request, K/V head, split) items)."""
+    """2-8 requests: a split workgroup folds one request's split ((request, K/V head, split) items)."""
     return nb > 1
 
 
@@ -179,7 +179,7 @@ def check_plan(nb):
         assert ps in dict(STAGES)[cs] and order.index(ps) < order.index(cs), (c, cs, p, ps)
         assert runs[c].index(ps) < runs[c].index(cs) if ps in runs[c] else True, (c, cs, p, ps)
     assert len({head_cta(j) for j in range(HEADS)}) == HEADS and 1 <= nb <= MAX_BS
-    assert NG * aspl(nb) * (nb if wide(nb) else 1) <= GRID and nb * L_EXT * NQ <= THREADS
+    assert NG * aspl(nb) * (nb if wide(nb) else 1) <= GRID
     return edges
 
 
@@ -205,7 +205,8 @@ def _lds_layout(nb):
     xch = ring  # the key halves' (acc, m, l) exchange, [request][row pair][34][lane]
     mg = ring + NSLOTS * SLOT_WORDS  # the merge's per-wave max, weight sums and partial rows
     o_sum = mg + 16 + WAVES * HEAD  # O's quarter sums, a wave's 256 words
-    assert xch + 4 * 34 * 64 <= mg and qkv + qkv_words <= mg
+    # the QKV staging may run into the merge's and O's sums (both used after the splits), never into the cache rows
+    assert xch + 4 * 34 * 64 <= mg
     idx = max(o_sum + WAVES * 256, qkv + qkv_words)
     end = idx + RSLOTS * BLOCK_N
     words = max(end + 64, LDS_BYTES_PER_CU // 8 + 1024)
@@ -954,9 +955,11 @@ def global_attn_stage(cfg, io, tag, apar, guard, wg, tid, lds, alloc=None, x_wai
     dual = merge_dual(nb)
     hm = wave // 4 if dual else _i32(0)  # the task's wave half (with ``dual``)
     mwaves = WAVES // 2 if dual else WAVES  # waves a task
-    for mpass in range_constexpr(1 if dual else -(-nb * MROWS // GRID)):
+    per_pass = 2 * GRID if dual else GRID  # merge tasks a pass
+    for mpass in range_constexpr(-(-nb * MROWS // per_pass)):
         # merge task wg (+ 256): (request, head, row); with ``dual`` waves 0-3 take task wg, waves 4-7 task wg + 256
-        task0 = wg + mpass * GRID
+        # (a pass later: + 512)
+        task0 = wg + mpass * per_pass
         if task0 < _i32(nb * MROWS):
             task = task0 + hm * GRID
             mw = (task < _i32(nb * MROWS)) if dual else wave >= _i32(0)
@@ -1141,19 +1144,24 @@ def global_attn_stage(cfg, io, tag, apar, guard, wg, tid, lds, alloc=None, x_wai
     # memory as the B operand. Waves 0-3 first poll one word of each (row, head) slot, then every wave loads its
     # pieces (again while any is still the sentinel).
     nseg = nb * L_EXT * NQ
+    npoll = -(-nseg // THREADS)  # slots a thread polls
     a_base = (par * MAX_BS * L_EXT * Q_SIZE) // 2
     stamp("wait_begin", S_O, S_CMB)
 
     def s_load():
         z = _opaque_zero()
         return fx.Vector.from_elements([_i32(bo.buffer_load(
-            r_att, a_base + (tid // NQ) * (Q_SIZE // 2) + (tid % NQ) * (HEAD // 2) + z, vec_width=1, dtype=T.i32,
-            mask=tid < nseg, cache_modifier=CM_DEVICE))], fx.Int32)  # fmt: skip
+            r_att, a_base + ((tid + u * THREADS) // NQ) * (Q_SIZE // 2) + ((tid + u * THREADS) % NQ) * (HEAD // 2) + z,
+            vec_width=1, dtype=T.i32, mask=tid + u * THREADS < nseg, cache_modifier=CM_DEVICE)) for u in range(npoll)],
+            fx.Int32)  # fmt: skip
 
     def s_miss(v):
-        return (tid < nseg) & (fx.Int32(v[0]) == _i32(SENT))
+        miss = (tid < nseg) & (fx.Int32(v[0]) == _i32(SENT))
+        for u in range_constexpr(1, npoll):
+            miss = miss | ((tid + u * THREADS < nseg) & (fx.Int32(v[u]) == _i32(SENT)))
+        return miss
 
-    if wave < _i32(-(-nseg // 64)):
+    if wave < _i32(-(-min(nseg, THREADS) // 64)):
         poll(s_load, s_miss, W_O)
     lds_barrier()
 
@@ -1422,9 +1430,9 @@ def global_attention(c, wg, tid, lds):
 
 # ================= the global layer launch (ergo_lowb_layer's span with the global attention) =================
 # the layer stages' box (the shared stages' lines; the attention stage keeps its own): MoE words (a word a
-# workgroup), the out-norm's rows (up to 28: 2 lines), O words (a word a workgroup), the block norm's rows (2 lines)
-LL_M, LL_XR, LL_O, LL_N = 0, 16, 18, 34
-LLINES = 36
+# workgroup), the out-norm's rows (up to 56: 4 lines), O words (a word a workgroup), the block norm's rows (4 lines)
+LL_M, LL_XR, LL_O, LL_N = 0, 16, 20, 36
+LLINES = 40
 W_M, W_XR, W_N_O, W_F_N = 7, 8, 9, 10
 S_E, S_RS, S_T, S_N, S_F, S_F0, S_F1, S_ROUTE, S_SEL = 6, 7, 8, 9, 10, 11, 12, 13, 14
 
@@ -1733,7 +1741,7 @@ def ergo_lowb_global_layer(
         from sgl_amd_mono.ergo.gfx950 import layer as LY
 
         if "xch" not in st.front_bufs:
-            st.front_bufs["xch"] = torch.zeros((GRID // 2 * 2 * 2 * 64 * 8,), dtype=torch.int32, device=dev)
+            st.front_bufs["xch"] = torch.zeros((LY.xch_bytes(MAX_BS) // 4,), dtype=torch.int32, device=dev)
             # the tagged routing buffer (zeroed once: the tags only grow); the logits are its even words
             st.front_bufs["routes"] = torch.zeros((LY.route_words(MAX_BS * L_EXT),), dtype=torch.float32, device=dev)
         xch = st.front_bufs["xch"].data_ptr()

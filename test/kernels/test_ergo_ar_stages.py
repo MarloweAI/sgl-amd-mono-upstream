@@ -2,7 +2,7 @@
 GPUs: a test launch whose CTAs publish column slices of a partial (a stand-in
 producer epilogue), run the reduce and copy the summed rows out (a stand-in
 consumer). Every rank's rows equal the rank-order fp32 sum of the four partials
-(attention: rounded once to bf16) bit for bit, at 7 and 14 rows, eagerly and
+(attention: rounded once to bf16) bit for bit, at 7 to 56 rows, eagerly and
 replayed from a graph, with the partials changed between launches."""
 
 import os
@@ -193,7 +193,7 @@ def _worker(rank, port, out_dir):
     stamps = torch.zeros(CTAS * STAMPS, dtype=torch.int64, device=device)
     errors = []
     for kind in ("attn", "moe"):
-        for rows in (7, 14):
+        for rows in (7, 14, 28, 35, 56):
             case = Case(kind, rows, device)
             launch = build(kind, rows, rank, stamped=False)
             seed = 0

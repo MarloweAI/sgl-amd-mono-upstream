@@ -724,7 +724,7 @@ def _front_lowb_run(lc, cfg, steps, wts, tid, lds, logits, sh_out, xch, bias, id
     wide = nrt > 1
     r_lg = _S._rsrc(logits, route_words(lc.nb * _S.L_EXT) * 4 if wide else lc.rows * cfg.num_experts * 4)
     r_so = _S._rsrc(sh_out, lc.rows * (cfg.sh_n * 2))
-    r_xc = _S._rsrc(xch, _S.GRID // 2 * 2 * 2 * 64 * 8 * 4)
+    r_xc = _S._rsrc(xch, xch_bytes(lc.nb))
     lane, wave = lc.lane, lc.wave
     r16, grp = lane % 16, lane // 16
     u0 = lc.wg if ksp == 1 else (lc.wg // _S._i32(ksp)) * ksp
@@ -828,6 +828,12 @@ def _front_lowb_run(lc, cfg, steps, wts, tid, lds, logits, sh_out, xch, bias, id
             _sort_tab(rc, wide_tab(rows, rc.num_local), tid, tid == tid, lds, ids_out, w_out, sids, eids, npost,
                       routes=False)  # fmt: skip
             stamp("stage_end", lc.ids.S_SORT)
+
+
+def xch_bytes(nb):
+    """Bytes of the K-split pairs' tagged half sums (the front's ``sh_part`` buffer in the wide layout): 8 words a
+    thread of wave 0, a (unit, row tile) each."""
+    return _S.GRID * _S.row_tiles(nb) * 64 * 8 * 4
 
 
 def route_words(rows):
@@ -948,9 +954,9 @@ SD_STEPS = SD_K // 32  # its MFMA steps
 
 
 class TailIssued(NamedTuple):
-    """The tail's loads, issued: the token's local ids and weights, this wave's slot's sums of squares
-    (4 pairs), this thread's route columns (8 slots) and norm scales (8 pairs), the shared-up rows
-    ([row tile][step]) and the down weights ([column tile][step])."""
+    """The tail's loads, issued: a route-sum pass each (``rs_passes``) the token's local ids and weights, this wave's
+    slot's sums of squares (4 pairs), this thread's route columns (8 slots) and norm scales (8 pairs); the shared-up
+    rows ([row tile][step]) and the down weights ([column tile][step])."""
 
     ids: list
     wts: list
@@ -961,6 +967,19 @@ class TailIssued(NamedTuple):
     w: list
 
 
+def rs_passes(nb):
+    """Route-sum passes: workgroup w takes (token, 1024-column chunk) task w + 256 p in pass p (8 tasks a token)."""
+    return -(-nb * _S.L_EXT * 8 // _S.GRID)
+
+
+def _rs_token(lc, p):
+    """(token, whether it is a row, the token clamped to a row) of this workgroup's route-sum task in pass ``p``."""
+    rows = lc.nb * _S.L_EXT
+    tok = lc.wg // _S._i32(8) + p * (_S.GRID // 8)
+    on = tok < _S._i32(rows)
+    return tok, on, on.select(tok, _S._i32(0))
+
+
 def wide_tail_issue(lc, wt, sh_ld):
     """Every load of the tail, in the order the stages consume them (see above). The scales' rows are the ids': their
     loads wait for the ids (the first loads back) between the two halves of the down weights."""
@@ -968,20 +987,22 @@ def wide_tail_issue(lc, wt, sh_ld):
     nrt = _S.row_tiles(lc.nb)
     lane, wave, tid = lc.lane, lc.wave, lc.tid
     r16, grp = lane % 16, lane // 16
-    tok, ch = lc.wg // _S._i32(8), lc.wg % _S._i32(8)
-    on = tok < _S._i32(rows)
-    tk = on.select(tok, _S._i32(0))
+    ch = lc.wg % _S._i32(8)
     r_ids = _S._rsrc(wt.ids, rows * 8 * 4)
     r_w = _S._rsrc(wt.wts, rows * 8 * 4)
-    idv = [fx.Vector(bo.buffer_load(r_ids, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)]
-    wtv = [fx.Vector(bo.buffer_load(r_w, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)]
     r_sq = _S._rsrc(wt.sumsq, rows * 8 * (_S.HID // 16) * 4)
-    sq = [fx.Vector(bo.buffer_load(r_sq, (tk * 8 + wave) * (_S.HID // 16) + 2 * (64 * w + lane), vec_width=2,
-                                   dtype=T.f32, mask=on)) for w in range(4)]  # fmt: skip
     col = ch * 1024 + 2 * tid
     r_rt = _S._rsrc(wt.routes, rows * 8 * _S.HID * 2)
-    x = [_S._i32(bo.buffer_load(r_rt, ((tk * 8 + k) * _S.HID + col) // 2, vec_width=1, dtype=T.i32, mask=on))
-         for k in range(8)]  # fmt: skip
+    idvs, wtvs, sqs, xs, ons = [], [], [], [], []
+    for p in range(rs_passes(lc.nb)):
+        _, on, tk = _rs_token(lc, p)
+        ons.append(on)
+        idvs.append([fx.Vector(bo.buffer_load(r_ids, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)])
+        wtvs.append([fx.Vector(bo.buffer_load(r_w, tk * 8 + 4 * h, vec_width=4, dtype=T.i32)) for h in range(2)])
+        sqs.append([fx.Vector(bo.buffer_load(r_sq, (tk * 8 + wave) * (_S.HID // 16) + 2 * (64 * w + lane), vec_width=2,
+                                             dtype=T.f32, mask=on)) for w in range(4)])  # fmt: skip
+        xs.append([_S._i32(bo.buffer_load(r_rt, ((tk * 8 + k) * _S.HID + col) // 2, vec_width=1, dtype=T.i32,
+                                          mask=on)) for k in range(8)])  # fmt: skip
     r_mid = _S._rsrc(wt.sh_mid, rows * SH_INTER * 2)
     k0 = wave * SD_K
     mid = [[fx.Vector(bo.buffer_load(r_mid, ((rt * 16 + r16) * SH_INTER + k0 + 32 * i + 8 * grp) // 2, vec_width=4,
@@ -998,30 +1019,45 @@ def wide_tail_issue(lc, wt, sh_ld):
         return out
 
     w0 = w_tile(0)
-    ids = [_S._i32(idv[k // 4][k % 4]) for k in range(8)]
     r_ns = _S._rsrc(wt.nscale, em.NUM_LOCAL * _S.HID * 4)
-    sc = []
-    for k in range(8):
-        ok = on & (ids[k] >= _S._i32(0)) & (ids[k] < _S._i32(em.NUM_LOCAL))
-        sc.append(fx.Vector(bo.buffer_load(r_ns, ok.select(ids[k], _S._i32(0)) * _S.HID + col, vec_width=2,
-                                           dtype=T.f32, mask=ok)))  # fmt: skip
+    idss, scs = [], []
+    for p in range(rs_passes(lc.nb)):
+        ids = [_S._i32(idvs[p][k // 4][k % 4]) for k in range(8)]
+        sc = []
+        for k in range(8):
+            ok = ons[p] & (ids[k] >= _S._i32(0)) & (ids[k] < _S._i32(em.NUM_LOCAL))
+            sc.append(fx.Vector(bo.buffer_load(r_ns, ok.select(ids[k], _S._i32(0)) * _S.HID + col, vec_width=2,
+                                               dtype=T.f32, mask=ok)))  # fmt: skip
+        idss.append(ids)
+        scs.append(sc)
     w1 = w_tile(1)
-    return TailIssued(ids, [_S._i32(wtv[k // 4][k % 4]) for k in range(8)], sq, x, sc, mid, [w0, w1])
+    return TailIssued(idss, [[_S._i32(wtv[k // 4][k % 4]) for k in range(8)] for wtv in wtvs], sqs, xs, scs, mid,
+                      [w0, w1])
+
+
+def _wide_route_sum(lc, ti, tid, lds, eps, ar_ctx):
+    """The route sum: workgroup (token, chunk) in passes (``rs_passes``), bitwise to
+    ``_expert_rmsnorm_route_sum_kernel``; into ``lc.t_rt``, or with the AR stages into their cells (a bf16 pair a
+    thread: the sum is bf16-valued)."""
+    for p in range(rs_passes(lc.nb)):
+        if p > 0:
+            gpu.barrier()  # every wave read the last pass's rstds
+        _wide_route_sum_task(lc, p, ti.ids[p], ti.wts[p], ti.sq[p], ti.x[p], ti.sc[p], tid, lds, eps, ar_ctx)
 
 
 @flyc.jit
-def _wide_route_sum(lc, ti, tid, lds, eps, ar_ctx):
-    """The route sum: workgroup (token, chunk), bitwise to ``_expert_rmsnorm_route_sum_kernel``; into ``lc.t_rt``, or
-    with the AR stages into their cells (a bf16 pair a thread: the sum is bf16-valued)."""
+def _wide_route_sum_task(lc, p, t_ids, t_wts, t_sq, t_x, t_sc, tid, lds, eps, ar_ctx):
+    """One pass of ``_wide_route_sum``: this workgroup's (token, chunk) task of pass ``p``."""
     rows = lc.nb * _S.L_EXT
     lane, wave = lc.lane, lc.wave
-    tok, ch = lc.wg // _S._i32(8), lc.wg % _S._i32(8)
+    tok, _, _ = _rs_token(lc, p)
+    ch = lc.wg % _S._i32(8)
     if tok < _S._i32(rows):
         # wave k: slot k's rstd from its 512 sums of squares in Triton's order (thread t of 256 holds 2 t, 2 t + 1:
         # here lane l holds the 4 warps' pairs)
         wv = []
         for w in range_constexpr(4):
-            v = fx.Float32(ti.sq[w][0]) + fx.Float32(ti.sq[w][1])
+            v = fx.Float32(t_sq[w][0]) + fx.Float32(t_sq[w][1])
             for off in RS_TREE:
                 v = v + ops.xshfl(v, off) if off < 16 else ops.xred(v, off, lambda a_, b_: a_ + b_)
             wv.append(v)
@@ -1031,12 +1067,12 @@ def _wide_route_sum(lc, ti, tid, lds, eps, ar_ctx):
         # thread t: columns 1024 ch + 2 t, + 1, every slot in order
         acc = [fx.Float32(0.0), fx.Float32(0.0)]
         for k in range_constexpr(8):
-            ok = (ti.ids[k] >= _S._i32(0)) & (ti.ids[k] < _S._i32(em.NUM_LOCAL))
-            xr = fx.Vector.from_elements([ti.x[k]], fx.Int32).bitcast(fx.BFloat16)
+            ok = (t_ids[k] >= _S._i32(0)) & (t_ids[k] < _S._i32(em.NUM_LOCAL))
+            xr = fx.Vector.from_elements([t_x[k]], fx.Int32).bitcast(fx.BFloat16)
             rs = lds[_S._i32(k)].bitcast(fx.Float32)
-            wk = ti.wts[k].bitcast(fx.Float32)
+            wk = t_wts[k].bitcast(fx.Float32)
             for e in range_constexpr(2):
-                nrm = ok.select((fx.Float32(xr[e]) * rs) * fx.Float32(ti.sc[k][e]), fx.Float32(0.0))
+                nrm = ok.select((fx.Float32(xr[e]) * rs) * fx.Float32(t_sc[k][e]), fx.Float32(0.0))
                 nrm = fx.Float32(nrm.to(fx.BFloat16))
                 acc[e] = acc[e] + nrm * wk  # a multiply, then an add (no fma)
         pair = fx.Vector.from_elements([fx.Float32(a_) for a_ in acc], fx.Float32).to(fx.BFloat16)
@@ -1261,8 +1297,9 @@ def _sort_tab(rc, tab, tid, dump, buf, d_ids, d_wts, d_sids, d_eids, d_np, route
     cum = gmask + groups * mask_words
     cnt = cum + groups * mask_words
     pre = cnt + groups + 3
-    if tid < _S._i32(groups * mask_words):
-        buf[gmask + tid] = _S._i32(0)
+    for j in range_constexpr(-(-(groups * mask_words) // _S.THREADS)):
+        if tid + j * _S.THREADS < _S._i32(groups * mask_words):
+            buf[gmask + tid + j * _S.THREADS] = _S._i32(0)
     for j in range_constexpr(-(-cap // _S.THREADS)):
         p = tid + j * _S.THREADS
         if p < _S._i32(cap):

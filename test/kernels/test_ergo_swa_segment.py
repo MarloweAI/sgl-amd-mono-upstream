@@ -1,5 +1,5 @@
-"""Residency of the one-launch SWA segment (``sgl_amd_mono.ergo.gfx950.swa_segment``), per row bucket (7 and 14 rows; 21 and 28 in the
-wide layout): every wait
+"""Residency of the one-launch SWA segment (``sgl_amd_mono.ergo.gfx950.swa_segment``), per row bucket (7 and 14 rows; 21 to
+35 in the wide layout): every wait
 points to an earlier stage that the waiting workgroup does not run itself later, and the grid (one workgroup a CU)
 fits the device at once: grid = CU count, and the compiled code object's LDS (with its VGPRs) leaves room for one
 workgroup a CU only."""
@@ -16,6 +16,8 @@ import torch
 from sgl_amd_mono.ergo.gfx950 import swa_segment as S
 
 LDS_PER_CU = 160 * 1024
+NBS = (1, 2, 3, 4, 5)  # requests the launches take (7 rows each)
+WIDE_NBS = tuple(nb for nb in NBS if nb > 2)
 VGPRS_PER_SIMD = 512  # gfx950: unified VGPR + AGPR file a SIMD lane
 SIMDS = 4
 
@@ -86,13 +88,14 @@ def _code_object_resources(nb, front, moe=False):
         assert isa is not None, "no final ISA dumped"
     lds = int(re.search(r"\.amdhsa_group_segment_fixed_size\s+(\d+)", isa).group(1))
     vgpr = int(re.search(r"\.amdhsa_next_free_vgpr\s+(\d+)", isa).group(1))
-    return lds, vgpr
+    scratch = int(re.search(r"\.amdhsa_private_segment_fixed_size\s+(\d+)", isa).group(1))
+    return lds, vgpr, scratch
 
 
 class TestErgoLowbSwaSegmentResidency(unittest.TestCase):
     def test_wait_edges_point_back(self):
         order = {S.S_QKV: 0, S.S_KV: 1, S.S_ATT: 2, S.S_O: 3, S.S_N: 4, S.S_F: 5}
-        for nb, front in ((1, False), (2, False), (1, True), (2, True), (3, False), (4, False), (3, True), (4, True)):
+        for nb, front in [(nb, front) for front in (False, True) for nb in NBS]:
             edges = S.check_plan(nb, front)
             self.assertTrue(edges)
             heads = {c for c, _, _ in S.head_ctas(nb)}
@@ -114,9 +117,9 @@ class TestErgoLowbSwaSegmentResidency(unittest.TestCase):
         from sglang.kernels.ops.moe import ergo_decode_front_gfx950 as fr
 
         fronts = (False, True) if hasattr(fr, "front_weights") else (False,)  # the front's stage hooks, where present
-        builds = [(nb, f, False) for f in fronts for nb in (1, 2, 3, 4)] + [(nb, True, True) for nb in (3, 4)]
+        builds = [(nb, f, False) for f in fronts for nb in NBS] + [(nb, True, True) for nb in WIDE_NBS]
         for nb, front, moe in builds:
-            lds, vgpr = _code_object_resources(nb, front, moe)
+            lds, vgpr, scratch = _code_object_resources(nb, front, moe)
             waves_a_simd = S.WAVES // SIMDS
             # one workgroup fits a CU (LDS, and VGPRs for its two waves a SIMD) ...
             self.assertLessEqual(lds, LDS_PER_CU, (nb, front))
@@ -124,7 +127,7 @@ class TestErgoLowbSwaSegmentResidency(unittest.TestCase):
             # ... and a second does not (by LDS), so the grid of one a CU is the device's resident capacity
             self.assertGreater(2 * lds, LDS_PER_CU, (nb, front))
             print(f"rows {7 * nb}{' + front' if front else ''}{' + MoE tail' if moe else ''}: LDS {lds} B, VGPR {vgpr}, "
-                  f"grid {S.GRID} = {cus} CUs x 1")
+                  f"scratch {scratch} B, grid {S.GRID} = {cus} CUs x 1")
 
 
 if __name__ == "__main__":
@@ -159,7 +162,7 @@ class TestErgoLowbGlobalSegmentResidency(unittest.TestCase):
         from sgl_amd_mono.ergo.gfx950 import global_segment as G
 
         order = {G.S_QKV: 0, G.S_HEAD: 1, G.S_S1: 2, G.S_CMB: 3, G.S_O: 4}
-        for nb in (1, 2, 3, 4):
+        for nb in NBS:
             edges = G.check_plan(nb)
             for c, sc, p, sp in edges:
                 self.assertLess(order[sp], order[sc], (nb, c, p))
@@ -171,7 +174,7 @@ class TestErgoLowbGlobalSegmentResidency(unittest.TestCase):
 
         cus = torch.cuda.get_device_properties(0).multi_processor_count
         self.assertEqual(G.GRID, cus)
-        for nb in (1, 2, 3, 4):
+        for nb in NBS:
             with tempfile.TemporaryDirectory() as d:
                 env = dict(os.environ, FLYDSL_DUMP_IR="1", FLYDSL_DUMP_DIR=d)
                 subprocess.run([sys.executable, "-c", _BUILD_GLOBAL, str(nb)], env=env, check=True, capture_output=True)
@@ -300,7 +303,7 @@ class TestErgoLowbGlobalWideLaunchResidency(unittest.TestCase):
     def test_grid_resident_one_workgroup_a_cu(self):
         from sgl_amd_mono.ergo.gfx950 import global_segment as G
 
-        for nb, moe in ((3, False), (4, False), (3, True), (4, True)):
+        for nb, moe in [(nb, moe) for moe in (False, True) for nb in WIDE_NBS]:
             G.check_plan(nb)
             with tempfile.TemporaryDirectory() as d:
                 env = dict(os.environ, FLYDSL_DUMP_IR="1", FLYDSL_DUMP_DIR=d)
