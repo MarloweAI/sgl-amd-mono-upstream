@@ -3,7 +3,9 @@ GPUs: a test launch whose CTAs publish column slices of a partial (a stand-in
 producer epilogue), run the reduce and copy the summed rows out (a stand-in
 consumer). Every rank's rows equal the rank-order fp32 sum of the four partials
 (attention: rounded once to bf16) bit for bit, at 7 to 56 rows, eagerly and
-replayed from a graph, with the partials changed between launches."""
+replayed from a graph, with the partials changed between launches. The MoE
+all-reduce gathers the normed branch (its consumer's norm runs in the gather), so it
+is checked in the layer launches, not here."""
 
 import os
 import socket
@@ -39,7 +41,7 @@ def build(kind: str, rows: int, rank: int, stamped: bool):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels import buffer_ops as bo
-    from flydsl.expr import const_expr
+    from flydsl.expr import const_expr, range_constexpr
     from flydsl.expr.typing import Int64
     from flydsl.expr.typing import T as IR
 
@@ -90,7 +92,8 @@ def build(kind: str, rows: int, rank: int, stamped: bool):
             st.moe_reduce(ctx)
         st._stamp(ctx, 2)
         if const_expr(attn):
-            summed = st.attn_wait_rows(ctx)
+            for r_ in range_constexpr(rows):
+                summed = st.attn_wait_rows(ctx, r_)
         else:
             shared, routed = st.moe_wait_rows(ctx)
         st._stamp(ctx, 3)
@@ -192,7 +195,7 @@ def _worker(rank, port, out_dir):
     stages = ArStages(dist.group.WORLD, rank, device)
     stamps = torch.zeros(CTAS * STAMPS, dtype=torch.int64, device=device)
     errors = []
-    for kind in ("attn", "moe"):
+    for kind in ("attn",):
         for rows in (7, 14, 28, 35, 56):
             case = Case(kind, rows, device)
             launch = build(kind, rows, rank, stamped=False)
