@@ -39,14 +39,12 @@ import torch
 import triton
 import triton.language as tl
 
-# SGLang's DSpark fused sampling accept (no equivalent in this package): the chunking this launch matches
-from sglang.kernels.ops.speculative.dspark import fused_sampling_accept as ref
-
-CHUNK = ref._CHUNK
-BLOCK = ref._BLOCK
-FANOUT = ref._FANOUT
-PASSES = ref._PASSES
-ONE_KEY = ref._ONE_KEY
+# These must match SGLang's fused_sampling_accept chunking (_CHUNK, _BLOCK, _FANOUT, _PASSES, _ONE_KEY).
+CHUNK = 4096  # vocabulary chunk a program
+BLOCK = 1024  # elements a step
+FANOUT = 8  # top-p candidates a pass: 8 ** 10 = 2 ** 30 > ONE_KEY
+PASSES = 10  # the last pass leaves single keys
+ONE_KEY = 0x3F800000  # fp32 bits of 1.0: probabilities' keys lie in [0, ONE_KEY]
 assert CHUNK == 4 * BLOCK  # an item's chunk is four blocks, loaded together
 WORLD = 4
 MAX_BS = 8  # requests (7 rows each)

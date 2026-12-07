@@ -6,6 +6,6 @@ There is no spec: the Ergo model in SGLang calls these launches directly, and th
 kernels build on this package's device runtime (``sgl_amd_mono.common``) and on
 SGLang's Ergo MoE routing front and experts
 (``sglang.kernels.ops.moe.ergo_decode_front_gfx950``,
-``sglang.kernels.ops.moe.ergo_decode_experts_gfx950``); the sharded accept matches
-SGLang's DSpark fused sampling accept
-(``sglang.kernels.ops.speculative.dspark.fused_sampling_accept``)."""
+``sglang.kernels.ops.moe.ergo_decode_experts_gfx950``). The sharded accept returns the
+same bits as SGLang's DSpark fused sampling accept
+(``sglang.kernels.ops.speculative.dspark.fused_sampling_accept``), with the same chunking."""
