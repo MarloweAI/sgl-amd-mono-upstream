@@ -20,7 +20,7 @@ graph), so nothing is reset between launches.
 Residency: ``programs`` is at most the CU count and nothing else runs on the stream meanwhile, so every program is
 resident at once; every wait is on a write that program 0 or a peer rank makes earlier in the same step.
 
-On one process standing in for a TP rank (the single-GPU tier) the exchange has one rank: the tokens are the shard's.
+On one process standing in for a TP rank (single-GPU tests) the exchange has one rank: the tokens are the shard's.
 """
 
 from __future__ import annotations

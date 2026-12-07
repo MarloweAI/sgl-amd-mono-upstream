@@ -50,7 +50,7 @@ if with_front:
                  gate=(torch.randn((256, H), device=dev) * 0.02).to(torch.bfloat16), bias=torch.zeros(256, device=dev),
                  shared_up=(torch.randn((2048, H), device=dev) * 0.02).to(torch.bfloat16), scale=2.83, num_local=64,
                  ahead=2)
-    if nb > 2:  # the wide layout runs lowb's front: the gate right after the shared-up rows, one allocation
+    if nb > 2:  # the wide layout runs the low-batch front: the gate right after the shared-up rows, one allocation
         both = (torch.randn((2048 + 256, H), device=dev) * 0.02).to(torch.bfloat16)
         front.update(sh_whole=True, lowb=True, shared_up=both[:2048], gate=both[2048:])
 tail = moe = None
@@ -194,7 +194,7 @@ class TestErgoLowbGlobalSegmentResidency(unittest.TestCase):
 
 
 class TestErgoLowbGlobalSegmentWindow(unittest.TestCase):
-    """A shared global state with one global layer a step (a tier window such as 0:4 of the 64-layer model): its
+    """A shared global state with one global layer a step (a layer window such as 0:4 of the 64-layer model): its
     launches alternate their box tags and attention copies whatever the sequence's global layers a step, and whether
     the step advances (a window of a deeper model never reaches the step's last layer)."""
 
@@ -295,8 +295,9 @@ torch.cuda.synchronize()
 
 
 class TestErgoLowbGlobalWideLaunchResidency(unittest.TestCase):
-    """The global wide launch (21 / 28 rows: out-norm, global attention, block norm, lowb's front and its routing):
-    its plan's waits point back, and one workgroup a CU fits the device at once (LDS and VGPRs of the code object)."""
+    """The global wide launch (21 / 28 rows: out-norm, global attention, block norm, the low-batch front and its
+    routing): its plan's waits point back, and one workgroup a CU fits the device at once (LDS and VGPRs of the code
+    object)."""
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a gfx950 GPU")
     def test_grid_resident_one_workgroup_a_cu(self):

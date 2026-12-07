@@ -8,7 +8,7 @@ rank, bf16 weights and a bf16 draft KV pool), as one persistent launch (FlyDSL):
 
 The layer's contract is the module's: inputs the hidden rows ``h`` and the residual ``r`` (``r`` absent on the first
 layer: the residual is ``h``), outputs the MLP rows and the residual after the attention (bf16 each). On one GPU
-standing in for a TP 4 rank both all-reduces pass this rank's partial through (the single-GPU tier's stub).
+standing in for a TP 4 rank both all-reduces pass this rank's partial through (the single-GPU tests' stub).
 
 Attention semantics (the draft path's ``rel_verify_attention`` with a zero-extent bias, causal, window W = 8191):
 row i of a request whose window rail holds P cached keys (rail index n, oldest first) sees rail keys with
