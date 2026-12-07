@@ -38,6 +38,8 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+
+# SGLang's DSpark fused sampling accept (no equivalent in this package): the chunking this launch matches
 from sglang.kernels.ops.speculative.dspark import fused_sampling_accept as ref
 
 CHUNK = ref._CHUNK
@@ -721,7 +723,7 @@ class AcceptExchange:
         rank: int = 0,
         vranks: int = 1,
     ):
-        from sglang.kernels.mono.common.peer import PeerBuffer
+        from sgl_amd_mono.common.peer import PeerBuffer
 
         assert vocab % (WORLD * CHUNK) == 0, vocab
         self.vocab, self.rank, self.vranks = vocab, rank, vranks

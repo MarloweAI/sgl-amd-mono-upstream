@@ -59,8 +59,8 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, _to_raw
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
-from sglang.kernels.mono.common.plan import kernel_sources
 
+from sgl_amd_mono.common.plan import kernel_sources
 from sgl_amd_mono.ergo.gfx950 import sync as sy
 from sgl_amd_mono.ergo.gfx950.attn import _bf16, _i32, _rsrc, _uniform
 from sgl_amd_mono.ergo.gfx950.swa_segment import (  # fmt: skip
@@ -269,8 +269,7 @@ def _build(
         f"{'_st' if stamps else ''}{'_ar' if ar else ''}"
     )
     if ar:
-        from sglang.kernels.mono.common.ops import CM_SYS, ballot
-
+        from sgl_amd_mono.common.ops import CM_SYS, ballot
         from sgl_amd_mono.ergo.gfx950 import ar_stages as ars
 
         ar_src = kernel_sources(

@@ -314,8 +314,8 @@ class TestErgoLowbMoeStream(unittest.TestCase):
         bit for bit into the all-reduce's cells (the shared weight read in place, as the layer launch does)."""
         import flydsl.expr as fx
         from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-        from sglang.kernels.mono.common.sync import SENT
 
+        from sgl_amd_mono.common.sync import SENT
         from sgl_amd_mono.ergo.gfx950 import ar_stages as st
 
         for rows in (7, 14):

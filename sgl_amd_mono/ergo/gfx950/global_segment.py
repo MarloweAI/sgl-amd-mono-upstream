@@ -1890,8 +1890,7 @@ def _build_layer(gcfg: GlobalConfig, fkey, ar: bool, moe=None):
     experts run between the launches, on the graph path's expert kernel (``ergo_decode_experts``): with ``moe`` the launch starts with layer L-1's route
     sum and shared down (``layer.wide_tail``), without it at the out-norm (its summed rows given); its
     front's row owners route every row and the last one sorts them for that kernel."""
-    from sglang.kernels.mono.common.plan import kernel_sources
-
+    from sgl_amd_mono.common.plan import kernel_sources
     from sgl_amd_mono.ergo.gfx950 import layer as LY
     from sgl_amd_mono.ergo.gfx950 import moe_stream as em
     from sgl_amd_mono.ergo.gfx950 import swa_segment as SW

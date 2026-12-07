@@ -54,6 +54,8 @@ from flydsl._mlir.dialects import llvm
 from flydsl._mlir.dialects import rocdl as _rocdl
 from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
+
+# SGLang's Ergo MoE routing front (no equivalent in this package): its stages run inside these launches
 from sglang.kernels.ops.moe import ergo_decode_front_gfx950 as fr
 
 from sgl_amd_mono.ergo.gfx950 import sync as sy
@@ -642,15 +644,13 @@ def _build(
     )
     if ar:
         assert front is not None, "the attention all-reduce's rows feed the block norm"
-        from sglang.kernels.mono.common.plan import kernel_sources
-
+        from sgl_amd_mono.common.plan import kernel_sources
         from sgl_amd_mono.ergo.gfx950 import ar_stages as ars
 
         ar_src = kernel_sources(
             "sgl_amd_mono.ergo.gfx950.ar_stages"
         )  # the AR stages' source keys this kernel's build
-    from sglang.kernels.mono.common.plan import kernel_sources as _ks
-
+    from sgl_amd_mono.common.plan import kernel_sources as _ks
     from sgl_amd_mono.ergo.gfx950 import layer as LY
 
     ly_src = _ks(

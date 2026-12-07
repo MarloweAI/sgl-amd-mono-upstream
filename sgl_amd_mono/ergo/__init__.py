@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ergo verify-step layer launches at 1 or 2 requests (7 or 14 rows), TP4: the gfx950
-kernels in ``gfx950``.
+"""Ergo verify-step layer launches at 1 to 8 requests (7 to 56 rows), TP4, the DSpark
+draft layer, Markov chain and sharded sampling accept: the gfx950 kernels in ``gfx950``.
 
-There is no spec: the Ergo model in SGLang calls these launches directly
-(``sglang.srt.models.ergo_lowb_run``), and the kernels build on that SGLang's own
-device runtime (``sglang.kernels.mono.common``) and MoE routing front and experts
+There is no spec: the Ergo model in SGLang calls these launches directly, and the
+kernels build on this package's device runtime (``sgl_amd_mono.common``) and on
+SGLang's Ergo MoE routing front and experts
 (``sglang.kernels.ops.moe.ergo_decode_front_gfx950``,
-``sglang.kernels.ops.moe.ergo_decode_experts_gfx950``)."""
+``sglang.kernels.ops.moe.ergo_decode_experts_gfx950``); the sharded accept matches
+SGLang's DSpark fused sampling accept
+(``sglang.kernels.ops.speculative.dspark.fused_sampling_accept``)."""

@@ -49,7 +49,7 @@ one-shot attention, every rank summing every row, measured slower at 7 rows:
   `sglang/kernels/ops/moe/ergo.py` rounds its fp32 sum to bf16 before storing,
   and rows without a local route store 0); its sum is fp32.
 
-The launch's tag is `tag.step_tag(epoch, slot)`: the caller's launcher bumps the
+The launch's tag is `step_tag(epoch, slot)`: the caller's launcher bumps the
 epoch word once a step; each launch has its own slot. No region is reused before
 every rank has finished reading it: a rank's next push into a peer's cells or
 rows needs that peer's earlier launch to have finished (it waits for this
@@ -67,7 +67,8 @@ import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T as IR
-from sglang.kernels.mono.common.ops import (
+
+from sgl_amd_mono.common.ops import (
     CM_SYS,
     ballot,
     bf2_f32,
@@ -78,10 +79,10 @@ from sglang.kernels.mono.common.ops import (
     peer_bases,
     read_lane_i32,
     rsrc,
+    uniform,
     wait_vmem,
 )
-from sglang.kernels.mono.common.sync import SENT, _spin, sent_word
-from sglang.kernels.mono.common.tag import step_tag
+from sgl_amd_mono.common.sync import SENT, _spin, sent_word
 
 WORLD = 4
 HIDDEN = 8192
@@ -97,6 +98,16 @@ SQ_WARPS = 16  # the out-norm's warps (64 threads, 8 columns a thread)
 MOE_BLOCK = (
     HIDDEN // 8
 )  # MoE ownership: column blocks of 1024, rank q owns blocks q and q + 4
+TAG_SLOTS = 256  # a step's tags: epoch x 256 + a launch's slot
+EPOCH_PERIOD = 1 << 22  # epochs before the tag wraps (keeps it a positive int32)
+
+
+def step_tag(epoch, slot):
+    """This launch's tag: ``epoch`` is the address of the epoch word the launcher
+    bumps once a step, ``slot`` the launch's slot in the step, so no other step's
+    or launch's tag ever passes for this one's and nothing is zeroed."""
+    e = uniform(ld_i32(epoch, 0))
+    return (e % EPOCH_PERIOD) * TAG_SLOTS + slot + 1
 
 
 def _sizes():
@@ -508,7 +519,8 @@ class ArStages:
 
     def __init__(self, cpu_group, rank, device):
         import torch
-        from sglang.kernels.mono.common.peer import PeerBuffer
+
+        from sgl_amd_mono.common.peer import PeerBuffer
 
         self.buffer = PeerBuffer(LAYOUT.words * 4, cpu_group, rank, WORLD, device)
         words = self.buffer.bytes.view(torch.int32)

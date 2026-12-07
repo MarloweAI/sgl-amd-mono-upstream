@@ -44,9 +44,9 @@ def build(kind: str, rows: int, rank: int, stamped: bool):
     from flydsl.expr import const_expr, range_constexpr
     from flydsl.expr.typing import Int64
     from flydsl.expr.typing import T as IR
-    from sglang.kernels.mono.common.ops import CM_SYS, rsrc
-    from sglang.kernels.mono.common.plan import THREADS, kernel_sources
 
+    from sgl_amd_mono.common.ops import CM_SYS, rsrc
+    from sgl_amd_mono.common.plan import THREADS, kernel_sources
     from sgl_amd_mono.ergo.gfx950 import ar_stages as st
 
     attn = kind == "attn"

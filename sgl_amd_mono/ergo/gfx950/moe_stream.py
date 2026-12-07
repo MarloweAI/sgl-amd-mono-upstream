@@ -99,14 +99,16 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
-from sglang.kernels.mono.common.ops import bf16_pair
-from sglang.kernels.mono.common.plan import kernel_sources
+
+# SGLang's Ergo decode experts (no equivalent in this package): their block size, sort capacity and bf16x8 load
 from sglang.kernels.ops.moe.ergo_decode_experts_gfx950 import (
     BLOCK_M,
     _bf16x8,
     sort_capacity,
 )
 
+from sgl_amd_mono.common.ops import bf16_pair
+from sgl_amd_mono.common.plan import kernel_sources
 from sgl_amd_mono.ergo.gfx950 import sync as sy
 from sgl_amd_mono.ergo.gfx950.ar_stages import moe_publish_routed, moe_publish_shared
 from sgl_amd_mono.ergo.gfx950.attn import _i32, _rsrc, _uniform

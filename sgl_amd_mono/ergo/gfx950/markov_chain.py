@@ -418,13 +418,13 @@ class MarkovChain:
         logits_bytes = MAX_BS * GAMMA * vocab * 2
         xch_bytes = X_WORDS * 4
         if cpu_group is None:
-            from sglang.kernels.mono.common.peer import _alloc
+            from sgl_amd_mono.common.peer import _alloc_uncached
 
             assert world == 1
-            self._logits_addr = [_alloc(logits_bytes)]
-            self._xch_addr = [_alloc(xch_bytes)]
+            self._logits_addr = [_alloc_uncached(logits_bytes)]
+            self._xch_addr = [_alloc_uncached(xch_bytes)]
         else:
-            from sglang.kernels.mono.common.peer import PeerBuffer
+            from sgl_amd_mono.common.peer import PeerBuffer
 
             self._lbuf = PeerBuffer(logits_bytes, cpu_group, rank, world, device)
             self._xbuf = PeerBuffer(xch_bytes, cpu_group, rank, world, device)

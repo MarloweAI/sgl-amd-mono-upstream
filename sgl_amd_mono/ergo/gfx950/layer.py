@@ -24,7 +24,7 @@ tasks spread over the workgroups (its own mapping). A task waits only for words 
 stage) store (`Plan.check`), so a resident grid cannot deadlock. Waits are guarded spins with a deadline (layer
 launch 1 of a step: the entry deadline) and a sticky error word.
 
-Tag: `mono.common.tag.step_tag(epoch, slot)`, the AR stages' epoch word (`ArStages.epoch`, bumped once a step by the
+Tag: `ar_stages.step_tag(epoch, slot)`, the AR stages' epoch word (`ArStages.epoch`, bumped once a step by the
 launcher outside the graph) and slot = the launch's index in the step (1 .. 64). Every box word and AR cell of a
 launch carries it; nothing is zeroed between launches.
 
@@ -291,10 +291,12 @@ from aiter.ops.flydsl.kernels.tensor_shim import _to_raw  # noqa: E402
 from flydsl._mlir.dialects import llvm  # noqa: E402
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl  # noqa: E402
 from flydsl.expr.typing import T  # noqa: E402
-from sglang.kernels.mono.common import ops  # noqa: E402
-from sglang.kernels.mono.common.ops import CM_SYS, bf16_pair  # noqa: E402
+
+# SGLang's Ergo MoE routing front (no equivalent in this package): its stages run inside these launches
 from sglang.kernels.ops.moe import ergo_decode_front_gfx950 as fr  # noqa: E402
 
+from sgl_amd_mono.common import ops  # noqa: E402
+from sgl_amd_mono.common.ops import CM_SYS, bf16_pair  # noqa: E402
 from sgl_amd_mono.ergo.gfx950 import ar_stages as ars  # noqa: E402
 from sgl_amd_mono.ergo.gfx950 import moe_stream as em  # noqa: E402
 from sgl_amd_mono.ergo.gfx950 import swa_segment as _S  # noqa: E402
