@@ -75,6 +75,8 @@ sgl-amd-mono/
 ├── sgl_amd_mono/
 │   ├── __init__.py    # registers each model's spec with SGLang
 │   ├── common/        # HIP device runtime: guarded waits, epochs, peer memory
+│   ├── ergo/          # Ergo's gfx950 launches; SGLang's Ergo model calls them (no spec)
+│   │   └── gfx950/    # stage plan, sliding-window and global launches, MoE tail, in-launch all-reduces
 │   └── <model>/       # one package per model: spec, forward, check, <isa>/ kernels
 ├── scripts/ci/        # the AMD PR test and nightly
 └── test/
@@ -82,6 +84,8 @@ sgl-amd-mono/
     ├── kernels/       # GPU tests: each launch against SGLang's reference ops
     └── e2e/           # GPU tests and the serving recipes
 ```
+
+Ergo's tests: `pytest test/unit/test_ergo_*.py test/kernels -k ergo` (kernels on 1 MI355X, the in-launch all-reduces on 4).
 
 ## Contributing
 

@@ -12,6 +12,9 @@ import sgl_amd_mono
 from sgl_amd_mono.common import plan
 
 PACKAGE = Path(sgl_amd_mono.__file__).resolve().parent
+# Ergo's launches key their builds without ``keyed``: on their stage modules' digests
+# (``kernel_sources``), or on FlyDSL's own key, which covers their one directory
+EXEMPT = ("ergo",)
 
 
 def _flyc(fn: ast.FunctionDef, kind: str) -> bool:
@@ -67,6 +70,8 @@ def _launchers():
     ``keyed`` that holds its module's import-time digest and every build parameter
     (itself or through a kernel it calls)."""
     for path in sorted(PACKAGE.rglob("*.py")):
+        if path.relative_to(PACKAGE).parts[0] in EXEMPT:
+            continue
         tree = ast.parse(path.read_text())
         parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
         for fn in ast.walk(tree):
