@@ -235,6 +235,8 @@ class TestMonokernelDecode(_Serving, CustomTestCase):
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_rank_stops_the_server_without_tokens(self):
         # after 5000 launches rank 1 stalls at its first wait; at half the watchdog all ranks stop
         with (

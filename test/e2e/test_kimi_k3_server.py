@@ -130,6 +130,8 @@ class TestMonokernelKimiK3(CustomTestCase):
 
 @unittest.skipIf(_gfx950_gpus() < 8, "needs 8 gfx950 GPUs")
 class TestMonokernelKimiK3Fault(CustomTestCase):
+    expect_server_exit = True
+
     # On SGLang main since 2026-11-10 the server keeps running after the injected
     # stall (it fails on main too); expected to fail until the kimi_k3 owners fix
     # it, so the required AMD PR test does not block every PR that runs Kimi-K3

@@ -184,6 +184,8 @@ class TestMonokernelCheck(CustomTestCase):
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_rank_stops_the_server_without_tokens(self):
         # past the warmup (100 steps), rank 1 stalls at its first wait; at the
         # deadline (half the watchdog) it stops, and its peers stop on its flag
