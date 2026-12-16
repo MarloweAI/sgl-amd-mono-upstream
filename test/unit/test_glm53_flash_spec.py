@@ -132,6 +132,7 @@ def _cfg(**kw):
             "linear_attn_backend": "triton",
             "linear_attn_decode_backend": None,
             "linear_attn_verify_backend": None,
+            "enable_unified_memory": False,
             **kw,
         }
     )
@@ -244,6 +245,30 @@ def test_mtp_refuses_the_fused_accept(monkeypatch, spec, backends, ok):
     reasons = flash.SPEC.config_disable_reasons(cfg, FLASH)
     assert (reasons == []) == ok, reasons
     assert ok or "fuses the accept" in reasons[0], reasons
+
+
+@pytest.mark.parametrize(
+    "spec, unified, ok",
+    [("EAGLE", False, True), ("EAGLE", True, False), (None, True, True)],
+)
+def test_mtp_refuses_request_unit_verify_scratch(monkeypatch, spec, unified, ok):
+    # unified memory keeps the verify scratch per request unit; a verify launch
+    # writes it at the request's batch position
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    cfg = _cfg(
+        speculative_algorithm=spec,
+        speculative_eagle_topk=1,
+        speculative_num_steps=3,
+        speculative_num_draft_tokens=4,
+        enable_unified_memory=unified,
+    )
+    reasons = flash.SPEC.config_disable_reasons(cfg, FLASH)
+    assert (reasons == []) == ok, reasons
+    assert ok or "per request unit" in reasons[0], reasons
 
 
 def test_the_spec_requires_sglang_jit_grouped_topk_off():

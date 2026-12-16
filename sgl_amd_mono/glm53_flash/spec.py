@@ -84,6 +84,7 @@ SGLANG_READS = {
         "speculative_eagle_topk",
         "speculative_num_steps",
         "speculative_num_draft_tokens",
+        "enable_unified_memory",
         "linear_attn_backend",
         "linear_attn_decode_backend",
         "linear_attn_verify_backend",
@@ -124,7 +125,7 @@ SGLANG_READS = {
     "srt/layers/attention/mamba/mamba2_metadata.py": ("mamba_cache_indices",),
     # fused accept: the verify kernel seeds from the accepted step, not the state
     "srt/layers/attention/linear/kda_backend.py": (
-        "accept_lens_pool",
+        "accept_count",
         # fold-in-verify (--enable-kda-fold-verify): its buffers, the layers the
         # track fold reads, and a layer's ring index
         "kda_fold",
@@ -294,6 +295,13 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         reasons.append(
             "MTP with the FlashInfer KDA verify backend fuses the accept, leaving "
             "the KDA state a verify launch reads uncommitted"
+        )
+    # unified memory keeps the verify scratch per request unit; a verify launch
+    # writes request r's to row r
+    if cfg.speculative_algorithm is not None and cfg.enable_unified_memory:
+        reasons.append(
+            "MTP with --enable-unified-memory keeps the verify scratch per request "
+            "unit; a verify launch writes it at the request's batch position"
         )
     if not aiter_can_use_preshuffle_paged_mqa():
         reasons.append(
@@ -539,7 +547,7 @@ class _Built:
                     )
                 self.ring_rows[: S // V].copy_(ring[: S // V])
             if V > 1:
-                if backend.linear_attn_backend.accept_lens_pool is not None:
+                if backend.linear_attn_backend.accept_count is not None:
                     raise RuntimeError(
                         "GLM-5.3-Flash monokernel: a verify launch reads the committed "
                         "KDA state, not the fused accept's"
