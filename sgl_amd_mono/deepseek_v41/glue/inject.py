@@ -31,7 +31,6 @@ SGLANG_READS = {
         "write_target_hidden_kv(swa_loc)",
         "write_target_hidden_kv(positions)",
         "write_target_hidden_kv(pool)",
-        "project_target_hidden",
         "CommitKvProj",
         "is_unified_kv_triton",
         "stages",
@@ -361,8 +360,10 @@ def _write_target_hidden_kv(
             st.v41, **slots,
         )  # fmt: skip
         return
+    # SGLang's commit-KV input off its low-latency (NVIDIA megakernel) path
+    stage0 = self.stages[0]
     kvs = sys.modules[DSPARK].CommitKvProj.execute(
-        main_x=self.project_target_hidden(main_hidden),
+        main_x=stage0.main_norm(stage0.main_proj(main_hidden)[0]),
         wkv_linears=st.wkv,
         allow_strided_output=True,
     )
