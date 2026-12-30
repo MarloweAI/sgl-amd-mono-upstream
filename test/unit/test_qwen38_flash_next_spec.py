@@ -416,13 +416,20 @@ def test_build_installs_the_wrapper(monkeypatch, caplog):
 
 
 def test_the_draft_worker_reads_index_sharing_off_after_the_build():
-    from sglang.srt.speculative.eagle_worker_v2 import _qsa_index_share_requested
+    try:
+        from sglang.srt.speculative.eagle_worker_common import (
+            qsa_index_share_requested,
+        )
+    except ImportError:  # SGLang before sgl-project/sglang#62448
+        from sglang.srt.speculative.eagle_worker_v2 import (
+            _qsa_index_share_requested as qsa_index_share_requested,
+        )
 
     hf_config = _replace(VL, text_config=_replace(TEXT))
     hf_config.text_config.index_share_for_mtp_iteration = True
-    assert _qsa_index_share_requested(hf_config)
+    assert qsa_index_share_requested(hf_config)
     mtp._turn_off_mtp_index_share(hf_config)
-    assert not _qsa_index_share_requested(hf_config)
+    assert not qsa_index_share_requested(hf_config)
 
 
 def test_the_recipe_is_accepted():

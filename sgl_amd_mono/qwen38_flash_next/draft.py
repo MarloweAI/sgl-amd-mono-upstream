@@ -99,8 +99,9 @@ SGLANG_READS = {
     "srt/layers/attention/qwen_sparse_attn_backend.py": ("_mtp_shared_sparse_indices",),
     "srt/configs/qwen4_exp.py": ("text_config", "index_share_for_mtp_iteration"),
     # the draft worker reads the flag from the draft's config, text_config first,
-    # when it sets up the draft's attention backends, after the draft's build
-    "srt/speculative/eagle_worker_v2.py": (
+    # when it sets up the draft's attention backends, after the draft's build. The
+    # read is in eagle_worker_v2.py, and in eagle_worker_common.py since SGLang #62448
+    "srt/speculative/eagle_worker*.py": (
         '"index_share_for_mtp_iteration"',
         "_configure_qsa_mtp_index_share",
     ),
