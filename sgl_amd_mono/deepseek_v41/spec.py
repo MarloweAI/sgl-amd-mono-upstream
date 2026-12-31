@@ -294,7 +294,7 @@ SGLANG_READS = {
     "kernels/ops/embeddings/engram_gather.py": ("engram_gather",),
     # the hash and gather ``gfx950/engram`` reproduces
     "kernels/ops/embeddings/engram_hash.py": ("_engram_hash_kernel",),
-    "srt/managers/schedule_batch.py": ("MM_PAD_SHIFT_VALUE",),
+    "srt/managers/req_types.py": ("MM_PAD_SHIFT_VALUE",),
     "kernels/ops/quantization/fp4_fake_quant.py": ("FP8_BLOCK_SIZE",),
     "srt/models/deepseek_common/amd/deepseek_v4_hip.py": ("hc_boundary_fused",),
     "srt/models/deepseek_v2.py": (
@@ -1483,7 +1483,7 @@ class _Built:
             and forward_batch.positions.is_contiguous(),
         ):
             return None
-        from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
+        from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 
         x, tables = _ENGRAM_ROWS[0]
         rows = x.run(

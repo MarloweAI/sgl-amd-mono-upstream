@@ -79,7 +79,6 @@ SGLANG_READS = {
         "inject_target_hidden",
     ),
     "srt/speculative/dspark_components/dspark_verify.py": (
-        "deferred_draft_kv",
         "commit_ctx",
         "kv_injector",
     ),
@@ -149,8 +148,6 @@ def _projection_why(epilogue, hidden) -> str | None:
 
     if not flag(ENV) or not _EXCHANGE:
         return "no split main_proj"
-    if epilogue.deferred_draft_kv is not None:
-        return "the commit's KV is deferred"
     injector = epilogue.commit_ctx.kv_injector
     pool = injector.draft_model_runner.token_to_kv_pool
     if not hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):

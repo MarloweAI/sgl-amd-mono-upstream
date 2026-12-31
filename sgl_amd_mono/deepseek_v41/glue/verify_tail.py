@@ -38,14 +38,14 @@ SGLANG_READS = {
         "simulate_fold",
         "_tp_sync",
         "SpecTpSyncSite",
-        "simulated_correct_len",
+        "simulated_num_correct_drafts",
         "sim_temperatures_buf",
         "sim_seed_buf",
         "inject_gate_buf",
-        "correct_len_buf",
+        "num_correct_drafts_buf",
         "bonus_buf",
         "cap_trim_lens_buf",
-        "commit_lens_buf",
+        "accept_lens_buf",
         "new_seq_lens_buf",
         "out_tokens_buf",
         "gated_commit_lens_buf",
@@ -56,7 +56,6 @@ SGLANG_READS = {
         "folds_commit",
         "verify_lens_buf",
         "run_static",
-        "run_static(kv_projected)",
         "hidden",
         # the engram commit in the accept's launch
         "_commit_engram_history",
@@ -70,7 +69,6 @@ SGLANG_READS = {
         "_future_relay_rows",
         "_post_fold",
         "req_pool_indices",
-        "deferred_draft_kv",
         # the sampled accept on the shard
         "sampled_accept_on_shard",
         "_static_sampled_tail",
@@ -296,7 +294,7 @@ def fused_head(lm, forward_batch, x, commit_rows=None):
     candidates = forward_batch.input_ids.view(bs, epi.stride)
     verify_lens = epi.verify_lens_buf[:bs]
     gated = epi.folds_commit
-    sim = epi.simulated_correct_len
+    sim = epi.simulated_num_correct_drafts
     temps = (epi.sim_temperatures_buf if epi.simulate_fold else _TAILS[id(epi)][1])[:bs]
     # the commit that follows in this forward: its main_proj in this launch
     proj = (
@@ -308,8 +306,8 @@ def fused_head(lm, forward_batch, x, commit_rows=None):
         x, lm.lm_head.weight, candidates, forward_batch.seq_lens, verify_lens,
         epi.inject_gate_buf, sim=sim, temps=temps if sim is not None else None,
         seed=epi.sim_seed_buf if sim is not None else None,
-        correct_out=epi.correct_len_buf, bonus_out=epi.bonus_buf,
-        cap_trim_out=epi.cap_trim_lens_buf, commit_out=epi.commit_lens_buf,
+        correct_out=epi.num_correct_drafts_buf, bonus_out=epi.bonus_buf,
+        cap_trim_out=epi.cap_trim_lens_buf, commit_out=epi.accept_lens_buf,
         new_seq_out=epi.new_seq_lens_buf, out_tokens=epi.out_tokens_buf,
         gated_out=epi.gated_commit_lens_buf if gated else None, proj=proj,
         commit=_commit_args(epi, forward_batch.req_pool_indices, candidates, bs),
@@ -366,7 +364,7 @@ def _static_accept_tail(
     launch, zeros = _tail(self, shard, logits.shape[1])
     bs = candidates.shape[0]
     commit = _commit_args(self, _SLOTS.get(id(self)), candidates, bs)
-    sim = self.simulated_correct_len
+    sim = self.simulated_num_correct_drafts
     # SGLang's tail draws a simulated length's bonus at the request's temperature under
     # simulate_fold, else takes that row's argmax
     temps = (self.sim_temperatures_buf if self.simulate_fold else zeros)[:bs]
@@ -378,8 +376,8 @@ def _static_accept_tail(
         logits, candidates, seq_lens, verify_lens, self.inject_gate_buf,
         sim=sim, temps=temps if sim is not None else None,
         seed=self.sim_seed_buf if sim is not None else None,
-        correct_out=self.correct_len_buf, bonus_out=self.bonus_buf,
-        cap_trim_out=self.cap_trim_lens_buf, commit_out=self.commit_lens_buf,
+        correct_out=self.num_correct_drafts_buf, bonus_out=self.bonus_buf,
+        cap_trim_out=self.cap_trim_lens_buf, commit_out=self.accept_lens_buf,
         new_seq_out=self.new_seq_lens_buf, out_tokens=self.out_tokens_buf,
         gated_out=self.gated_commit_lens_buf if gated else None, proj=proj, commit=commit,
     )  # fmt: skip
@@ -471,7 +469,7 @@ def _static_sampled_tail(orig, self, *, candidates, logits, draft_logits, temper
         first = start if draft_logits.shape[-1] == shard.vocab_size else 0
         draft = draft_logits[:bs, :, first : first + launch.width]
     commit = _commit_args(self, _SLOTS.get(id(self)), candidates, bs, gate)
-    sim = self.simulated_correct_len
+    sim = self.simulated_num_correct_drafts
     # the commit that follows in this forward: its main_proj in this launch
     hidden = _COMMITS.get(id(self))
     proj = inject.projection(self, hidden) if gated and hidden is not None else None
@@ -480,26 +478,23 @@ def _static_sampled_tail(orig, self, *, candidates, logits, draft_logits, temper
         key=rejection_noise.key, counter=rejection_noise.counter, candidates=candidates,
         seq_lens=seq_lens, verify_lens=verify_lens, gate=gate, sim=sim,
         sim_seed=self.sim_seed_buf if sim is not None else None,
-        correct_out=self.correct_len_buf, bonus_out=self.bonus_buf,
-        cap_trim_out=self.cap_trim_lens_buf, commit_out=self.commit_lens_buf,
+        correct_out=self.num_correct_drafts_buf, bonus_out=self.bonus_buf,
+        cap_trim_out=self.cap_trim_lens_buf, commit_out=self.accept_lens_buf,
         new_seq_out=self.new_seq_lens_buf, out_tokens=self.out_tokens_buf,
         gated_out=self.gated_commit_lens_buf if gated else None, proj=proj, commit=commit,
     )  # fmt: skip
     return self.gated_commit_lens_buf[:bs] if gated else None
 
 
-def _run_static(orig, self, io, *, accept, gate, kv_projected=False):
-    # kv_projected: a deferred commit's projection already joined (without one, the commit projects here)
-    _COMMITS[id(self)] = (
-        None if kv_projected and self.deferred_draft_kv is not None else io.hidden
-    )
+def _run_static(orig, self, io, *, accept, gate):
+    _COMMITS[id(self)] = io.hidden
     _SLOTS[id(self)] = io.req_pool_indices
     if (
         id(self) not in _ACCEPTS
     ):  # a commit claim stands only with the fused launch's accept of this forward
         _COMMITTED.pop(id(self), None)
     try:
-        return orig(self, io, accept=accept, gate=gate, kv_projected=kv_projected)
+        return orig(self, io, accept=accept, gate=gate)
     finally:
         _COMMITS.pop(id(self), None)
         _SLOTS.pop(id(self), None)
@@ -531,7 +526,7 @@ def _commit_engram_history(
         gate.data_ptr(),
     )
     same = (commit_lens.data_ptr(), verify_lens.data_ptr()) == (
-        self.commit_lens_buf.data_ptr(),
+        self.accept_lens_buf.data_ptr(),
         self.verify_lens_buf.data_ptr(),
     )
     if done != want or not same:

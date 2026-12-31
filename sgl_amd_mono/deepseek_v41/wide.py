@@ -124,7 +124,8 @@ SGLANG_READS = {
         "wo_a_fp8",
         "use_fused_wo_a",
         "use_flashinfer_mxfp8_wo_b",
-        "_kernel_num_heads",
+        "_kernel_num_heads(attn_backend)",
+        "boundary_reduction",
         "_zero_padded_q",
         "_local_attn_sink",
         "_forward_prepare",
@@ -262,7 +263,6 @@ SGLANG_READS = {
         "_use_aiter",
         "_is_hip",
         "MoEOutput",
-        "KTEPWrapperMethod",
         "vision_topk",
         "maybe_fuse_routed_scale_and_shared_add",
         "post_experts_all_reduce",
@@ -289,12 +289,14 @@ SGLANG_READS = {
         "is_hash",
     ),
     "srt/models/deepseek_common/amd/deepseek_v2_hip_moe.py": (
-        "forward_gate",
-        "forward_gate(fused_gate)",
+        "forward_gate_with_topk",
+        "forward_gate_with_topk(fused_gate)",
+        "forward_gate_with_topk(num_token_non_padded)",
         "batch_has_images",
     ),
     "srt/models/deepseek_common/moe_transport.py": (
         "MoeRowTransport",
+        "MoeRowTransport.__init__(boundary_reduction)",
         "MoeRowTransport.__init__(cp_return_contiguous)",
         "scope",
         "return_output",
@@ -315,7 +317,7 @@ SGLANG_READS = {
     # the low-ratio indexers' decode schedules (``prepare_step``)
     "srt/layers/attention/dsv4/low_ratio_backend_hip.py": (
         "build_low_ratio_decode_workspaces",
-        "build_low_ratio_decode_workspaces(max_context_len)",
+        "build_low_ratio_decode_workspaces(max_kv_len)",
         "build_low_ratio_decode_workspaces(num_requests)",
         "build_low_ratio_decode_workspaces(page8_ratios)",
         "low_ratio_decode_rows_are_identity",
@@ -329,7 +331,7 @@ SGLANG_READS = {
         "low_ratios",
         "low_ratio_indexer_metadata_by_ratio",
         "fp4_low_ratio_decode_workspaces",
-        "max_context_len",
+        "max_kv_len",
         "token_to_kv_pool",
         # the union core (``UnionStages``)
         "softmax_scale",
@@ -509,7 +511,7 @@ class Stages:
             heads = (
                 attn.n_local_heads
                 if hip.skip_head_pad(attn)
-                else attn._kernel_num_heads(M)
+                else attn._kernel_num_heads(M, backend)
             )
             if heads != attn.n_local_heads:
                 # V4.1's kernels read every padded head: the padding is zero
@@ -717,7 +719,7 @@ class Stages:
         import sglang.srt.models.deepseek_v2 as dv2
 
         if dv2._is_hip:
-            return dv2._hip_moe.forward_gate(
+            return dv2._hip_moe.forward_gate_with_topk(
                 moe, x, zero_allocator, fused_gate=not use_vision_topk,
                 num_token_non_padded=num_token_non_padded,
             )  # fmt: skip
@@ -815,6 +817,7 @@ class Stages:
 
         prepared = MoeRowTransport(
             layer.mlp, x, forward_batch, input_ids, input_ids_global,
+            boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
         )  # fmt: skip
         with prepared.scope():
@@ -865,9 +868,7 @@ class Stages:
         routed = self.experts(moe, x, topk_output, pre_quant)
         # aiter's and marlowe-mix's top-k fold the routed scale into the weights
         aiter_topk = dv2._use_aiter or get_moe_runner_backend().is_marlowe_mix()
-        if not (aiter_topk and moe.routed_scaling_factor_fused_in_topk) or (
-            isinstance(moe.experts.quant_method, dv2.KTEPWrapperMethod)
-        ):
+        if not (aiter_topk and moe.routed_scaling_factor_fused_in_topk):
             routed *= moe.routed_scaling_factor
         if defer_shared and not skip_shared_experts:
             shared = moe._forward_shared_experts(x, None, pre_quant_input=pre_quant)
@@ -1026,6 +1027,7 @@ class TokenParallelStages(Stages):
             rows._hip_mxfp8_operand = regrid(operand, rows)
         prepared = MoeRowTransport(
             layer.mlp, rows, forward_batch, input_ids, input_ids_global,
+            boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
         )  # fmt: skip
         assert not (
@@ -1567,6 +1569,7 @@ class TokenParallelSpanA(SpanAStages, TokenParallelStages):
             rows._hip_mxfp8_operand = regrid(operand, rows)
         prepared = MoeRowTransport(
             layer.mlp, rows, forward_batch, input_ids, input_ids_global,
+            boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
         )  # fmt: skip
         assert not (
@@ -2118,7 +2121,7 @@ class WideReindex(Stages):
             page_table_bucket=LOW_RATIO_PAGE_TABLE_BUCKET, is_decode=True,
             decode_workspace=meta.fp4_low_ratio_decode_workspaces.get(ratio), page8=False,
             rowgroup_table_columns=rowgroup_table_columns(
-                backend.max_context_len, ratio, LOW_RATIO_PAGE_TABLE_BUCKET
+                backend.max_kv_len, ratio, LOW_RATIO_PAGE_TABLE_BUCKET
             ),
         )  # fmt: skip
         rows = logits.shape[0]
@@ -2286,7 +2289,7 @@ class WideForward:
                 # identity rows are not scored: they need no schedule
                 if not low_ratio_decode_rows_are_identity(backend, forward_batch, ratio)
             },
-            max_context_len=backend.max_context_len,
+            max_kv_len=backend.max_kv_len,
             num_requests=forward_batch.batch_size,
             page8_ratios=backend.token_to_kv_pool.low_ratio_index_k_page8_ratios(),
         )
