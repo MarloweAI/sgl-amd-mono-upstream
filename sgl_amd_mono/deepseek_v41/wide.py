@@ -338,6 +338,7 @@ SGLANG_READS = {
         "token_to_kv_pool",
         # the union core (``UnionStages``)
         "softmax_scale",
+        "target_verify_num_draft_tokens",
         "swa_page_indices",
         "swa_topk_lengths",
         "sparse_page_indices",
@@ -1987,6 +1988,10 @@ class UnionStages(Stages):
         from sgl_amd_mono.deepseek_v41.gfx950.attention import wide_core as wc
 
         backend = get_attn_backend()
+        if backend.target_verify_num_draft_tokens != wc.G:
+            # the kernel takes every six rows as one request: with another count (DSpark block 3
+            # verifies four) a group holds two requests' rows, and some lose keys of their own
+            return super().attn_core(attn, front, forward_batch)
         md = backend.forward_metadata.core_attn_metadata
         pool = backend.token_to_kv_pool
         layer = attn.attn_mqa.layer_id
