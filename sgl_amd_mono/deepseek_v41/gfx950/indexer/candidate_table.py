@@ -215,7 +215,9 @@ def block_maxima(
     off) and ``_candidate_lengths_kernel`` of SGLang's ``select_candidate_blocks_hip``, bit for
     bit. ``scores`` [rows, >= blocks] f32 gets each row's first ceil(bound / 8) maxima."""
     rows = logits.shape[0]
-    assert logits.stride(1) == 1 and scores.stride(1) == 1 and bounds.dtype == torch.int32
+    assert (
+        logits.stride(1) == 1 and scores.stride(1) == 1 and bounds.dtype == torch.int32
+    )
     ds41_idx_wide_bmax[(rows, max(1, BMAX_PROGRAMS // rows))](
         logits,
         bounds,

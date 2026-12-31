@@ -16,13 +16,8 @@ Work split:
 Sync buffer (int32, 128 B lines): line x < 8 = [ticket count, epoch] of XCD x; line 8 + b = the six stage-1 flags
 of M block b (initialized to -1)."""
 
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm
-from flydsl.expr import arith, const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import T  # no "from __future__ import annotations": FlyDSL reads the annotations
-
 from aiter.ops.flydsl.kernels import communication_ops_utils as cops
 from aiter.ops.flydsl.kernels.mxfp4_gemm1 import (
     _bm_constants,
@@ -32,6 +27,11 @@ from aiter.ops.flydsl.kernels.mxfp4_gemm1 import (
 )
 from aiter.ops.flydsl.kernels.mxfp4_gemm_common import global_typed_ptr, lds_typed_ptr
 from aiter.ops.flydsl.kernels.mxmoe_dispatcher import compile_gemm2_a4w4_port
+from flydsl._mlir.dialects import llvm
+from flydsl.expr import arith, const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import (
+    T,  # no "from __future__ import annotations": FlyDSL reads the annotations
+)
 
 BM = 16
 NXCD = 8
@@ -57,8 +57,13 @@ def _swizzle(l, nb, sw, nn):
 
 def _flags_l2(addr_i64):
     """The 8 flag words at ``addr_i64`` (uniform, 32 B aligned), read past the scalar cache from the XCD's L2."""
-    v = llvm.InlineAsmOp(T.vec(8, T.i32), [arith.unwrap(fx.Int64(addr_i64))],
-                         "s_load_dwordx8 $0, $1, 0x0 glc\ns_waitcnt lgkmcnt(0)", "=s,s", has_side_effects=True).result
+    v = llvm.InlineAsmOp(
+        T.vec(8, T.i32),
+        [arith.unwrap(fx.Int64(addr_i64))],
+        "s_load_dwordx8 $0, $1, 0x0 glc\ns_waitcnt lgkmcnt(0)",
+        "=s,s",
+        has_side_effects=True,
+    ).result
     return fx.Vector(v)
 
 
@@ -80,13 +85,23 @@ def _wait_block(addr_i64, want):
 
 
 def _store_agent(addr_i64, value):
-    fx.generic_store(cops._to_ptr_global(addr_i64), fx.Int32(value), memory_order=fx.AtomicOrdering.Monotonic,
-                     syncscope=fx.rocdl.SyncScope.AgentOneAs)
+    fx.generic_store(
+        cops._to_ptr_global(addr_i64),
+        fx.Int32(value),
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope=fx.rocdl.SyncScope.AgentOneAs,
+    )
 
 
 def _stamp():
     return fx.Int64(
-        llvm.InlineAsmOp(T.i64, [], "s_memrealtime $0\ns_waitcnt lgkmcnt(0)", "=s", has_side_effects=True).result
+        llvm.InlineAsmOp(
+            T.i64,
+            [],
+            "s_memrealtime $0\ns_waitcnt lgkmcnt(0)",
+            "=s",
+            has_side_effects=True,
+        ).result
     )
 
 
@@ -132,9 +147,11 @@ def compile_persist(
     # a CTA's first item is static (its rank), so every CTA must be resident at once: waves_per_eu CTAs a CU
     # (4 waves each, one a SIMD) on all 256 CUs
     assert grid <= 256 * waves_per_eu, (grid, waves_per_eu)
-    tag = (f"h{hidden}_i{inter}_g1{'nt' if s1_use_nt else 'c'}{'_hpf' if s1_prefetch_hidden else ''}_sw{s1_swizzle}"
-           f"_g2bn{s2_bn}bk{s2_bk}{'nt' if s2_use_nt else 'c'}_sw{s2_swizzle}_r{R}"
-           f"_w{waves_per_eu}{'' if post_misched else '_npm'}{'_st' if stamps else ''}{'_' + only if only else ''}")
+    tag = (
+        f"h{hidden}_i{inter}_g1{'nt' if s1_use_nt else 'c'}{'_hpf' if s1_prefetch_hidden else ''}_sw{s1_swizzle}"
+        f"_g2bn{s2_bn}bk{s2_bk}{'nt' if s2_use_nt else 'c'}_sw{s2_swizzle}_r{R}"
+        f"_w{waves_per_eu}{'' if post_misched else '_npm'}{'_st' if stamps else ''}{'_' + only if only else ''}"
+    )
 
     def compose(*, module_name, emit_gemm2_tile, shared_storage):
         @fx.struct
@@ -200,7 +217,10 @@ def compile_persist(
             if const_expr(stamps):
                 if tid == fx.Int32(0):
                     fx.ptr_store(_stamp(), global_typed_ptr(stamp_base, T.i64, align=8))
-                    fx.ptr_store(fx.Int64(cops.hw_xcc_id()), global_typed_ptr(stamp_base, T.i64, align=8, byte_offset=8))
+                    fx.ptr_store(
+                        fx.Int64(cops.hw_xcc_id()),
+                        global_typed_ptr(stamp_base, T.i64, align=8, byte_offset=8),
+                    )
 
             t = rank
             k = fx.Int32(0)
@@ -215,10 +235,26 @@ def compile_persist(
                 if const_expr(stamps):
                     if tid == fx.Int32(0):
                         if k < fx.Int32(STAMP_ITEMS):
-                            fx.ptr_store(fx.Int64(t), global_typed_ptr(
-                                stamp_base, T.i64, align=8, byte_offset=fx.Int64(16) + fx.Int64(k) * fx.Int64(24)))
-                            fx.ptr_store(_stamp(), global_typed_ptr(
-                                stamp_base, T.i64, align=8, byte_offset=fx.Int64(24) + fx.Int64(k) * fx.Int64(24)))
+                            fx.ptr_store(
+                                fx.Int64(t),
+                                global_typed_ptr(
+                                    stamp_base,
+                                    T.i64,
+                                    align=8,
+                                    byte_offset=fx.Int64(16)
+                                    + fx.Int64(k) * fx.Int64(24),
+                                ),
+                            )
+                            fx.ptr_store(
+                                _stamp(),
+                                global_typed_ptr(
+                                    stamp_base,
+                                    T.i64,
+                                    align=8,
+                                    byte_offset=fx.Int64(24)
+                                    + fx.Int64(k) * fx.Int64(24),
+                                ),
+                            )
                 if t < n1:
                     blk1, nt1 = _swizzle(t, nb, s1_swizzle, N1)
                     _gemm1_body(
@@ -265,12 +301,21 @@ def compile_persist(
                     rocdl.s_waitcnt(vmcnt=0)
                     gpu.barrier()
                     if tid == fx.Int32(0):
-                        fx.ptr_store(want, global_typed_ptr(
-                            flags + fx.Int64(b0 + blk1) * fx.Int64(LINE_B) + fx.Int64(nt1) * fx.Int64(4), T.i32))
+                        fx.ptr_store(
+                            want,
+                            global_typed_ptr(
+                                flags
+                                + fx.Int64(b0 + blk1) * fx.Int64(LINE_B)
+                                + fx.Int64(nt1) * fx.Int64(4),
+                                T.i32,
+                            ),
+                        )
                 else:
                     blk2, nt2 = _swizzle(t - n1, nb, s2_swizzle, N2)
                     if const_expr(only != "s2"):
-                        _wait_block(flags + fx.Int64(b0 + blk2) * fx.Int64(LINE_B), want)
+                        _wait_block(
+                            flags + fx.Int64(b0 + blk2) * fx.Int64(LINE_B), want
+                        )
                     emit_gemm2_tile(
                         arg_inter,
                         arg_inter_s,
@@ -294,13 +339,23 @@ def compile_persist(
                 if const_expr(stamps):
                     if tid == fx.Int32(0):
                         if k < fx.Int32(STAMP_ITEMS):
-                            fx.ptr_store(_stamp(), global_typed_ptr(
-                                stamp_base, T.i64, align=8, byte_offset=fx.Int64(32) + fx.Int64(k) * fx.Int64(24)))
+                            fx.ptr_store(
+                                _stamp(),
+                                global_typed_ptr(
+                                    stamp_base,
+                                    T.i64,
+                                    align=8,
+                                    byte_offset=fx.Int64(32)
+                                    + fx.Int64(k) * fx.Int64(24),
+                                ),
+                            )
                 k = k + fx.Int32(1)
                 if tid == fx.Int32(0):
                     fx.ptr_store(fetched, tk_lds)
                 gpu.barrier()
-                t = rocdl.readfirstlane(T.i32, fx.Int32(R) + fx.Int32(fx.ptr_load(tk_lds)))
+                t = rocdl.readfirstlane(
+                    T.i32, fx.Int32(R) + fx.Int32(fx.ptr_load(tk_lds))
+                )
                 if tid == fx.Int32(0):
                     if t == n_items + fx.Int32(R - 1):
                         # this XCD's last ticket of the launch: reset the count, advance the epoch
@@ -308,8 +363,15 @@ def compile_persist(
                         _store_agent(head + fx.Int64(4), epoch + fx.Int32(1))
             if const_expr(stamps):
                 if tid == fx.Int32(0):
-                    fx.ptr_store(fx.Int64(k), global_typed_ptr(
-                        stamp_base, T.i64, align=8, byte_offset=fx.Int64(STAMP_WORDS * 8 - 8)))
+                    fx.ptr_store(
+                        fx.Int64(k),
+                        global_typed_ptr(
+                            stamp_base,
+                            T.i64,
+                            align=8,
+                            byte_offset=fx.Int64(STAMP_WORDS * 8 - 8),
+                        ),
+                    )
 
         @flyc.jit
         def launch(
@@ -333,8 +395,23 @@ def compile_persist(
             stream: fx.Stream,
         ):
             kernel(
-                arg_w1, arg_w1s, arg_eids, arg_cumsum, arg_mind, arg_inter, arg_inter_s, arg_hidden,
-                arg_w2, arg_w2s, arg_stids, arg_sw, arg_out, arg_sync, arg_stamps, i32_ntok, i32_max_m_blocks,
+                arg_w1,
+                arg_w1s,
+                arg_eids,
+                arg_cumsum,
+                arg_mind,
+                arg_inter,
+                arg_inter_s,
+                arg_hidden,
+                arg_w2,
+                arg_w2s,
+                arg_stids,
+                arg_sw,
+                arg_out,
+                arg_sync,
+                arg_stamps,
+                i32_ntok,
+                i32_max_m_blocks,
                 value_attrs={"rocdl.waves_per_eu": waves_per_eu},
             ).launch(grid=(grid, 1, 1), block=(256, 1, 1), stream=stream)
 

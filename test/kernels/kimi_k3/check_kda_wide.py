@@ -137,7 +137,12 @@ def run_invariance(w, device, reqs=(1, 2, 4, 8)):
             got = {
                 "core": core[pos * L : (pos + 1) * L].clone(),
                 "window": pools.window[row].clone(),
-                **{n: t[slot, :, :L].clone() for n, t in zip(("ring_k", "ring_v", "ring_g", "ring_b"), pools.ring)},
+                **{
+                    n: t[slot, :, :L].clone()
+                    for n, t in zip(
+                        ("ring_k", "ring_v", "ring_g", "ring_b"), pools.ring
+                    )
+                },
             }
             if ref is None:
                 ref = got
@@ -151,7 +156,9 @@ PADDED = "4:1,8:1,10:1,30:1"  # requests : padded tail (24, 48, 60 and 180 rows)
 
 def _launch(w, x, pools, device, epoch):
     core = torch.full((x.shape[0], kc.PROJ), float("nan"), dtype=kc.BF, device=device)
-    kc.Wide(w, x.shape[0], device)(x, pools, torch.full((1,), epoch, dtype=torch.int32, device=device), core)
+    kc.Wide(w, x.shape[0], device)(
+        x, pools, torch.full((1,), epoch, dtype=torch.int32, device=device), core
+    )
     torch.cuda.synchronize()
     return core
 
@@ -193,19 +200,31 @@ def run_padded(R, npad, w, device, against=None):
     tail = core_p[n * L :]
     out["pad_zero"] = bool(torch.equal(tail, torch.zeros_like(tail)))
     out["pad_finite"] = bool(torch.isfinite(tail.float()).all())
-    out["real_vs_full"] = {k: bool(torch.equal(got[k], ref)) for k, ref in _real(full, core_f, n).items()}
-    out["real_vs_alone"] = {k: bool(torch.equal(got[k], ref)) for k, ref in _real(alone, core_a, n).items()}
+    out["real_vs_full"] = {
+        k: bool(torch.equal(got[k], ref)) for k, ref in _real(full, core_f, n).items()
+    }
+    out["real_vs_alone"] = {
+        k: bool(torch.equal(got[k], ref)) for k, ref in _real(alone, core_a, n).items()
+    }
     # every pool entry the real requests do not own is as it was
     own_s = torch.zeros(base.temporal.shape[0], dtype=torch.bool, device=device)
     own_s[base.slots[:n].long()] = True
     own_r = torch.zeros(base.window.shape[0], dtype=torch.bool, device=device)
     own_r[base.rows[:n].long()] = True
-    out["state_untouched"] = bool(torch.equal(pad.temporal, base.temporal) and torch.equal(pad.conv, base.conv))
-    out["other_slots_untouched"] = all(bool(torch.equal(a[~own_s], b[~own_s])) for a, b in zip(pad.ring, base.ring))
-    out["other_rows_untouched"] = bool(torch.equal(pad.window[~own_r], base.window[~own_r]))
+    out["state_untouched"] = bool(
+        torch.equal(pad.temporal, base.temporal) and torch.equal(pad.conv, base.conv)
+    )
+    out["other_slots_untouched"] = all(
+        bool(torch.equal(a[~own_s], b[~own_s])) for a, b in zip(pad.ring, base.ring)
+    )
+    out["other_rows_untouched"] = bool(
+        torch.equal(pad.window[~own_r], base.window[~own_r])
+    )
     if against is not None:
         prev = against[f"{R}:{npad}"]
-        out["real_vs_against"] = {k: bool(torch.equal(got[k].cpu(), prev[k])) for k in prev}
+        out["real_vs_against"] = {
+            k: bool(torch.equal(got[k].cpu(), prev[k])) for k in prev
+        }
     out["ok"] = (
         out["pad_zero"]
         and out["state_untouched"]
@@ -225,9 +244,15 @@ def main():
     ap.add_argument("--reqs", default="1,2,3,4,5,6,7,8")
     ap.add_argument("--x-scale", type=float, default=1.0)
     ap.add_argument("--out", default="")
-    ap.add_argument("--padded", default=PADDED, help="requests:padded tail cases ('' for none)")
-    ap.add_argument("--pad-save", default="", help="save the padded cases' real outputs here")
-    ap.add_argument("--pad-against", default="", help="their real outputs must equal these")
+    ap.add_argument(
+        "--padded", default=PADDED, help="requests:padded tail cases ('' for none)"
+    )
+    ap.add_argument(
+        "--pad-save", default="", help="save the padded cases' real outputs here"
+    )
+    ap.add_argument(
+        "--pad-against", default="", help="their real outputs must equal these"
+    )
     ap.add_argument("--only-padded", action="store_true")
     args = ap.parse_args()
     device = torch.device("cuda", 0)

@@ -603,6 +603,7 @@ def check_fold(args, rank, tp, group, device) -> bool:
         KDA_HEADS,
         KDA_LOWER_BOUND,
         KDA_PROJ,
+        FlashShard,
     )
     from sgl_amd_mono.glm53_flash.gfx950.kernel import FlashBuild
     from sgl_amd_mono.glm53_flash.gfx950.runner import (
@@ -611,8 +612,6 @@ def check_fold(args, rank, tp, group, device) -> bool:
         FlashLayerOp,
         FlashRuntime,
     )
-
-    from sgl_amd_mono.glm53_flash.gfx950.config import FlashShard
 
     T, D = 4, KDA_DIM
     P, H = KDA_PROJ // tp, KDA_HEADS // tp
@@ -707,6 +706,7 @@ def check_fold(args, rank, tp, group, device) -> bool:
     kinds = {}  # monokernel steps by (kept tokens, the kept tokens' width)
     o_abs = []
     ok, counts = True, {"mono": 0, "sglang": 0, "o": 0, "state": 0}
+
     def flush(r):
         """SGLang's KdaFoldState.flush: fold the kept tokens into the own slot."""
         slot = live[r]
@@ -789,7 +789,9 @@ def check_fold(args, rank, tp, group, device) -> bool:
             x0, res, post, comb = layer_inputs(n, device)
             x0 = rnd(n, HIDDEN).bfloat16()
             idx = torch.tensor(
-                [live[r] for r in chosen for _ in range(T)], dtype=torch.int32, device=device
+                [live[r] for r in chosen for _ in range(T)],
+                dtype=torch.int32,
+                device=device,
             )
             op.launch(x0, res, post, comb, state=state, state_idx=idx)
             rt.advance_step()
@@ -801,7 +803,12 @@ def check_fold(args, rank, tp, group, device) -> bool:
             proj = box(rt, "proj", n * IN_ROWS).view(n, IN_ROWS)
             x = proj[:, : 3 * P].bfloat16().contiguous()
             b = proj[:, 3 * P : 3 * P + H].bfloat16().contiguous()
-            a = box(rt, "gates", n * 2 * P).view(n, 2 * P)[:, :P].bfloat16().contiguous()
+            a = (
+                box(rt, "gates", n * 2 * P)
+                .view(n, 2 * P)[:, :P]
+                .bfloat16()
+                .contiguous()
+            )
             o_mono = (
                 box(rt, "o_in", n * P // 2).view(torch.int32).view(torch.bfloat16)
             ).view(n, H, D)
@@ -1453,8 +1460,6 @@ def check_embed(args, rank, tp, group, device) -> bool:
     rt.close()
     ref_rt.close()
     return same and writes and tables
-
-
 
 
 def _max_diff(a: torch.Tensor, b: torch.Tensor) -> float:

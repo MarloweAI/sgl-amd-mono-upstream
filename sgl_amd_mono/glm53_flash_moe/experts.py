@@ -48,11 +48,22 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Float32, Int32, Int64, T
 
 from sgl_amd_mono.common.mx import FP4, mfma_scaled
-from sgl_amd_mono.common.ops import CM_DEV, CM_NT, CM_SYS, bf16_round, global_ptr, hw_exp2, hw_rcp, ld_i32, rsrc
-from sgl_amd_mono.common.ops import uniform, xred
+from sgl_amd_mono.common.ops import (
+    CM_DEV,
+    CM_NT,
+    CM_SYS,
+    bf16_round,
+    global_ptr,
+    hw_exp2,
+    hw_rcp,
+    ld_i32,
+    rsrc,
+    uniform,
+    xred,
+)
 from sgl_amd_mono.common.plan import kernel_sources
 
-from . import BM, D, MAX_ROWS, TOPK, capacity
+from . import BM, MAX_ROWS, TOPK, D, capacity
 
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
@@ -68,7 +79,9 @@ G2_SPAN = 2  # G2 tiles of a G2 workgroup
 G2_WGS = D // (G2_N * G2_SPAN)  # G2 workgroups of a block
 SH_SPAN = 1  # G2 tiles of a shared-expert G2 workgroup (its dense layout streams slower: more workgroups)
 SH_WGS = D // (G2_N * SH_SPAN)  # G2 workgroups of a shared-expert block
-SH_SLOTS = MAX_ROWS // BM * SH_WGS  # their slots, after the G1 workgroups (the shared blocks are the sort's last)
+SH_SLOTS = (
+    MAX_ROWS // BM * SH_WGS
+)  # their slots, after the G1 workgroups (the shared blocks are the sort's last)
 G2_STEPS = I // 128  # 128-deep MFMA steps of a G2 tile
 # Launch kinds by rows: G1 workgroups of 128 columns from WIDE_ROWS, else 64; below DEEP_ROWS so few blocks stream
 # that a block's G1 -> G2 chain sets the time, and each wave keeps more of its loads in flight. G1 / G2 steps of
@@ -92,7 +105,9 @@ MID_BYTES = MAX_CAP * (MID_ROW + MID_SCALES)
 # banks) and its e8m0
 XL_ROW = MID_ROW // 4 + 4
 XL_SCALES = BM * XL_ROW
-PART_AT = XL_SCALES + BM * MID_SCALES // 4  # the parts variant's G2 staging: 32 rows x 128 columns of bf16
+PART_AT = (
+    XL_SCALES + BM * MID_SCALES // 4
+)  # the parts variant's G2 staging: 32 rows x 128 columns of bf16
 PART_ROW = G2_N // 2 + 4  # its row in dwords, padded
 LDS_WORDS = PART_AT
 # counters, a 128 B line each: the blocks', then the output groups' (16-token tile x 256 columns)
@@ -105,17 +120,27 @@ COUNTER_WORDS = (MAX_BLOCKS + TOKEN_TILES * SLABS) * LINE // 4
 
 def _ld_agent(addr):
     return fx.generic_load(
-        global_ptr(addr), dtype=fx.Int32, memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent"
+        global_ptr(addr),
+        dtype=fx.Int32,
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope="agent",
     )
 
 
 def _st_agent(addr, v):
-    fx.generic_store(global_ptr(addr), fx.Int32(v), memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+    fx.generic_store(
+        global_ptr(addr),
+        fx.Int32(v),
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope="agent",
+    )
 
 
 def _add_agent(addr, v=1):
     """The old value, after an agent-scope add of ``v``."""
-    return fx.Int32(fx.llvm.atomic_add(global_ptr(addr), fx.Int32(v), syncscope="agent"))
+    return fx.Int32(
+        fx.llvm.atomic_add(global_ptr(addr), fx.Int32(v), syncscope="agent")
+    )
 
 
 def _load(r, i, cm=0):
@@ -173,11 +198,15 @@ def _fp4x4(v, scale):
     return fx.Int32(q).to(fx.Int16)
 
 
-SLOTS = TOPK + 1  # a token's routes in the sort (slot field of its sorted ids): TOPK routed, then the shared expert
+SLOTS = (
+    TOPK + 1
+)  # a token's routes in the sort (slot field of its sorted ids): TOPK routed, then the shared expert
 # from PARTS_ROWS rows, the atomic-free combine: G2 stores each route's bf16 rows to parts [token][slot][D], and
 # reduce workgroups after the G2 slots sum each output group once it is complete (deterministic); below, bf16 atomics
 PARTS_ROWS = 32
-PART_ROWS = SLOTS + 1  # a token's rows of parts: its slots', then a 256-column slab's routes' expert ids + 1
+PART_ROWS = (
+    SLOTS + 1
+)  # a token's rows of parts: its slots', then a 256-column slab's routes' expert ids + 1
 ID_SPAN = 16  # dwords of a slab's ids (slot s at dword s)
 
 
@@ -185,7 +214,11 @@ def _bf16_add(a, b):
     """bf16 pairs a + b (packed dwords), each sum rounded to bf16 (RNE)."""
     lo = (a << 16).bitcast(fx.Float32) + (b << 16).bitcast(fx.Float32)
     hi = (a & -65536).bitcast(fx.Float32) + (b & -65536).bitcast(fx.Float32)
-    return fx.Vector.from_elements([lo, hi], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0]
+    return (
+        fx.Vector.from_elements([lo, hi], fx.Float32)
+        .to(fx.BFloat16)
+        .bitcast(fx.Int32)[0]
+    )
 
 
 def _hook_parts(c, token_tile, slab):
@@ -241,13 +274,19 @@ def _hook_parts(c, token_tile, slab):
             sh = parts[TOPK][d]
             lo = (acc << 16).bitcast(fx.Float32) + (sh << 16).bitcast(fx.Float32)
             hi = (acc & -65536).bitcast(fx.Float32) + (sh & -65536).bitcast(fx.Float32)
-            res.append(fx.Vector.from_elements([lo, hi], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0])
+            res.append(
+                fx.Vector.from_elements([lo, hi], fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)[0]
+            )
         out = fx.Vector.from_elements(res, fx.Int32)
         bo.buffer_store(out, ro, (row * (D * 2) + col) // 4)
         pushed.append((out, (row * (D * 2) + col) // 4))
     zero = fx.Vector.filled(4, 0, fx.Int32)
     for h in range_constexpr(3):
-        bo.buffer_store(zero, rp, idw + h * 4, mask=tid % 16 == 0, cache_modifier=CM_DEV)
+        bo.buffer_store(
+            zero, rp, idw + h * 4, mask=tid % 16 == 0, cache_modifier=CM_DEV
+        )
     return pushed
 
 
@@ -287,8 +326,14 @@ def hook(c, token_tile, slab):
         res = []
         for d in range_constexpr(4):
             lo = (o[d] << 16).bitcast(fx.Float32) + (sh[d] << 16).bitcast(fx.Float32)
-            hi = (o[d] & -65536).bitcast(fx.Float32) + (sh[d] & -65536).bitcast(fx.Float32)
-            res.append(fx.Vector.from_elements([lo, hi], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0])
+            hi = (o[d] & -65536).bitcast(fx.Float32) + (sh[d] & -65536).bitcast(
+                fx.Float32
+            )
+            res.append(
+                fx.Vector.from_elements([lo, hi], fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)[0]
+            )
         bo.buffer_store(fx.Vector.from_elements(res, fx.Int32), ro, w)
 
 
@@ -307,7 +352,9 @@ def _w_load(c, rg, kc, k):
     expert's row-major rows (a row's 128 B line serves two K steps: cached)."""
     lane = c["lane"]
     if const_expr(c["sh"]):
-        return _load(c["rw"], (rg * 16 + lane % 16) * (k // 8) + kc * 16 + (lane // 16) * 4)
+        return _load(
+            c["rw"], (rg * 16 + lane % 16) * (k // 8) + kc * 16 + (lane // 16) * 4
+        )
     return _load(c["rw"], rg * (2 * k) + kc * 256 + lane * 4, cm=CM_NT)
 
 
@@ -320,7 +367,14 @@ def _s_word(c, rg, kc, k):
     shift = (lane // 16) * 8
     word = fx.Int32(0)
     for j in range_constexpr(2):
-        v = fx.Vector(bo.buffer_load(c["rs"], ((rg + j) * 16 + lane % 16) * (k // 128) + kc // 2 * 2, 2, T.i32))
+        v = fx.Vector(
+            bo.buffer_load(
+                c["rs"],
+                ((rg + j) * 16 + lane % 16) * (k // 128) + kc // 2 * 2,
+                2,
+                T.i32,
+            )
+        )
         for h in range_constexpr(2):
             word = word | (((v[h] >> shift) & 0xFF) << (8 * (h * 2 + j)))
     return word
@@ -331,7 +385,11 @@ def _s_word1(c, rg, kc, k):
     if const_expr(not c["sh"]):
         return _s_word(c, rg - rg % 2, kc, k) >> ((rg % 2) * 8)
     lane = c["lane"]
-    v = fx.Vector(bo.buffer_load(c["rs"], (rg * 16 + lane % 16) * (k // 128) + kc // 2 * 2, 2, T.i32))
+    v = fx.Vector(
+        bo.buffer_load(
+            c["rs"], (rg * 16 + lane % 16) * (k // 128) + kc // 2 * 2, 2, T.i32
+        )
+    )
     shift = (lane // 16) * 8
     return ((v[0] >> shift) & 0xFF) | (((v[1] >> shift) & 0xFF) << 16)
 
@@ -350,7 +408,11 @@ def _g1_loads(c, step):
     (even steps) the gate / up scale dwords of the step pair."""
     lane, kc = c["lane"], step
     nj = 2 if c["wide"] else 1
-    w = [_w_load(c, c["rg"] + u * (I // 16) + j, kc, D) for u in range(2) for j in range(nj)]
+    w = [
+        _w_load(c, c["rg"] + u * (I // 16) + j, kc, D)
+        for u in range(2)
+        for j in range(nj)
+    ]
     x = [_load(c["ra"], t * (D // 8) + kc * 16 + (lane // 16) * 4) for t in c["toks"]]
     xs = [_load_byte(c["ras"], t * (D // 32) + kc * 4 + lane // 16) for t in c["toks"]]
     s = None
@@ -369,10 +431,17 @@ def _g1_epilogue(c, blk, nt, acc):
     neg = -c["limit"]
     rm = rsrc(c["args"]["mid"], MID_BYTES)
     sh = c["sh"]
-    act = (lambda g_, u_: _silu_shared(g_, u_, c["limit"])) if sh else (lambda g_, u_: _silu(g_, u_, neg))
+    act = (
+        (lambda g_, u_: _silu_shared(g_, u_, c["limit"]))
+        if sh
+        else (lambda g_, u_: _silu(g_, u_, neg))
+    )
     vals, amax = [], []
     for rt in range_constexpr(2):
-        v = [[bf16_round(act(acc[0][j][rt][i], acc[1][j][rt][i])) for i in range(4)] for j in range(nj)]
+        v = [
+            [bf16_round(act(acc[0][j][rt][i], acc[1][j][rt][i])) for i in range(4)]
+            for j in range(nj)
+        ]
         a = fx.Float32(0.0 if sh else 1e-10)
         for j in range_constexpr(nj):
             for i in range_constexpr(4):
@@ -388,12 +457,29 @@ def _g1_epilogue(c, blk, nt, acc):
         row = blk * BM + rt * 16 + lane % 16
         a = amax[rt]
         if const_expr(not wide):
-            a = fx.max(a, fx.ptr_load(lds + (((w ^ 1) * 2 + rt) * 16 + lane % 16)).bitcast(fx.Float32))
+            a = fx.max(
+                a,
+                fx.ptr_load(lds + (((w ^ 1) * 2 + rt) * 16 + lane % 16)).bitcast(
+                    fx.Float32
+                ),
+            )
         e = _e8m0_even(a) if const_expr(sh) else _e8m0_ceil(a)
         scale = (e << 23).bitcast(fx.Float32)
         for j in range_constexpr(nj):
-            off = row * MID_ROW + nt * (_g1n(c) // 2) + w * (8 * nj) + j * 8 + (lane // 16) * 2
-            bo.buffer_store(_fp4x4(vals[rt][j], scale), rm, off, cache_modifier=CM_SYS, offset_is_bytes=True)
+            off = (
+                row * MID_ROW
+                + nt * (_g1n(c) // 2)
+                + w * (8 * nj)
+                + j * 8
+                + (lane // 16) * 2
+            )
+            bo.buffer_store(
+                _fp4x4(vals[rt][j], scale),
+                rm,
+                off,
+                cache_modifier=CM_SYS,
+                offset_is_bytes=True,
+            )
         writer = (lane < 16) if wide else ((lane < 16) & (w % 2 == 0))
         bo.buffer_store(
             e.to(fx.Int8), rm, MID_SCALE_AT + row * MID_SCALES + nt * (_g1n(c) // 32) + (w if wide else w // 2),
@@ -419,12 +505,18 @@ def _g1_tile(c, blk, nt, e, sh):
         # the shared expert's activations: x quantized with even scales
         "ra": rsrc(a["a1e"] if sh else a["a1"], fx.Int64(c["m"]) * (D // 2)),
         "ras": rsrc(a["a1es"] if sh else a["a1s"], fx.Int64(c["m"]) * (D // 32)),
-        "toks": [ld_i32(a["sids"], blk * BM + rt * 16 + lane % 16) & 0xFFFFFF for rt in range(2)],
-        "rg": nt * (_g1n(c) // 16) + (2 if c["wide"] else 1) * w,  # the wave's first gate row group
+        "toks": [
+            ld_i32(a["sids"], blk * BM + rt * 16 + lane % 16) & 0xFFFFFF
+            for rt in range(2)
+        ],
+        "rg": nt * (_g1n(c) // 16)
+        + (2 if c["wide"] else 1) * w,  # the wave's first gate row group
     }
     zero = fx.Vector.filled(4, 0.0, fx.Float32)
     nj = 2 if c["wide"] else 1
-    acc = [[[zero, zero] for _ in range(nj)] for _ in range(2)]  # [gate / up][j][row tile]
+    acc = [
+        [[zero, zero] for _ in range(nj)] for _ in range(2)
+    ]  # [gate / up][j][row tile]
     pf = c["pf"][0]
     pend = [_g1_loads(k, s) for s in range(pf)]
     sc = None
@@ -442,10 +534,23 @@ def _g1_tile(c, blk, nt, e, sh):
             for j in range_constexpr(nj):
                 for rt in range_constexpr(2):
                     acc[u][j][rt] = mfma_scaled(
-                        wv[u * nj + j], x[rt], acc[u][j][rt], sc[u], xs[rt], FP4, FP4, (step % 2) * 2 + j, 0
+                        wv[u * nj + j],
+                        x[rt],
+                        acc[u][j][rt],
+                        sc[u],
+                        xs[rt],
+                        FP4,
+                        FP4,
+                        (step % 2) * 2 + j,
+                        0,
                     )
         rocdl.sched_barrier(0)
-    _g1_epilogue(k, blk, nt, [[[[v[i] for i in range(4)] for v in a2] for a2 in a1] for a1 in acc])
+    _g1_epilogue(
+        k,
+        blk,
+        nt,
+        [[[[v[i] for i in range(4)] for v in a2] for a2 in a1] for a1 in acc],
+    )
     _store_done()
     _count_block(c, a["ws"] + fx.Int64(blk * LINE))
 
@@ -483,7 +588,9 @@ def _group_rows(c, blk):
     a, tid = c["args"], c["tid"]
     row = blk * BM + fx.min(tid, BM - 1)
     tok = ld_i32(a["sids"], row) & 0xFFFFFF
-    prev = ld_i32(a["sids"], row - (tid > 0).select(fx.Int32(1), fx.Int32(0))) & 0xFFFFFF
+    prev = (
+        ld_i32(a["sids"], row - (tid > 0).select(fx.Int32(1), fx.Int32(0))) & 0xFFFFFF
+    )
     tile = tok // 16
     # a block's rows are one expert's routes in token order, padding last: a tile's first row starts it
     first = (tid < BM) & (tok < c["m"]) & ((tid == 0) | (prev // 16 != tile))
@@ -503,7 +610,11 @@ def _arrive_groups(c, q, span, rows):
         # the parts variant: a reduce workgroup waits for the group instead
         for h in range_constexpr(nsl):
             if first:
-                _add_agent(c["args"]["ws"] + fx.Int64(GROUP_AT + (tile * SLABS + s0 + h) * LINE), add)
+                _add_agent(
+                    c["args"]["ws"]
+                    + fx.Int64(GROUP_AT + (tile * SLABS + s0 + h) * LINE),
+                    add,
+                )
         return
     for h in range_constexpr(nsl):
         done = fx.Int32(-1)
@@ -537,7 +648,10 @@ def _g2_loads(c, step):
 def _live_rows(c, blk):
     """Whether each of this thread's 4 intermediate rows (tid // 32 + 8 i) holds a route (pad rows: token M)."""
     a = c["args"]
-    return [(ld_i32(a["sids"], blk * BM + c["tid"] // 32 + 8 * i) & 0xFFFFFF) < c["m"] for i in range(4)]
+    return [
+        (ld_i32(a["sids"], blk * BM + c["tid"] // 32 + 8 * i) & 0xFFFFFF) < c["m"]
+        for i in range(4)
+    ]
 
 
 def _g2_stage(c, blk, live):
@@ -546,10 +660,20 @@ def _g2_stage(c, blk, live):
     tid, lds = c["tid"], c["lds"]
     rm = rsrc(c["args"]["mid"], MID_BYTES)
     got = [
-        _load(rm, live[i].select(blk * (BM * MID_ROW // 4) + (tid + THREADS * i) * 4, fx.Int32(MID_BYTES)), cm=CM_DEV)
+        _load(
+            rm,
+            live[i].select(
+                blk * (BM * MID_ROW // 4) + (tid + THREADS * i) * 4, fx.Int32(MID_BYTES)
+            ),
+            cm=CM_DEV,
+        )
         for i in range(4)
     ]
-    sw = _load(rm, MID_SCALE_AT // 4 + blk * (BM * MID_SCALES // 4) + fx.min(tid, 63) * 4, cm=CM_DEV)
+    sw = _load(
+        rm,
+        MID_SCALE_AT // 4 + blk * (BM * MID_SCALES // 4) + fx.min(tid, 63) * 4,
+        cm=CM_DEV,
+    )
     for i in range_constexpr(4):
         u = tid + THREADS * i
         fx.ptr_store(got[i], lds + ((u // 32) * XL_ROW + (u % 32) * 4))
@@ -562,8 +686,12 @@ def _g2_x(c, rt, kc):
     lane, lds = c["lane"], c["lds"]
     r = rt * 16 + lane % 16
     v4i = fx.Vector.make_type(4, fx.Int32)
-    x = fx.Vector(fx.ptr_load(lds + (r * XL_ROW + kc * 16 + (lane // 16) * 4), result_type=v4i))
-    return x, fx.ptr_load(lds + (XL_SCALES + r * (MID_SCALES // 4) + kc)) >> ((lane // 16) * 8)
+    x = fx.Vector(
+        fx.ptr_load(lds + (r * XL_ROW + kc * 16 + (lane // 16) * 4), result_type=v4i)
+    )
+    return x, fx.ptr_load(lds + (XL_SCALES + r * (MID_SCALES // 4) + kc)) >> (
+        (lane // 16) * 8
+    )
 
 
 def _g2_parts(c, acc, tws, n):
@@ -576,11 +704,16 @@ def _g2_parts(c, acc, tws, n):
         for j in range_constexpr(2):
             pairs = [
                 fx.Vector.from_elements(
-                    [acc[j][rt][2 * p] * tws[rt], acc[j][rt][2 * p + 1] * tws[rt]], fx.Float32
-                ).to(fx.BFloat16).bitcast(fx.Int32)[0]
+                    [acc[j][rt][2 * p] * tws[rt], acc[j][rt][2 * p + 1] * tws[rt]],
+                    fx.Float32,
+                )
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)[0]
                 for p in range(2)
             ]
-            at = (rt * 16 + lane % 16) * PART_ROW + (wave * 32 + j * 16 + (lane // 16) * 4) // 2
+            at = (rt * 16 + lane % 16) * PART_ROW + (
+                wave * 32 + j * 16 + (lane // 16) * 4
+            ) // 2
             fx.ptr_store(fx.Vector.from_elements(pairs, fx.Int32), st + at)
     gpu.barrier()
     v4i = fx.Vector.make_type(4, fx.Int32)
@@ -588,12 +721,23 @@ def _g2_parts(c, acc, tws, n):
     for h in range_constexpr(2):
         tok, slot = c["wrows"][h]
         r = tid // 16 + 16 * h
-        v = fx.Vector(fx.ptr_load(st + (r * PART_ROW + (tid % 16) * 4), result_type=v4i))
+        v = fx.Vector(
+            fx.ptr_load(st + (r * PART_ROW + (tid % 16) * 4), result_type=v4i)
+        )
         off = (tok * PART_ROWS + slot) * (D * 2) + col0 * 2 + (tid % 16) * 16
         bo.buffer_store(v, rp, off, cache_modifier=CM_DEV, offset_is_bytes=True)
         if const_expr(n == 0):
-            at = (tok * PART_ROWS + SLOTS) * (D * 2) + ((col0 // 256) * ID_SPAN + slot) * 4
-            bo.buffer_store(c["e32"] + 1, rp, at, mask=tid % 16 == 0, cache_modifier=CM_DEV, offset_is_bytes=True)
+            at = (tok * PART_ROWS + SLOTS) * (D * 2) + (
+                (col0 // 256) * ID_SPAN + slot
+            ) * 4
+            bo.buffer_store(
+                c["e32"] + 1,
+                rp,
+                at,
+                mask=tid % 16 == 0,
+                cache_modifier=CM_DEV,
+                offset_is_bytes=True,
+            )
 
 
 def _g2_combine(c, acc, toks, tws, ro, n):
@@ -610,13 +754,18 @@ def _g2_combine(c, acc, toks, tws, ro, n):
             off = toks[rt] * (D * 2) + col * 2
             pairs = [
                 fx.Vector.from_elements(
-                    [acc[j][rt][2 * p] * tws[rt], acc[j][rt][2 * p + 1] * tws[rt]], fx.Float32
+                    [acc[j][rt][2 * p] * tws[rt], acc[j][rt][2 * p + 1] * tws[rt]],
+                    fx.Float32,
                 ).to(fx.BFloat16)
                 for p in range(2)
             ]
             if const_expr(c["sh"]):
-                both = fx.Vector.from_elements([pairs[p].bitcast(fx.Int32)[0] for p in range(2)], fx.Int32)
-                bo.buffer_store(both, rsh, off, cache_modifier=CM_SYS, offset_is_bytes=True)
+                both = fx.Vector.from_elements(
+                    [pairs[p].bitcast(fx.Int32)[0] for p in range(2)], fx.Int32
+                )
+                bo.buffer_store(
+                    both, rsh, off, cache_modifier=CM_SYS, offset_is_bytes=True
+                )
             else:
                 for p in range_constexpr(2):
                     rocdl.raw_ptr_buffer_atomic_fadd(pairs[p], ro, off + 4 * p, 0)
@@ -631,7 +780,8 @@ def _g2_tile(c, blk, q, e, sh):
     k = {
         **k,
         **_srcs(k, a["w2"], a["s2"], a["w2sh"], a["s2sh"], e, W2_BYTES, S2_BYTES),
-        "rg": q * (span * G2_N // 16) + 2 * wave,  # the wave's first w2 row group (16 output columns)
+        "rg": q * (span * G2_N // 16)
+        + 2 * wave,  # the wave's first w2 row group (16 output columns)
     }
     steps = span * G2_STEPS
     pf = c["pf"][1]
@@ -660,7 +810,9 @@ def _g2_tile(c, blk, q, e, sh):
         for rt in range_constexpr(2):
             xv, xsc = _g2_x(c, rt, kc)
             for j in range_constexpr(2):
-                acc[j][rt] = mfma_scaled(w[j], xv, acc[j][rt], sc, xsc, FP4, FP4, (kc % 2) * 2 + j, 0)
+                acc[j][rt] = mfma_scaled(
+                    w[j], xv, acc[j][rt], sc, xsc, FP4, FP4, (kc % 2) * 2 + j, 0
+                )
         if const_expr(kc == G2_STEPS - 1):
             _g2_combine(k, acc, toks, tws, ro, step // G2_STEPS)
             acc = [[zero, zero] for _ in range(2)]
@@ -719,7 +871,9 @@ def _reduce(c, r):
         gpu.barrier()
         pushed = _hook_parts(c, tile, slab)
         if const_expr(c["push"]):
-            if slab < c["push"]:  # the first push_slabs slabs only (a workgroup-uniform branch)
+            if (
+                slab < c["push"]
+            ):  # the first push_slabs slabs only (a workgroup-uniform branch)
                 _push(c, tile, slab, pushed)
 
 
@@ -765,7 +919,12 @@ def build(kind: str, parts: bool = False, push: int = 0):
     class Lds:
         words: fx.Array[fx.Int32, LDS_WORDS + (BM * PART_ROW if parts else 0), 16]
 
-    name = "glm53f_moe_experts_" + kind + ("_parts" if parts else "") + (f"_push{push}" if push else "")
+    name = (
+        "glm53f_moe_experts_"
+        + kind
+        + ("_parts" if parts else "")
+        + (f"_push{push}" if push else "")
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kexperts(
@@ -800,11 +959,41 @@ def build(kind: str, parts: bool = False, push: int = 0):
     ):  # fmt: skip
         _ = keyed
         kexperts(
-            a1, a1s, a1e, a1es, sids, sw, seids, nvalid, w13, w2, s13, s2, w13sh, s13sh, w2sh, s2sh, out, shared, mid,
-            ws, target, m, blocks, limit, epoch_ptr, peer_out, peer_flags,
+            a1,
+            a1s,
+            a1e,
+            a1es,
+            sids,
+            sw,
+            seids,
+            nvalid,
+            w13,
+            w2,
+            s13,
+            s2,
+            w13sh,
+            s13sh,
+            w2sh,
+            s2sh,
+            out,
+            shared,
+            mid,
+            ws,
+            target,
+            m,
+            blocks,
+            limit,
+            epoch_ptr,
+            peer_out,
+            peer_flags,
         ).launch(
-            grid=(blocks * (I // (128 if wide else 64) + G2_WGS) + SH_SLOTS + (TOKEN_TILES * SLABS if parts else 0),),
-            block=(THREADS,), stream=stream,
+            grid=(
+                blocks * (I // (128 if wide else 64) + G2_WGS)
+                + SH_SLOTS
+                + (TOKEN_TILES * SLABS if parts else 0),
+            ),
+            block=(THREADS,),
+            stream=stream,
         )
 
     return launch
@@ -823,7 +1012,9 @@ def workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     )
 
 
-def tile_targets(sorted_ids: torch.Tensor, num_valid_ids: torch.Tensor, m: int) -> torch.Tensor:
+def tile_targets(
+    sorted_ids: torch.Tensor, num_valid_ids: torch.Tensor, m: int
+) -> torch.Tensor:
     """int32 [16]: 2 x the sorted blocks holding a route of a token of each 16-token tile (static shapes, so it
     captures in a graph)."""
     rows = sorted_ids.view(-1, BM)
@@ -831,7 +1022,9 @@ def tile_targets(sorted_ids: torch.Tensor, num_valid_ids: torch.Tensor, m: int) 
     blk = torch.arange(rows.shape[0], device=rows.device).unsqueeze(1)
     live = (tok < m) & (blk * BM < num_valid_ids[0])
     tile = torch.where(live, tok // 16, TOKEN_TILES).long()
-    hit = torch.zeros(rows.shape[0], TOKEN_TILES + 1, dtype=torch.int32, device=rows.device).scatter_(1, tile, 1)
+    hit = torch.zeros(
+        rows.shape[0], TOKEN_TILES + 1, dtype=torch.int32, device=rows.device
+    ).scatter_(1, tile, 1)
     return (hit[:, :TOKEN_TILES].sum(0) * 2).to(torch.int32)
 
 
@@ -869,16 +1062,30 @@ def experts(
     and then the epoch to its flag. Returns ``moe_buf``."""
     m = a1.shape[0]
     blocks = sorted_expert_ids.shape[0]
-    assert 1 <= m <= MAX_ROWS and blocks <= MAX_BLOCKS and sorted_ids.shape[0] == blocks * BM
+    assert (
+        1 <= m <= MAX_ROWS
+        and blocks <= MAX_BLOCKS
+        and sorted_ids.shape[0] == blocks * BM
+    )
     assert w13.shape[0] == NE and w13.numel() * w13.element_size() == NE * W13_BYTES
     assert w2.numel() * w2.element_size() == NE * W2_BYTES and moe_buf.shape == (m, D)
-    assert w13_shared.numel() * w13_shared.element_size() == W13_BYTES and w13_shared_scale.numel() == S13_BYTES
-    assert w2_shared.numel() * w2_shared.element_size() == W2_BYTES and w2_shared_scale.numel() == S2_BYTES
+    assert (
+        w13_shared.numel() * w13_shared.element_size() == W13_BYTES
+        and w13_shared_scale.numel() == S13_BYTES
+    )
+    assert (
+        w2_shared.numel() * w2_shared.element_size() == W2_BYTES
+        and w2_shared_scale.numel() == S2_BYTES
+    )
     counters, mid, shared_rows, parts = workspace(a1.device)
     use_parts = m >= PARTS_ROWS
     rows_out = parts if use_parts else shared_rows
-    assert push is None or use_parts, "the push build covers the atomic-free combine only"
-    peer_out, peer_flags, epoch = push if push is not None else (moe_buf, counters, counters)
+    assert push is None or use_parts, (
+        "the push build covers the atomic-free combine only"
+    )
+    peer_out, peer_flags, epoch = (
+        push if push is not None else (moe_buf, counters, counters)
+    )
     assert push_slabs in (12, 16)
     kind = "wide" if m >= WIDE_ROWS else "narrow" if m >= DEEP_ROWS else "deep"
     build(kind, use_parts, push_slabs if push is not None else 0)(

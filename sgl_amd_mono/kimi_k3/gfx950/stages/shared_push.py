@@ -57,7 +57,9 @@ OT = SL // TN  # tiles an owner's slice a tile row
 TU = TN // 8  # 16 B units a tile row
 PUSH_NT = 512  # the standalone push: a tile's 16 B unit a thread
 PUSH_BLOCKS = 32
-SPLIT_NT = SHARED // 8  # split: a gathered shared unit a thread, the first LATENT / 8 a latent unit too
+SPLIT_NT = (
+    SHARED // 8
+)  # split: a gathered shared unit a thread, the first LATENT / 8 a latent unit too
 SPLIT_BLOCKS = 256
 FLAG_T0 = 64  # split: the threads that poll the row's 7 x OT tile flags (wave 0 runs the latent reduce)
 SUM_T0 = 192  # split: the threads that sum this rank's slice, a 16 B unit each
@@ -124,7 +126,12 @@ def push_tile(c, out, ld, tm, tn, m, tid, nthreads, max_rows):
         u = j % TU
         if (j < TM * TU) & (t < m) & (owner != c["rank"]):
             v = _ld4(out, t * (ld // 2) + tn * (TN // 2) + 4 * u)
-            _st4(v, dst, slot_word(c["rank"], t, (tn % OT) * (TN // 2) + 4 * u, max_rows), CM_SYS)
+            _st4(
+                v,
+                dst,
+                slot_word(c["rank"], t, (tn % OT) * (TN // 2) + 4 * u, max_rows),
+                CM_SYS,
+            )
 
 
 @flyc.jit
@@ -151,7 +158,9 @@ def build_push(launches, max_rows=MAX_ROWS, blocks=PUSH_BLOCKS, emulate=False):
     grid = blocks * TP if emulate else blocks
 
     @flyc.kernel(name=name, known_block_size=[PUSH_NT, 1, 1])
-    def push_kernel(xs: Int64, m: Int32, peers: Int64, rank_arg: Int32, epoch: Int64, slot: Int32):
+    def push_kernel(
+        xs: Int64, m: Int32, peers: Int64, rank_arg: Int32, epoch: Int64, slot: Int32
+    ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         if const_expr(emulate):
             rank = uniform(bid // blocks)
@@ -163,7 +172,9 @@ def build_push(launches, max_rows=MAX_ROWS, blocks=PUSH_BLOCKS, emulate=False):
         tiles_n = SHARED // TN
         tiles = (m + TM - 1) // TM * tiles_n
         for it in range(bid, tiles, blocks):
-            push_tile(c, xs, SHARED, it // tiles_n, it % tiles_n, m, tid, PUSH_NT, max_rows)
+            push_tile(
+                c, xs, SHARED, it // tiles_n, it % tiles_n, m, tid, PUSH_NT, max_rows
+            )
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         for it in range(bid, tiles, blocks):
@@ -175,7 +186,9 @@ def build_push(launches, max_rows=MAX_ROWS, blocks=PUSH_BLOCKS, emulate=False):
         stream: fx.Stream = fx.Stream(None),
     ):  # noqa: B008  # fmt: skip
         _ = keyed
-        push_kernel(xs, m, peers, rank, epoch, slot).launch(grid=(grid,), block=(PUSH_NT,), stream=stream)
+        push_kernel(xs, m, peers, rank, epoch, slot).launch(
+            grid=(grid,), block=(PUSH_NT,), stream=stream
+        )
 
     _PUSH_BUILDS[key] = launch
     return launch
@@ -193,7 +206,11 @@ def slice_sum(c, t, q, xs, ag_s, out_slice, max_rows):
     for src in range_constexpr(TP):
         v = _ld4(rs, slot_word(src, t, 4 * q, max_rows), CM_SYS)
         mine = rank == src
-        parts.append(fx.Vector.from_elements([mine.select(own[e], v[e]) for e in range(4)], fx.Int32))
+        parts.append(
+            fx.Vector.from_elements(
+                [mine.select(own[e], v[e]) for e in range(4)], fx.Int32
+            )
+        )
     acc = f8(parts[0])
     for src in range_constexpr(1, TP):
         nxt = f8(parts[src])
@@ -234,8 +251,16 @@ def split_row(c, t, a, red, max_rows, eps, gather):
         slice_sum(c, t, q, a["xs"], ag_s, None if gather else a["out_s"], max_rows)
     if const_expr(gather):
         srow = t * (SHARED // 2)
-        _st4(poll_sent4(c["ag_s_own"].value, [srow + 4 * tid])[0], a["out_s"] + fx.Int64(srow) * 4, 4 * tid)
-    wv = fx.Vector(bo.buffer_load(rsrc(a["wl"]), 4 * fx.min(tid, LATENT // 8 - 1), vec_width=4, dtype=T.i32))
+        _st4(
+            poll_sent4(c["ag_s_own"].value, [srow + 4 * tid])[0],
+            a["out_s"] + fx.Int64(srow) * 4,
+            4 * tid,
+        )
+    wv = fx.Vector(
+        bo.buffer_load(
+            rsrc(a["wl"]), 4 * fx.min(tid, LATENT // 8 - 1), vec_width=4, dtype=T.i32
+        )
+    )
     lrow = t * (LATENT // 2)
     zero = fx.Float32(0.0)
     if lat:
@@ -258,14 +283,20 @@ def split_row(c, t, a, red, max_rows, eps, gather):
     scale = hw_rsq(ss * (1.0 / LATENT) + eps)
     if lat:
         ws = f8(wv)
-        _st4(words8([s8[e] * scale * ws[e] for e in range(8)]), a["out_n"] + fx.Int64(lrow) * 4, 4 * tid)
+        _st4(
+            words8([s8[e] * scale * ws[e] for e in range(8)]),
+            a["out_n"] + fx.Int64(lrow) * 4,
+            4 * tid,
+        )
     gpu.barrier()
 
 
 _SPLIT_BUILDS: dict = {}
 
 
-def build_split(eps, launches, max_rows=MAX_ROWS, blocks=SPLIT_BLOCKS, emulate=False, gather=True):
+def build_split(
+    eps, launches, max_rows=MAX_ROWS, blocks=SPLIT_BLOCKS, emulate=False, gather=True
+):
     """The launch: ``launch(xl, xs, wl, out_l, out_s, out_n, m, peers, rank, epoch, slot, stream=)``:
     this rank's latent [m, LATENT] and shared [m, SHARED] partials (bf16, contiguous rows; the shared
     one pushed by ``push_tile`` / ``flag_tile`` with the same slot) -> the sums out_l / out_s and out_n = the
@@ -278,7 +309,9 @@ def build_split(eps, launches, max_rows=MAX_ROWS, blocks=SPLIT_BLOCKS, emulate=F
         return _SPLIT_BUILDS[key]
     offs, half = layout(max_rows)
     fo = 2 * half
-    name = f"k3_moe_split_r{max_rows}_b{blocks}_l{launches}_e{int(emulate)}_g{int(gather)}"
+    name = (
+        f"k3_moe_split_r{max_rows}_b{blocks}_l{launches}_e{int(emulate)}_g{int(gather)}"
+    )
     grid = blocks * TP if emulate else blocks
 
     @fx.struct
@@ -303,11 +336,22 @@ def build_split(eps, launches, max_rows=MAX_ROWS, blocks=SPLIT_BLOCKS, emulate=F
             rank = rank_arg
         own = load_ptr64(peers, rank)
         with guard.scope(
-            guard.Guard(epoch, own=own, peers=peers, rank=rank, npes=TP, flags_offset=fo)
+            guard.Guard(
+                epoch, own=own, peers=peers, rank=rank, npes=TP, flags_offset=fo
+            )
         ):
             red = fx.SharedAllocator().allocate(Red).peek().v.ptr
-            c = coll.region_context(peers, rank, epoch, slot, offs, half, tid, bid, launches)
-            a = {"xl": xl, "xs": xs, "wl": wl, "out_l": out_l, "out_s": out_s, "out_n": out_n}
+            c = coll.region_context(
+                peers, rank, epoch, slot, offs, half, tid, bid, launches
+            )
+            a = {
+                "xl": xl,
+                "xs": xs,
+                "wl": wl,
+                "out_l": out_l,
+                "out_s": out_s,
+                "out_n": out_n,
+            }
             for t in range(bid, m, blocks):
                 split_row(c, t, a, red, max_rows, eps, gather)
 
@@ -317,9 +361,9 @@ def build_split(eps, launches, max_rows=MAX_ROWS, blocks=SPLIT_BLOCKS, emulate=F
         rank: Int32, epoch: Int64, slot: Int32, stream: fx.Stream = fx.Stream(None),
     ):  # noqa: B008  # fmt: skip
         _ = keyed
-        split_kernel(xl, xs, wl, out_l, out_s, out_n, m, peers, rank, epoch, slot).launch(
-            grid=(grid,), block=(SPLIT_NT,), stream=stream
-        )
+        split_kernel(
+            xl, xs, wl, out_l, out_s, out_n, m, peers, rank, epoch, slot
+        ).launch(grid=(grid,), block=(SPLIT_NT,), stream=stream)
 
     _SPLIT_BUILDS[key] = launch
     return launch

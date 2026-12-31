@@ -78,9 +78,7 @@ def _f4(w):
 
 def lds_words2(ptr, i):
     """Two LDS words at word i (packed bf16 pairs)."""
-    return fx.Vector(
-        fx.ptr_load(ptr + i, result_type=fx.Vector.make_type(2, fx.Int32))
-    )
+    return fx.Vector(fx.ptr_load(ptr + i, result_type=fx.Vector.make_type(2, fx.Int32)))
 
 
 def _slice_item(c, task, i):
@@ -159,9 +157,7 @@ def stage_slice(c, task):
         if const_expr(vals_bf16):
             # every source is bf16: packed pairs hold it exactly
             if live:
-                fx.ptr_store(
-                    bf4_words(v), c["vals"] + (row * COLS + (e % QC) * 4) // 2
-                )
+                fx.ptr_store(bf4_words(v), c["vals"] + (row * COLS + (e % QC) * 4) // 2)
         elif live:
             for j in range_constexpr(4):
                 fx.ptr_store(v[j], c["vals"] + (row * COLS + (e % QC) * 4 + j))
@@ -479,7 +475,9 @@ def stage_mix(c, task):
                 # the drafter's aux hidden: the pre-norm mixture, row t's slot
                 ptr, slot = aux
                 bo.buffer_store(
-                    bf4_words(mixed), rsrc(ptr), (t * AUX_ROW + slot * HIDDEN + c0 + cc) // 2
+                    bf4_words(mixed),
+                    rsrc(ptr),
+                    (t * AUX_ROW + slot * HIDDEN + c0 + cc) // 2,
                 )
     publish(c["put"], c["xrdy"], task, fx.Int32(1), tid == 0)
     gpu.barrier()
@@ -508,7 +506,11 @@ def x_packed_word(t, col, tiles):
     """The word of element (t, col) of x (col a multiple of 2) in the wide KDA
     launch's ``pack_x`` layout over ``tiles`` 16-row tiles: K step of 64, token
     tile, K half, K group of 8, row, 8 K."""
-    i = (((((col // 64) * tiles + t // 16) * 2 + (col % 64) // 32) * 4 + (col % 32) // 8) * 16 + t % 16) * 8
+    i = (
+        ((((col // 64) * tiles + t // 16) * 2 + (col % 64) // 32) * 4 + (col % 32) // 8)
+        * 16
+        + t % 16
+    ) * 8
     return (i + col % 8) // 2
 
 
@@ -533,12 +535,15 @@ def front_slice(c, task):
         live = tt < s
         t = fx.min(tt, s - 1)
         raw = [
-            _raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col) for src in range(nb)
+            _raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
+            for src in range(nb)
         ] + [_raw4(a["prefix"], t * HIDDEN + col)]
         if const_expr(write_idx >= 0):  # noqa: SIM102
             if live:
                 bo.buffer_store(
-                    raw[nb], rsrc(a["blocks"]), (t * a["blk_sm"] + write_idx * a["blk_sr"] + col) // 2
+                    raw[nb],
+                    rsrc(a["blocks"]),
+                    (t * a["blk_sm"] + write_idx * a["blk_sr"] + col) // 2,
                 )
         vs = [_f4(r) for r in raw]
         if live:
@@ -569,7 +574,14 @@ def front_gate(c, t):
     the input_layernorm rstd of the mix -> WGT (ns + 2 values)."""
     ns = c["NS"]
     wgt = c["wgt"]
-    gate_sums(c, c["part"], t, front_nq(ns), True, lambda i, v: c["put"](wgt, t * (ns + 2) + i, v))
+    gate_sums(
+        c,
+        c["part"],
+        t,
+        front_nq(ns),
+        True,
+        lambda i, v: c["put"](wgt, t * (ns + 2) + i, v),
+    )
 
 
 @flyc.jit
@@ -579,12 +591,21 @@ def gate_sums(c, part, t, nq, gram, emit):
     ``gram`` the sources' Gram terms): ``emit(i, v)`` the source weights e_s
     (i < ns), their sum (i = ns) and, under ``gram``, the input_layernorm rstd
     of the mix (i = ns + 1)."""
-    s, ns, tid, lane, wave, red = c["S"], c["NS"], c["tid"], c["lane"], c["wave"], c["red"]
+    s, ns, tid, lane, wave, red = (
+        c["S"],
+        c["NS"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+    )
     pairs = front_pairs(ns)
     if tid < 8 * nq:
         g = tid // nq
         q = tid % nq
-        vals = c["poll"]([(part, ((g * GSL + k) * s + t) * nq + q, 1) for k in range(GSL)])
+        vals = c["poll"](
+            [(part, ((g * GSL + k) * s + t) * nq + q, 1) for k in range(GSL)]
+        )
         fx.ptr_store(sum_polled(vals), red + (g * nq + q))
     gpu.barrier()
     if wave == 0:
@@ -614,9 +635,16 @@ def gate_sums(c, part, t, nq, gram, emit):
             gsum = fx.ptr_load(red + gi)
             for g in range_constexpr(1, 8):
                 gsum = gsum + fx.ptr_load(red + (g * nq + gi))
-            term = mult * fx.ptr_load(red + (EX_OFF + sa)) * fx.ptr_load(red + (EX_OFF + sb)) * gsum
+            term = (
+                mult
+                * fx.ptr_load(red + (EX_OFF + sa))
+                * fx.ptr_load(red + (EX_OFF + sb))
+                * gsum
+            )
             tot = butterfly(term, (32, 16, 8, 4, 2, 1))
-            r = hw_rsq(tot / (den * den) * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]))
+            r = hw_rsq(
+                tot / (den * den) * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"])
+            )
         if lane < ns:
             emit(lane, ex)
         if lane == 0:
@@ -669,12 +697,19 @@ def front_mix(c, task):
             mixed.append(acc / fx.ptr_load(red + (base + ns)))
         xw = bf4_words([mixed[j] * r * wn[j] for j in range(4)])
         if mine:
-            bo.buffer_store(xw, rsrc(c["xbuf"]), x_packed_word(t, c0 + cc, tiles), cache_modifier=CM_DEV)
+            bo.buffer_store(
+                xw,
+                rsrc(c["xbuf"]),
+                x_packed_word(t, c0 + cc, tiles),
+                cache_modifier=CM_DEV,
+            )
             if const_expr(aux is not None):
                 # the drafter's aux hidden: the pre-norm mixture, row t's slot
                 ptr, slot = aux
                 bo.buffer_store(
-                    bf4_words(mixed), rsrc(ptr), (t * AUX_ROW + slot * HIDDEN + c0 + cc) // 2
+                    bf4_words(mixed),
+                    rsrc(ptr),
+                    (t * AUX_ROW + slot * HIDDEN + c0 + cc) // 2,
                 )
     publish(c["put"], c["xrdy"], task, fx.Int32(1), tid == 0)
     gpu.barrier()
@@ -720,7 +755,10 @@ def tail_round_loads(c, task, r):
     a = c["args"]
     col = task * COLS + (tid % QC) * 4
     t = fx.min(r * TAIL_SL + tid // QC, s - 1)
-    return [_raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col) for src in range(nb)]
+    return [
+        _raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
+        for src in range(nb)
+    ]
 
 
 def tail_loads(c, task):
@@ -822,7 +860,10 @@ def row_loads(c, t):
     for r in range(ROW_ROUNDS):
         col = _row_col(c, r)[1]
         blk.append(
-            [_raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col) for src in range(nb)]
+            [
+                _raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
+                for src in range(nb)
+            ]
         )
         wn.append(_raw4(in_nw, col))
     return {"blk": blk, "wn": wn}
@@ -839,9 +880,19 @@ def tail_row(c, t, ld, mark):
     tiles = c["tail"].tiles
     xbuf = tail_arg(c, "x")
     # the stream row (the reduce CTAs' tagged pairs) in flight under TPART's poll
-    specs = [(c["tstream"], (t * HIDDEN + _row_col(c, r)[1]) // 2, 2) for r in range(ROW_ROUNDS)]
+    specs = [
+        (c["tstream"], (t * HIDDEN + _row_col(c, r)[1]) // 2, 2)
+        for r in range(ROW_ROUNDS)
+    ]
     first = c["poll_issue"](specs)
-    gate_sums(c, c["tpart"], t, front_nq(ns), True, lambda i, v: fx.ptr_store(v, red + (WOFF + i)))
+    gate_sums(
+        c,
+        c["tpart"],
+        t,
+        front_nq(ns),
+        True,
+        lambda i, v: fx.ptr_store(v, red + (WOFF + i)),
+    )
     mark()
     pre = c["poll_wait"](specs, first)  # a spec's two words: _f4 reads [0], [1]
     rs = fx.ptr_load(red + (WOFF + ns + 1))
@@ -857,4 +908,6 @@ def tail_row(c, t, ld, mark):
             mixed.append(acc / fx.ptr_load(red + (WOFF + ns)))
         xw = bf4_words([mixed[j] * rs * wn[j] for j in range(4)])
         if live:
-            bo.buffer_store(xw, rsrc(xbuf), x_packed_word(t, col, tiles), cache_modifier=CM_DEV)
+            bo.buffer_store(
+                xw, rsrc(xbuf), x_packed_word(t, col, tiles), cache_modifier=CM_DEV
+            )

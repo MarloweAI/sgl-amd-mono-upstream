@@ -13,8 +13,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.deepseek_v41 import CANDIDATES, HF_CONFIG, draft, wide
+from sgl_amd_mono.deepseek_v41 import CANDIDATES, HF_CONFIG, draft
 from sgl_amd_mono.deepseek_v41 import spec as dsv41
+from sgl_amd_mono.deepseek_v41 import wide
 
 # DeepSeek-V4.1-Flash's layer structure (its config.json)
 FLASH = SimpleNamespace(
@@ -60,7 +61,9 @@ def test_the_plugin_registers_both_specs():
 def test_wide_steps_take_stock_graphs():
     from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
 
-    assert dsv41.SPEC.widths("gfx950") == dsv41.MONO_WIDTHS == draft.SPEC.widths("gfx950")
+    assert (
+        dsv41.SPEC.widths("gfx950") == dsv41.MONO_WIDTHS == draft.SPEC.widths("gfx950")
+    )
     assert sorted(wide.TP_WIDTHS) == [2, 4] and max(wide.WIDTHS) == 384
     for tp in (2, 4):
         widths = dsv41.SPEC.widths_at("gfx950", tp)
@@ -69,7 +72,10 @@ def test_wide_steps_take_stock_graphs():
         stock = [*range(1, 9), *range(10, 33, 2), *range(40, 65, 4)]
         for top in (16, 32, 64):
             sizes = [b for b in stock if b <= top]
-            assert covered_capture_sizes(widths=widths, tokens_per_request=6, sizes=sizes) == sizes
+            assert (
+                covered_capture_sizes(widths=widths, tokens_per_request=6, sizes=sizes)
+                == sizes
+            )
     rows = (60, 96, 108, 192, 240, 384)
     assert [wide.width_class(r) for r in rows] == [96, 96, 192, 192, 384, 384]
 
@@ -126,7 +132,9 @@ def _parallel(tp_size=4, attn_tp_size=4, ca=True):
     """get_parallel() of a plain-TP server, its TP group's custom all-reduce aiter's."""
     comm = SimpleNamespace(disabled=False, custom_reduce_scatter=None) if ca else None
     return SimpleNamespace(
-        tp_size=tp_size, attn_tp_size=attn_tp_size, tp_group=SimpleNamespace(ca_comm=comm)
+        tp_size=tp_size,
+        attn_tp_size=attn_tp_size,
+        tp_group=SimpleNamespace(ca_comm=comm),
     )
 
 
@@ -186,9 +194,14 @@ def test_model_reasons(monkeypatch):
     reasons = dsv41.SPEC.model_disable_reasons(model, hashed, seen)
     assert reasons[0].startswith("layers [0, 1]: no kernels"), reasons
     # the wide seams run gfx950's fake-quant input norm (``SeamStages``)
-    layers[3] = SimpleNamespace(**{**vars(_layer(3)), "fused_rmsnorm_fake_quant": False})
+    layers[3] = SimpleNamespace(
+        **{**vars(_layer(3)), "fused_rmsnorm_fake_quant": False}
+    )
     reasons = dsv41.SPEC.model_disable_reasons(model, FLASH, seen)
-    assert any(r.startswith("layer 3: wide seams run gfx950's fake-quant input norm") for r in reasons), reasons
+    assert any(
+        r.startswith("layer 3: wide seams run gfx950's fake-quant input norm")
+        for r in reasons
+    ), reasons
     layers[3] = _layer(3)
     # K2i's indexers: the candidate blocks REINDEX layers score, SGLang's decode-row query path
     layers[1], layers[5] = _layer(1), _layer(5)

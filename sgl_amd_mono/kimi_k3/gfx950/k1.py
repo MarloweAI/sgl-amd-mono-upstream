@@ -254,7 +254,9 @@ def _unsupported_reasons(layer) -> list[str]:
             and w.dtype == torch.bfloat16
             and w.is_contiguous()
         ):
-            reasons.append("the merged in-projection is not a contiguous bf16 [6288, 7168]")
+            reasons.append(
+                "the merged in-projection is not a contiguous bf16 [6288, 7168]"
+            )
     conv = getattr(attn, "qkv_conv1d", None)
     if conv is None or conv.weight.dim() != 3 or conv.weight.shape[1] != 1:
         shape = None if conv is None else tuple(conv.weight.shape)
@@ -348,7 +350,8 @@ def _packed_w_in(layer, i: int):
 def _wide_reasons(layer) -> list[str]:
     """Why the wide form cannot take this layer: the tensors it reads as raw
     addresses, by the dtype and shape it reads them at."""
-    from sgl_amd_mono.kimi_k3.gfx950.attention import kda, kda_wide as kw
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
 
     attn = layer.self_attn
     inner = getattr(attn, "attn", None)
@@ -509,7 +512,8 @@ def scratch_bytes(rows: int) -> int:
     whatever the allocator placed after the scratch. The wide form's is sized
     for its most requests.
     """
-    from sgl_amd_mono.kimi_k3.gfx950.attention import kda, kda_wide as kw
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
 
     narrow = min(rows, MAX_ROWS)
     need = kda.scratch_bytes(
@@ -648,7 +652,8 @@ def _warmup_wide(runner, packed: K1Layer, prefix, blocks, k2=None) -> None:
     reads and writes slot 0), throwaway outputs; a one-launch layer's inside
     ``k2`` (as ``launch`` takes it)."""
     from sgl_amd_mono.kimi_k3.gfx950 import layer
-    from sgl_amd_mono.kimi_k3.gfx950.attention import kda, kda_wide as kw
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
 
     key, device = packed.key, runner.device
     need = kw.scratch_bytes(key)
@@ -1031,7 +1036,9 @@ def covered(packed: K1Layer, prefix, attn_res, state) -> bool:
     return True
 
 
-def launch(runner, packed: K1Layer, prefix, attn_res, state, k2=None, aux=None) -> torch.Tensor:
+def launch(
+    runner, packed: K1Layer, prefix, attn_res, state, k2=None, aux=None
+) -> torch.Tensor:
     """Run K1 and return this layer's gated core output. A one-launch layer
     runs inside ``k2(core, attn)``, the layer's K2 launch given the core
     buffer and the attention part (``kda_layer.Attn``). ``aux``: the drafter's
@@ -1102,7 +1109,9 @@ def launch(runner, packed: K1Layer, prefix, attn_res, state, k2=None, aux=None) 
     return core
 
 
-def _launch_wide(runner, packed: K1Layer, prefix, attn_res, state, k2=None, aux=None) -> torch.Tensor:
+def _launch_wide(
+    runner, packed: K1Layer, prefix, attn_res, state, k2=None, aux=None
+) -> torch.Tensor:
     """The wide form on this layer's state; returns the gated core output."""
     mi = packed.mamba_idx
     core = _run_wide(
@@ -1134,17 +1143,26 @@ def _run_wide(runner, packed: K1Layer, k2, **kw_args) -> torch.Tensor:
     core and scratch); returns the core. A one-launch layer's runs in ``k2``,
     its core in the runner's scratch."""
     from sgl_amd_mono.kimi_k3.gfx950 import kda_layer, layer
-    from sgl_amd_mono.kimi_k3.gfx950.attention import kda, kda_wide as kw
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
 
     key = packed.key
     if packed.one_launch:
         assert k2 is not None, "a one-launch layer runs in its K2 launch"
         core = kda_layer.core_view(key, runner.scratch)
         vals = kw.launch_values(
-            key, core_out=core, scratch=kda_layer.attn_scratch(key, runner.scratch), **kw_args
+            key,
+            core_out=core,
+            scratch=kda_layer.attn_scratch(key, runner.scratch),
+            **kw_args,
         )
         k2(core, kda_layer.Attn(key=key, vals=vals))
         return core
     core = torch.empty(key.tokens, kda.PROJ, dtype=torch.bfloat16, device=runner.device)
-    kw.kda_wide(key, core_out=core, scratch=layer.scratch_region(runner.scratch, "k1"), **kw_args)
+    kw.kda_wide(
+        key,
+        core_out=core,
+        scratch=layer.scratch_region(runner.scratch, "k1"),
+        **kw_args,
+    )
     return core

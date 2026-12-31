@@ -36,7 +36,11 @@ def make_inputs(m, s, dev):
     def rn(*shape, scale=1.0):
         return torch.randn(*shape, generator=g, device=dev) * scale
 
-    return {"x": rn(TP, m, H, scale=0.3).to(BF), "res": rn(m, H, scale=2.0).to(BF), "bank": rn(m, NB, H, scale=2.0).to(BF)}
+    return {
+        "x": rn(TP, m, H, scale=0.3).to(BF),
+        "res": rn(m, H, scale=2.0).to(BF),
+        "bank": rn(m, NB, H, scale=2.0).to(BF),
+    }
 
 
 def make_weights(dev):
@@ -54,7 +58,19 @@ def stock_read(ar, res, bank, nvb, cw, ow, write):
         attn_res_hip(ar, bank, cw, ow, out, nvb, EPS_S, EPS_O, write_prefix=write)
         return out, ar
     pre = torch.empty_like(ar)
-    attn_res_hip(res, bank, cw, ow, out, nvb, EPS_S, EPS_O, addend=ar, prefix_out=pre, write_prefix=write)
+    attn_res_hip(
+        res,
+        bank,
+        cw,
+        ow,
+        out,
+        nvb,
+        EPS_S,
+        EPS_O,
+        addend=ar,
+        prefix_out=pre,
+        write_prefix=write,
+    )
     return out, pre
 
 
@@ -109,7 +125,9 @@ def check(ca, seam, rank, dev, m, nvb, has_res, write, cw, ow):
         for r in range(1, TP):
             acc = acc + st["x"][r].float()
         bank_o = st["bank"].clone()
-        oo, op = stock_read(acc.to(BF), st["res"] if has_res else None, bank_o, nvb, cw, ow, write)
+        oo, op = stock_read(
+            acc.to(BF), st["res"] if has_res else None, bank_o, nvb, cw, ow, write
+        )
         n["vs_order"] += bad(fo, oo) + bad(fp, op) + bad(bank_f, bank_o)
     return n
 
@@ -142,8 +160,14 @@ def across(v, dev):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--rows", default="54,72,96,120,168", type=lambda s: [int(v) for v in s.split(",")])
-    p.add_argument("--nvb", default="2,4,8", type=lambda s: [int(v) for v in s.split(",")])
+    p.add_argument(
+        "--rows",
+        default="54,72,96,120,168",
+        type=lambda s: [int(v) for v in s.split(",")],
+    )
+    p.add_argument(
+        "--nvb", default="2,4,8", type=lambda s: [int(v) for v in s.split(",")]
+    )
     p.add_argument("--time", action="store_true")
     p.add_argument("--reps", type=int, default=20)
     p.add_argument("--json")
@@ -171,17 +195,38 @@ def main():
     out = {"rank": rank, "check": [], "time": []}
     fails = 0
     for m in a.rows:
-        for nvb, has_res, write in ((1, False, False), (4, True, False), (8, True, False), (2, True, True)):
+        for nvb, has_res, write in (
+            (1, False, False),
+            (4, True, False),
+            (8, True, False),
+            (2, True, True),
+        ):
             stage(rank, f"check m={m} nvb={nvb} res={int(has_res)} write={int(write)}")
             n = check(ca, seam, rank, dev, m, nvb, has_res, write, cw, ow)
-            t = torch.tensor([n["vs_stock"], n["vs_order"], n["bank_vs_stock"]], dtype=torch.int64, device=dev)
+            t = torch.tensor(
+                [n["vs_stock"], n["vs_order"], n["bank_vs_stock"]],
+                dtype=torch.int64,
+                device=dev,
+            )
             dist.all_reduce(t)
             fails += int(t.sum() != 0)
-            out["check"].append({"m": m, "nvb": nvb, "res": has_res, "write": write, "vs_stock": int(t[0]),
-                                 "vs_order": int(t[1]), "bank_vs_stock": int(t[2])})
+            out["check"].append(
+                {
+                    "m": m,
+                    "nvb": nvb,
+                    "res": has_res,
+                    "write": write,
+                    "vs_stock": int(t[0]),
+                    "vs_order": int(t[1]),
+                    "bank_vs_stock": int(t[2]),
+                }
+            )
             if rank == 0:
-                print(f"CHECK m={m:3d} nvb={nvb} res={int(has_res)} write={int(write)} plan={S.plan(m)} "
-                      f"vs_stock={int(t[0])} vs_order={int(t[1])} bank_vs_stock={int(t[2])}", flush=True)
+                print(
+                    f"CHECK m={m:3d} nvb={nvb} res={int(has_res)} write={int(write)} plan={S.plan(m)} "
+                    f"vs_stock={int(t[0])} vs_order={int(t[1])} bank_vs_stock={int(t[2])}",
+                    flush=True,
+                )
 
     if a.time:
         from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
@@ -190,9 +235,21 @@ def main():
 
         def record(name, m, nvb, us):
             med, mx = across(us, dev)
-            out["time"].append({"name": name, "m": m, "nvb": nvb, "us_rank": us, "us_med": med, "us_max": mx})
+            out["time"].append(
+                {
+                    "name": name,
+                    "m": m,
+                    "nvb": nvb,
+                    "us_rank": us,
+                    "us_med": med,
+                    "us_max": mx,
+                }
+            )
             if rank == 0:
-                print(f"TIME {name:14s} m={m:3d} nvb={nvb} med {med:7.2f} us  slowest {mx:7.2f} us", flush=True)
+                print(
+                    f"TIME {name:14s} m={m:3d} nvb={nvb} med {med:7.2f} us  slowest {mx:7.2f} us",
+                    flush=True,
+                )
 
         for m in a.rows:
             st = make_inputs(m, 0, dev)
@@ -204,19 +261,36 @@ def main():
 
                 def fused():
                     for i in range(nl):
-                        seam.read(ins[i], st["res"], st["bank"], nvb, cw, ow, EPS_S, EPS_O)
+                        seam.read(
+                            ins[i], st["res"], st["bank"], nvb, cw, ow, EPS_S, EPS_O
+                        )
 
                 def stock(with_ar=True, with_read=True):
                     def body():
                         for i in range(nl):
                             x = ca.custom_all_reduce(ins[i]) if with_ar else ins[i]
                             if with_read:
-                                attn_res_hip(st["res"], st["bank"], cw, ow, outs[i], nvb, EPS_S, EPS_O, addend=x,
-                                             prefix_out=pres[i])
+                                attn_res_hip(
+                                    st["res"],
+                                    st["bank"],
+                                    cw,
+                                    ow,
+                                    outs[i],
+                                    nvb,
+                                    EPS_S,
+                                    EPS_O,
+                                    addend=x,
+                                    prefix_out=pres[i],
+                                )
+
                     return body
 
-                for name, body in (("fused", fused), ("stock_ar+read", stock()),
-                                   ("stock_ar", stock(with_read=False)), ("stock_read", stock(with_ar=False))):
+                for name, body in (
+                    ("fused", fused),
+                    ("stock_ar+read", stock()),
+                    ("stock_ar", stock(with_read=False)),
+                    ("stock_read", stock(with_ar=False)),
+                ):
                     body()
                     torch.cuda.synchronize()
                     record(name, m, nvb, graph_us(ca, body, a.reps, nl))

@@ -348,7 +348,9 @@ def main():
     if args.against:
         ref_bits = torch.load(args.against, weights_only=True)
         for rows in args.widths:
-            same = {n: torch.equal(bits[rows][n], ref_bits[rows][n]) for n in bits[rows]}
+            same = {
+                n: torch.equal(bits[rows][n], ref_bits[rows][n]) for n in bits[rows]
+            }
             print(f"against {args.against} rows={rows}: {same}", flush=True)
             results[rows]["against"] = same
             if not all(same.values()):

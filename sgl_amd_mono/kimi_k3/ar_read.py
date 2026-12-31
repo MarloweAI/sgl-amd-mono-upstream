@@ -40,7 +40,9 @@ class ArRead:
     output RMSNorm epsilons. Built by every rank in the same
     order, outside graph capture (the peer handshake runs on ``cpu_group``)."""
 
-    def __init__(self, cpu_group, rank: int, device, layers, eps, deadline_s: float = 20.0):
+    def __init__(
+        self, cpu_group, rank: int, device, layers, eps, deadline_s: float = 20.0
+    ):
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
 
@@ -65,7 +67,11 @@ class ArRead:
         ``res`` (None after a write layer's attention read) and the bank [m, blocks, H] (its
         first ``nvb`` snapshots)."""
         m = x.shape[0]
-        assert x.is_contiguous() and bank.is_contiguous() and 1 <= nvb <= min(K.NB_MAX, bank.shape[1])
+        assert (
+            x.is_contiguous()
+            and bank.is_contiguous()
+            and 1 <= nvb <= min(K.NB_MAX, bank.shape[1])
+        )
         assert res is None or (res.is_contiguous() and res.shape == x.shape)
         out = torch.empty_like(x)
         pre = torch.empty_like(x)
@@ -85,7 +91,9 @@ class MoeAr:
     layer's call) and launch. ``layers``: the MoE layers' indices (each its own launch slot); ``eps``:
     routed_expert_norm's epsilon. Built like ``ArRead``."""
 
-    def __init__(self, cpu_group, rank: int, device, layers, eps: float, deadline_s: float = 20.0):
+    def __init__(
+        self, cpu_group, rank: int, device, layers, eps: float, deadline_s: float = 20.0
+    ):
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
         from sgl_amd_mono.kimi_k3.gfx950.stages import ar_norm as N
@@ -98,7 +106,9 @@ class MoeAr:
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
-        self.peer = PeerBuffer(N.moe_peer_bytes(), cpu_group, rank, K.TP, dev, init=N.moe_arm)
+        self.peer = PeerBuffer(
+            N.moe_peer_bytes(), cpu_group, rank, K.TP, dev, init=N.moe_arm
+        )
         self.launch = N.build_moe(float(eps), max(layers) + 1)
 
     def covers(self, rows: int) -> bool:
@@ -108,8 +118,14 @@ class MoeAr:
         """(latent sum, shared sum, RMSNorm of the latent sum with ``w``) from this rank's partials
         latent [m, 3584] and shared [m, 7168] (bf16, contiguous rows)."""
         m = latent.shape[0]
-        assert latent.is_contiguous() and shared.is_contiguous() and shared.shape[0] == m
-        out_l, out_n, out_s = torch.empty_like(latent), torch.empty_like(latent), torch.empty_like(shared)
+        assert (
+            latent.is_contiguous() and shared.is_contiguous() and shared.shape[0] == m
+        )
+        out_l, out_n, out_s = (
+            torch.empty_like(latent),
+            torch.empty_like(latent),
+            torch.empty_like(shared),
+        )
         if layer == self.first:
             self.epoch[0:1].add_(1)
         self.launch(
@@ -125,7 +141,9 @@ class SharedPushAr:
     partials. Its peer buffer, step epoch (bumped at the first MoE layer's ``push_args``) and launch; built
     like ``MoeAr``."""
 
-    def __init__(self, cpu_group, rank: int, device, layers, eps: float, deadline_s: float = 20.0):
+    def __init__(
+        self, cpu_group, rank: int, device, layers, eps: float, deadline_s: float = 20.0
+    ):
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
         from sgl_amd_mono.kimi_k3.gfx950.stages import shared_push as S
@@ -159,8 +177,14 @@ class SharedPushAr:
         """``MoeAr.reduce``'s (latent sum, shared sum, RMSNorm of the latent sum) after this layer's shared
         partial was pushed by a launch given ``push_args(layer)``."""
         m = latent.shape[0]
-        assert latent.is_contiguous() and shared.is_contiguous() and shared.shape[0] == m
-        out_l, out_n, out_s = torch.empty_like(latent), torch.empty_like(latent), torch.empty_like(shared)
+        assert (
+            latent.is_contiguous() and shared.is_contiguous() and shared.shape[0] == m
+        )
+        out_l, out_n, out_s = (
+            torch.empty_like(latent),
+            torch.empty_like(latent),
+            torch.empty_like(shared),
+        )
         self.split_launch(
             _p(latent), _p(shared), _p(w), _p(out_l), _p(out_s), _p(out_n), m, _p(self.peer.addresses),
             self.rank, _p(self.epoch), layer, stream=torch.cuda.current_stream(),
@@ -172,7 +196,9 @@ class SharedPushAr:
         this rank's slice of the shared sum [m, 896] (columns [896 rank, 896 (rank + 1)), contiguous rows),
         RMSNorm of the latent sum), with no gather of the shared sum."""
         m = latent.shape[0]
-        assert latent.is_contiguous() and shared.is_contiguous() and shared.shape[0] == m
+        assert (
+            latent.is_contiguous() and shared.is_contiguous() and shared.shape[0] == m
+        )
         out_l, out_n = torch.empty_like(latent), torch.empty_like(latent)
         out_s = shared.new_empty((m, shared.shape[1] // K.TP))
         self.slice_launch(

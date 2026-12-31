@@ -52,7 +52,10 @@ def graph_us(fn, reps=40):
         g.replay()
     ts = []
     for _ in range(reps):
-        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        a, b = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
         a.record()
         g.replay()
         b.record()
@@ -81,7 +84,9 @@ class _Attn(torch.nn.Module):
         super().__init__()
         merged = w["w_in"].clone()
         self.merged = merged
-        lin = lambda t: SimpleNamespace(weight=torch.nn.Parameter(t, requires_grad=False))  # noqa: E731
+        lin = lambda t: SimpleNamespace(
+            weight=torch.nn.Parameter(t, requires_grad=False)
+        )  # noqa: E731
         self.fused_qkvg_proj = lin(merged[: kc.QKV + kc.PROJ])
         self.fused_qkvg_proj.quant_method = _Plain()
         self.f_a_proj = lin(merged[kc.QKV + kc.PROJ : kc.QKV + kc.PROJ + kc.HD])
@@ -91,11 +96,15 @@ class _Attn(torch.nn.Module):
         self._qkvgbfa_layer = SimpleNamespace(weight=merged)
         self._qkvgbfa_sizes = [kc.QKV + kc.PROJ, kc.HD, kc.NH]
         self.f_b_proj = lin(w["w_fb"])
-        self.attn = SimpleNamespace(conv_weights=w["conv_w"], lower_bound=kc.LB, layer_id=1)
+        self.attn = SimpleNamespace(
+            conv_weights=w["conv_w"], lower_bound=kc.LB, layer_id=1
+        )
         self.A_log, self.dt_bias = w["a_log"], w["dt_bias"]
         self.o_norm = SimpleNamespace(weight=w["on_w"], eps=kc.EPS)
 
-    def forward_pre_o_proj(self, *, hidden_states, positions, forward_batch, zero_allocator):
+    def forward_pre_o_proj(
+        self, *, hidden_states, positions, forward_batch, zero_allocator
+    ):
         x = hidden_states
         m = self.fused_qkvg_proj
         return torch.cat([m.quant_method.apply(m, x, None), x @ self._bfa_w.t()], dim=1)
@@ -111,7 +120,9 @@ def in_place(w, p, gen, dev):
     layer = SimpleNamespace(self_attn=attn)
     x = torch.randn(512, kc.H, generator=gen, device=dev).to(kc.BF)
     fb = SimpleNamespace(forward_mode=SimpleNamespace(is_target_verify=lambda: False))
-    kwargs = dict(hidden_states=x, positions=None, forward_batch=fb, zero_allocator=None)
+    kwargs = dict(
+        hidden_states=x, positions=None, forward_batch=fb, zero_allocator=None
+    )
     want = type(attn).forward_pre_o_proj(attn, **kwargs)
     ptr = attn.merged.data_ptr()
     before = torch.cuda.memory_allocated()
@@ -134,8 +145,12 @@ def main():
     ap.add_argument("--copy", default="")
     ap.add_argument("--layer", type=int, default=4)
     ap.add_argument("--reqs", default="1,2,5,8,9,12,16,17,24,29,30,33,64")
-    ap.add_argument("--time-reqs", default="1,2,4,8,9,10,12,14,16,18,20,22,24,26,28,29,30,48,64")
-    ap.add_argument("--prefill-m", default="256,512,768,1024,1536,2048,3072,4096,8192,16384")
+    ap.add_argument(
+        "--time-reqs", default="1,2,4,8,9,10,12,14,16,18,20,22,24,26,28,29,30,48,64"
+    )
+    ap.add_argument(
+        "--prefill-m", default="256,512,768,1024,1536,2048,3072,4096,8192,16384"
+    )
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     dev = torch.device("cuda")
@@ -143,7 +158,11 @@ def main():
     from sgl_amd_mono.kimi_k3.gfx950 import inproj
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
 
-    w = kc.load_layer(args.copy, args.layer, dev) if args.copy else kc.random_layer(gen, dev)
+    w = (
+        kc.load_layer(args.copy, args.layer, dev)
+        if args.copy
+        else kc.random_layer(gen, dev)
+    )
     out = {"layer": args.layer if args.copy else "random"}
     packed = kw.pack_w_in(w["w_in"])
     p = inproj.InProj(dev)
@@ -179,13 +198,18 @@ def main():
         got = pc.outputs()
         case = {
             "R": R,
-            "state_untouched": bool(torch.equal(pc.temporal, t0) and torch.equal(pc.conv, c0)),
+            "state_untouched": bool(
+                torch.equal(pc.temporal, t0) and torch.equal(pc.conv, c0)
+            ),
         }
         # each request alone
         inv = True
         for j in range(R):
             pa = pools.clone()
-            pa.slots, pa.rows = pools.slots[j : j + 1].clone(), pools.rows[j : j + 1].clone()
+            pa.slots, pa.rows = (
+                pools.slots[j : j + 1].clone(),
+                pools.rows[j : j + 1].clone(),
+            )
             ca = torch.zeros(kc.L, kc.PROJ, dtype=kc.BF, device=dev)
             ep.add_(1)
             alone._xk = None
@@ -216,7 +240,9 @@ def main():
     ip = out["in_place"]
     out["pass"] = (
         out["unpack_bitwise"]
-        and ip["packed_in_place"] and ip["extend_tail_bitwise"] and ip["merged_gemm_off"]
+        and ip["packed_in_place"]
+        and ip["extend_tail_bitwise"]
+        and ip["merged_gemm_off"]
         and ip["extend_qkvg_rel"] < 5e-3
         and ip["bytes_kept"] <= 3 << 20
         and all(xs_ok.values())

@@ -733,7 +733,9 @@ def run_k1(key: MonoBuild, sl, front, a: dict, ep, k2=None, early=None, chained=
                 mb_front.record_from(c, preg(own, pl["kg"], "kg"), t)
                 if const_expr(key.index):
                     if const_expr(tagged_rows(tp)):
-                        gather_words(ca, own + fx.Int64(pl["nbg"]), t, normed_out, amb.tag)
+                        gather_words(
+                            ca, own + fx.Int64(pl["nbg"]), t, normed_out, amb.tag
+                        )
                     else:
                         gather_row(ca, preg(own, pl["nbg"], "nbg"), t, normed_out)
                     mb_front.qr_from(c, preg(own, pl["qrg"], "qrg"), t)

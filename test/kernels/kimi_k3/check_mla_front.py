@@ -132,7 +132,9 @@ def stream_inputs(seed, device):
     g = torch.Generator(device=device).manual_seed(seed + 1)
     return {
         "prefix": (torch.randn(G, HIDDEN, generator=g, device=device) * 0.3).to(BF),
-        "blocks": (torch.randn(G, MAX_BLOCKS, HIDDEN, generator=g, device=device) * 0.3).to(BF),
+        "blocks": (
+            torch.randn(G, MAX_BLOCKS, HIDDEN, generator=g, device=device) * 0.3
+        ).to(BF),
     }
 
 
@@ -267,7 +269,9 @@ def scratch_for(key, device):
     from sgl_amd_mono.kimi_k3.gfx950.attention import mla_front as mf
 
     if key.tokens not in _SCRATCH:
-        _SCRATCH[key.tokens] = PeerBuffer(mf.scratch_bytes(key), None, 0, 1, device).bytes
+        _SCRATCH[key.tokens] = PeerBuffer(
+            mf.scratch_bytes(key), None, 0, 1, device
+        ).bytes
     return _SCRATCH[key.tokens]
 
 
@@ -286,7 +290,9 @@ class Peers:
         self.buf.bytes.zero_()
         self.rearm()
         self.table = torch.tensor(
-            [self.buf.local + o * self.stride for o in range(DCP)], dtype=torch.int64, device=device
+            [self.buf.local + o * self.stride for o in range(DCP)],
+            dtype=torch.int64,
+            device=device,
         )
 
     def _copy(self, o):
@@ -301,13 +307,21 @@ class Peers:
 
     def flags(self, o):
         mf = self.mf
-        return self._copy(o)[mf.QG_DATA : mf.QG_DATA + DCP * mf.MAX_REQS * 8].view(torch.int32).view(DCP, mf.MAX_REQS, 2)
+        return (
+            self._copy(o)[mf.QG_DATA : mf.QG_DATA + DCP * mf.MAX_REQS * 8]
+            .view(torch.int32)
+            .view(DCP, mf.MAX_REQS, 2)
+        )
 
     def a2a(self, o, s):
         """Rank o's all-to-all cells of an s-row step, int32 [src][row][head][cell][2]."""
         mc = self.mc
         off = o * self.stride + mc.peer_offset() + QG_PAR[0] * mc.a2a_copy_bytes()
-        return self.buf.bytes[off : off + mc.a2a_cells(s) * 8].view(torch.int32).view(DCP, s, NHL, mc.REC_CELLS, 2)
+        return (
+            self.buf.bytes[off : off + mc.a2a_cells(s) * 8]
+            .view(torch.int32)
+            .view(DCP, s, NHL, mc.REC_CELLS, 2)
+        )
 
     def a2a_stand_in(self, o, s, srcs):
         """Rank o's records from ``srcs`` as zero words (sources that run later)."""
@@ -317,7 +331,10 @@ class Peers:
 
     def rearm(self):
         for o in range(DCP):
-            self.buf.bytes[o * self.stride + self.mc.peer_offset() : o * self.stride + self.mc.peer_end()].fill_(0xFF)
+            self.buf.bytes[
+                o * self.stride + self.mc.peer_offset() : o * self.stride
+                + self.mc.peer_end()
+            ].fill_(0xFF)
 
     def stand_in(self, o, tag):
         """The other sources' (source, request) flags in rank o's copy as the
@@ -355,7 +372,9 @@ def rank_weights(w, o):
         h0, h1 = NHL * o, NHL * (o + 1)
         # W_UK as SGLang holds its shard: [12, 128, 512], n innermost
         w_kc = w["w_kc"][h0:h1].transpose(1, 2).contiguous().transpose(1, 2)
-        _WRANK[key] = dict(w, w_qb=w["w_qb"][h0 * QHD : h1 * QHD].contiguous(), w_kc=w_kc)
+        _WRANK[key] = dict(
+            w, w_qb=w["w_qb"][h0 * QHD : h1 * QHD].contiguous(), w_kc=w_kc
+        )
     return _WRANK[key]
 
 
@@ -373,7 +392,11 @@ def launch_one(w, st, b, epoch, layer, peers, *, timeline=False, x=None):
         scratch.fill_(SCRATCH_FILL[0])
     core = torch.zeros(s, NHL * VD, dtype=BF, device=dev)
     send = torch.zeros(DCP, s, NHL, mf.REC, dtype=BF, device=dev)
-    tl = torch.zeros(256, mf.TL_POINTS, dtype=torch.int64, device=dev) if timeline else None
+    tl = (
+        torch.zeros(256, mf.TL_POINTS, dtype=torch.int64, device=dev)
+        if timeline
+        else None
+    )
     peers.stand_in(b.r, next_tag(epoch, layer))
     epoch[0].add_(1)
     mf.mla_front_launch(
@@ -407,11 +430,17 @@ DIGEST, SCRATCH_FILL = [None], [None]
 def digest_add(out, r):
     """Every output a launch writes: the split slots each request writes, this
     rank's heads of q_b."""
-    written = lambda t: torch.cat(  # noqa: E731
-        [t[:n, G * j : G * j + G].reshape(-1) for j, n in enumerate(out["splits"])]
+    written = (
+        lambda t: torch.cat(  # noqa: E731
+            [t[:n, G * j : G * j + G].reshape(-1) for j, n in enumerate(out["splits"])]
+        )
     )
     parts = [out[n] for n in ("core", "send", "gate", "x", "lat", "q8")]
-    parts += [out["qb"][:, NHL * r : NHL * (r + 1)], written(out["pv"]), written(out["ml"])]
+    parts += [
+        out["qb"][:, NHL * r : NHL * (r + 1)],
+        written(out["pv"]),
+        written(out["ml"]),
+    ]
     for t in parts:
         DIGEST[0][0].update(t.contiguous().view(torch.uint8).cpu().numpy().tobytes())
     DIGEST[0][1] += 1
@@ -430,7 +459,10 @@ def run_ranks(w, st, bs, epoch, layer, *, timeline_rank=None, x=None):
     for _ in range(2):
         for b in bs:
             launch_one(w, st, b, epoch, layer, peers, x=x)
-    out = [launch_one(w, st, b, epoch, layer, peers, timeline=b.r == timeline_rank, x=x) for b in bs]
+    out = [
+        launch_one(w, st, b, epoch, layer, peers, timeline=b.r == timeline_rank, x=x)
+        for b in bs
+    ]
     peers.rearm()
     return out
 
@@ -457,7 +489,9 @@ def front_closure(w, st, b, epoch, layer):
         epoch[0].add_(1)
         # every source's flags but this rank's own (its launch raises that)
         f[others, :, 0] = 1
-        f[others, :, 1] = ((epoch[0] % (1 << 22)) * 256 + layer).expand(len(others), f.shape[1])
+        f[others, :, 1] = ((epoch[0] % (1 << 22)) * 256 + layer).expand(
+            len(others), f.shape[1]
+        )
         own[: b.r].zero_()
         own[b.r + 1 :].zero_()
         mf.mla_front_launch(
@@ -473,7 +507,9 @@ def front_closure(w, st, b, epoch, layer):
 def run_batch(w, st, b, epoch, layer, *, timeline=False):
     """The front on batch ``b`` (every rank's share run, rank b.r's outputs)."""
     bs = [b.at_rank(o) for o in range(DCP)]
-    return run_ranks(w, st, bs, epoch, layer, timeline_rank=b.r if timeline else None)[b.r]
+    return run_ranks(w, st, bs, epoch, layer, timeline_rank=b.r if timeline else None)[
+        b.r
+    ]
 
 
 def request_view(fr, b, j):
@@ -503,13 +539,24 @@ def invariance(w, args, device, epoch):
     bit, on every rank in ``--rank``; the widest batch twice."""
     fails = []
     ctx_of = lambda i, p: p if i == 0 else INV_OTHERS[i - 1]  # noqa: E731
-    bank = make_keys(w, max([*args.ctx, *INV_OTHERS]) + 8 * 997, args.seed, device, args.temp[0])
+    bank = make_keys(
+        w, max([*args.ctx, *INV_OTHERS]) + 8 * 997, args.seed, device, args.temp[0]
+    )
     for p in args.ctx:
-        reqs = {i: (ctx_of(i, p), bank[997 * i : 997 * i + ctx_of(i, p)], args.seed + 13 * i) for i in range(8)}
+        reqs = {
+            i: (
+                ctx_of(i, p),
+                bank[997 * i : 997 * i + ctx_of(i, p)],
+                args.seed + 13 * i,
+            )
+            for i in range(8)
+        }
         alone = {}
         for i in range(8):
             bs = [Batch([reqs[i]], o, device) for o in range(DCP)]
-            frs = run_ranks(w, batch_stream([i], args.seed, device), bs, epoch, args.layer)
+            frs = run_ranks(
+                w, batch_stream([i], args.seed, device), bs, epoch, args.layer
+            )
             for r in args.rank:
                 alone[(i, r)] = request_view(frs[r], bs[r], 0)
         for s_, ids in INV_BATCHES.items():
@@ -538,14 +585,30 @@ def invariance(w, args, device, epoch):
                 if frs2 is not None:
                     fr2 = frs2[r]
                     names = ("x", "lat", "q8", "pv", "ml", "gate", "send")
-                    dd = [n for n in names if not torch.equal(fr2[n].view(torch.uint8), fr[n].view(torch.uint8))]
-                    dd += [] if torch.equal(bs2[r].pool.view(torch.uint8), b.pool.view(torch.uint8)) else ["pool"]
+                    dd = [
+                        n
+                        for n in names
+                        if not torch.equal(
+                            fr2[n].view(torch.uint8), fr[n].view(torch.uint8)
+                        )
+                    ]
+                    dd += (
+                        []
+                        if torch.equal(
+                            bs2[r].pool.view(torch.uint8), b.pool.view(torch.uint8)
+                        )
+                        else ["pool"]
+                    )
                     again = f"; run to run bitwise {not dd} {dd}"
                     if dd:
                         fails.append(f"P={p} rank={r} S={s_} run-to-run")
                 tag = f"P={p} rank={r} S={s_} order {ids} splits {fr['splits']}"
-                print(f"INV {tag}: {len(ids) - len(bad)}/{len(ids)} requests bitwise equal to alone"
-                      + (f" BAD {bad}" if bad else "") + again, flush=True)
+                print(
+                    f"INV {tag}: {len(ids) - len(bad)}/{len(ids)} requests bitwise equal to alone"
+                    + (f" BAD {bad}" if bad else "")
+                    + again,
+                    flush=True,
+                )
                 if bad:
                     fails.append(tag)
     return fails
@@ -566,9 +629,12 @@ def sgl_core(frs, s):
 
     outs = []
     for o in range(DCP):
-        recv = torch.stack([frs[src]["send"][o] for src in range(DCP)])  # [8, S, 12, 130]
+        recv = torch.stack(
+            [frs[src]["send"][o] for src in range(DCP)]
+        )  # [8, S, 12, 130]
         comb, _ = dcp_lse_combine_triton(
-            recv[..., :VD].contiguous(), recv.view(torch.float32)[..., VD // 2].contiguous(),
+            recv[..., :VD].contiguous(),
+            recv.view(torch.float32)[..., VD // 2].contiguous(),
             is_lse_base_on_e=True,
         )
         x = comb.reshape(s, NHL * VD).contiguous()
@@ -585,14 +651,25 @@ def x_in_suite(w, args, device, epoch):
     u8 = lambda t: t.contiguous().view(torch.uint8)  # noqa: E731
     fails = []
     ctx_of = lambda i, p: p if i == 0 else INV_OTHERS[i - 1]  # noqa: E731
-    bank = make_keys(w, max([*args.ctx, *INV_OTHERS]) + 8 * 997, args.seed, device, args.temp[0])
+    bank = make_keys(
+        w, max([*args.ctx, *INV_OTHERS]) + 8 * 997, args.seed, device, args.temp[0]
+    )
     names = ("x", "lat", "qb", "q8", "pv", "ml", "gate", "send", "core")
     for p in args.ctx:
-        reqs = {i: (ctx_of(i, p), bank[997 * i : 997 * i + ctx_of(i, p)], args.seed + 13 * i) for i in range(8)}
+        reqs = {
+            i: (
+                ctx_of(i, p),
+                bank[997 * i : 997 * i + ctx_of(i, p)],
+                args.seed + 13 * i,
+            )
+            for i in range(8)
+        }
         alone = {}
         for i in range(max(len(v) for v in XIN_BATCHES.values())):
             bs = [Batch([reqs[i]], o, device) for o in range(DCP)]
-            frs = run_ranks(w, batch_stream([i], args.seed, device), bs, epoch, args.layer)
+            frs = run_ranks(
+                w, batch_stream([i], args.seed, device), bs, epoch, args.layer
+            )
             for r in args.rank:
                 alone[(i, r)] = request_view(frs[r], bs[r], 0)
         for s_, ids in XIN_BATCHES.items():
@@ -606,15 +683,33 @@ def x_in_suite(w, args, device, epoch):
                 bx = [Batch([reqs[i] for i in ids], o, device) for o in range(DCP)]
                 frx = run_ranks(w, st, bx, epoch, args.layer, x=x)
                 for r in range(DCP):
-                    dd = [n for n in names if n not in ("x", "pv", "ml") and not torch.equal(u8(frx[r][n]), u8(frs[r][n]))]
+                    dd = [
+                        n
+                        for n in names
+                        if n not in ("x", "pv", "ml")
+                        and not torch.equal(u8(frx[r][n]), u8(frs[r][n]))
+                    ]
                     # pv / ml: the split slots each request writes (the rest
                     # of the scratch is another layout's, x_in having no blocks)
-                    dd += [n for n in ("pv", "ml") if not all(
-                        torch.equal(u8(frx[r][n][:k, G * j : G * j + G]), u8(frs[r][n][:k, G * j : G * j + G]))
-                        for j, k in enumerate(frs[r]["splits"]))]
-                    dd += [] if torch.equal(u8(bx[r].pool), u8(bs[r].pool)) else ["pool"]
-                    print(f"XIN P={p} S={s_} rank={r}: x_in vs seam build bitwise {not dd} {dd}"
-                          f" (x the same on every rank {xs_eq})", flush=True)
+                    dd += [
+                        n
+                        for n in ("pv", "ml")
+                        if not all(
+                            torch.equal(
+                                u8(frx[r][n][:k, G * j : G * j + G]),
+                                u8(frs[r][n][:k, G * j : G * j + G]),
+                            )
+                            for j, k in enumerate(frs[r]["splits"])
+                        )
+                    ]
+                    dd += (
+                        [] if torch.equal(u8(bx[r].pool), u8(bs[r].pool)) else ["pool"]
+                    )
+                    print(
+                        f"XIN P={p} S={s_} rank={r}: x_in vs seam build bitwise {not dd} {dd}"
+                        f" (x the same on every rank {xs_eq})",
+                        flush=True,
+                    )
                     if dd or not xs_eq:
                         fails.append(f"P={p} S={s_} rank={r} x_in vs seam")
                 run, bs, form = frx, bx, "x_in"
@@ -624,15 +719,33 @@ def x_in_suite(w, args, device, epoch):
                 if neq:
                     fails.append(f"P={p} S={s_} rank={r} {form} core vs SGLang combine")
                 if r in args.rank or neq:
-                    print(f"XIN P={p} S={s_} rank={r} {form}: in-launch core "
-                          f"{'bitwise' if not neq else f'{neq} bytes differ from'} SGLang's combine + gate of the same records",
-                          flush=True)
+                    print(
+                        f"XIN P={p} S={s_} rank={r} {form}: in-launch core "
+                        f"{'bitwise' if not neq else f'{neq} bytes differ from'} SGLang's combine + gate of the same records",
+                        flush=True,
+                    )
             again = ""
             if s_ == max(XIN_BATCHES):
                 b2 = [Batch([reqs[i] for i in ids], o, device) for o in range(DCP)]
-                fr2 = run_ranks(w, st, b2, epoch, args.layer, x=frs[0]["x"] if s_ > XIN_ABOVE else None)
-                dd = [f"{n}@{r}" for r in args.rank for n in names if not torch.equal(u8(fr2[r][n]), u8(run[r][n]))]
-                dd += [f"pool@{r}" for r in args.rank if not torch.equal(u8(b2[r].pool), u8(bs[r].pool))]
+                fr2 = run_ranks(
+                    w,
+                    st,
+                    b2,
+                    epoch,
+                    args.layer,
+                    x=frs[0]["x"] if s_ > XIN_ABOVE else None,
+                )
+                dd = [
+                    f"{n}@{r}"
+                    for r in args.rank
+                    for n in names
+                    if not torch.equal(u8(fr2[r][n]), u8(run[r][n]))
+                ]
+                dd += [
+                    f"pool@{r}"
+                    for r in args.rank
+                    if not torch.equal(u8(b2[r].pool), u8(bs[r].pool))
+                ]
                 again = f"; run to run bitwise {not dd} {dd}"
                 if dd:
                     fails.append(f"P={p} S={s_} run-to-run")
@@ -648,8 +761,12 @@ def x_in_suite(w, args, device, epoch):
                     if diff:
                         bad[f"req{i}@{j} P={ctx_of(i, p)}"] = diff
                 tag = f"P={p} rank={r} S={s_} {form} order {ids} splits {run[r]['splits']}"
-                print(f"XIN-INV {tag}: {len(ids) - len(bad)}/{len(ids)} requests bitwise equal to alone"
-                      + (f" BAD {bad}" if bad else "") + again, flush=True)
+                print(
+                    f"XIN-INV {tag}: {len(ids) - len(bad)}/{len(ids)} requests bitwise equal to alone"
+                    + (f" BAD {bad}" if bad else "")
+                    + again,
+                    flush=True,
+                )
                 if bad:
                     fails.append(tag)
     return fails
@@ -665,20 +782,32 @@ def time_wide(w, args, device, epoch):
         for p in args.ctx:
             cells.append((f"{nr}x{p}", [p] * nr))
     if args.max_reqs >= 8:
-        cells.append(("mixed8", [10000, 250000, 3000, 100000, 37000, 180000, 64, 100000]))
+        cells.append(
+            ("mixed8", [10000, 250000, 3000, 100000, 37000, 180000, 64, 100000])
+        )
     need = max(max(c) for _, c in cells) + 8 * 997
     bank = make_keys(w, need, args.seed, device, args.temp[0])
     for name, ctxs in cells:
         for r in args.rank:
-            b = Batch([(p, bank[997 * i : 997 * i + p], args.seed + 13 * i) for i, p in enumerate(ctxs)], r, device)
+            b = Batch(
+                [
+                    (p, bank[997 * i : 997 * i + p], args.seed + 13 * i)
+                    for i, p in enumerate(ctxs)
+                ],
+                r,
+                device,
+            )
             st = batch_stream(range(len(ctxs)), args.seed, device)
             from sgl_amd_mono.kimi_k3.gfx950.attention import mla_front as mf
 
             run_batch(w, st, b, epoch, args.layer)  # every rank's q in the QG copies
             front = front_closure(w, st, b, epoch, args.layer)
             t = graph_time(front, args.sets, args.reps, args.warmup)
-            print(f"TIME {name} rank={r} S={b.s} splits={[mf.splits_of(p) for p in ctxs]}: front {t[0]:.1f} us "
-                  f"[{t[1]:.1f}, {t[2]:.1f}] (sets {args.sets}, reps {args.reps}, warm-up {args.warmup})", flush=True)
+            print(
+                f"TIME {name} rank={r} S={b.s} splits={[mf.splits_of(p) for p in ctxs]}: front {t[0]:.1f} us "
+                f"[{t[1]:.1f}, {t[2]:.1f}] (sets {args.sets}, reps {args.reps}, warm-up {args.warmup})",
+                flush=True,
+            )
             fr = run_batch(w, st, b, epoch, args.layer, timeline=True)
             print_stamps(fr["tl"], f"{name} rank={r}")
 
@@ -695,7 +824,9 @@ def merged(fr):
     lsum = wgt.sum(0)
     o = (wgt.unsqueeze(-1) * fr["pv"].float()).sum(0)
     o = torch.where(lsum.unsqueeze(-1) > 0, o / lsum.clamp_min(1e-30).unsqueeze(-1), 0)
-    lse = torch.where(lsum > 0, (mx + torch.log2(lsum.clamp_min(1e-30))) * math.log(2), -1e30)
+    lse = torch.where(
+        lsum > 0, (mx + torch.log2(lsum.clamp_min(1e-30))) * math.log(2), -1e30
+    )
     return o.to(BF), lse
 
 
@@ -741,7 +872,9 @@ def stock_attention(q, rk, scale, page_size):
     be._cprr_launch_logged = True
     be.input_dtype = BF
     be.pad_heads = types.MethodType(ab.AiterAttnBackend.pad_heads, be)
-    be._forward_verify_asm_cprr = types.MethodType(ab.AiterAttnBackend._forward_verify_asm_cprr, be)
+    be._forward_verify_asm_cprr = types.MethodType(
+        ab.AiterAttnBackend._forward_verify_asm_cprr, be
+    )
     be._kernel_num_kv_splits = lambda: 32
     be._resolve_fp8_kv_scale_float = lambda layer, k_descale: 1.0
     kv = rk.pool
@@ -792,7 +925,12 @@ def stock_rank(w, x, rk, page_size):
 
     lat = _linear(x, w["w_qkv"])
     q, k_nope = _qk_rmsnorm()(
-        lat[:, :QL], w["q_nw"], w["q_eps"], lat[:, QL : QL + KV], w["kv_nw"], w["kv_eps"]
+        lat[:, :QL],
+        w["q_nw"],
+        w["q_eps"],
+        lat[:, QL : QL + KV],
+        w["kv_nw"],
+        w["kv_eps"],
     )
     qb = a16w16_linear(q, w["w_qb"]).view(G, NHA, QHD)
     q_nope_out = qb.new_empty(G, NHA, KV)
@@ -865,6 +1003,7 @@ def diag_splits(fr, keys_r, own_rec, rk, scale):
         m, l = fr["ml"][sp, ..., 0], fr["ml"][sp, ..., 1]
         mine = (m + torch.log2(l)) * math.log(2)
         mref = ss.max(-1).values * math.log2(math.e)
+
         def lse_of(c0, c1):
             sl = ok & (kk >= c0 * 32) & (kk < c1 * 32)
             return torch.logsumexp(torch.where(sl, s_all, float("-inf")), -1)
@@ -872,18 +1011,35 @@ def diag_splits(fr, keys_r, own_rec, rk, scale):
         first, last = lse_of(b0, b0 + 1), lse_of(b1 - 1, b1)
         if sp == 0:
             sl = ok & (kk >= b0 * 32) & (kk < (b0 + 1) * 32)
-            pe = torch.where(sl, torch.exp2(s_all * math.log2(math.e) - m.unsqueeze(-1)), 0)[..., b0 * 32 : b0 * 32 + 32]
+            pe = torch.where(
+                sl, torch.exp2(s_all * math.log2(math.e) - m.unsqueeze(-1)), 0
+            )[..., b0 * 32 : b0 * 32 + 32]
             pe = F.pad(pe, (0, 32 - pe.shape[-1]))
             tot = pe.sum(-1)
-            grp = [pe[..., [4 * g + i for i in range(4)] + [16 + 4 * g + i for i in range(4)]].sum(-1) for g in range(4)]
-            print(f"  block0 head0 row0: l {l[0, 0].item():.4f} true {tot[0, 0].item():.4f} groups "
-                  f"{[round(x[0, 0].item(), 4) for x in grp]} keys {[round(x, 3) for x in pe[0, 0].tolist()]}", flush=True)
-        print(f"  split {sp}: signed lse err mean {(mine - lse).mean().item():.3f}; vs first block "
-              f"{(mine - first).abs().mean().item():.3f}; vs last block {(mine - last).abs().mean().item():.3f}; "
-              f"l mean {l.mean().item():.3e}", flush=True)
-        print(f"  split {sp} blocks {b0}..{b1}: lse err per row "
-              f"{[round((mine[t] - lse[t]).abs().max().item(), 3) for t in range(G)]} "
-              f"max err {[round((m[t] - mref[t]).abs().max().item(), 3) for t in range(G)]}", flush=True)
+            grp = [
+                pe[
+                    ...,
+                    [4 * g + i for i in range(4)] + [16 + 4 * g + i for i in range(4)],
+                ].sum(-1)
+                for g in range(4)
+            ]
+            print(
+                f"  block0 head0 row0: l {l[0, 0].item():.4f} true {tot[0, 0].item():.4f} groups "
+                f"{[round(x[0, 0].item(), 4) for x in grp]} keys {[round(x, 3) for x in pe[0, 0].tolist()]}",
+                flush=True,
+            )
+        print(
+            f"  split {sp}: signed lse err mean {(mine - lse).mean().item():.3f}; vs first block "
+            f"{(mine - first).abs().mean().item():.3f}; vs last block {(mine - last).abs().mean().item():.3f}; "
+            f"l mean {l.mean().item():.3e}",
+            flush=True,
+        )
+        print(
+            f"  split {sp} blocks {b0}..{b1}: lse err per row "
+            f"{[round((mine[t] - lse[t]).abs().max().item(), 3) for t in range(G)]} "
+            f"max err {[round((m[t] - mref[t]).abs().max().item(), 3) for t in range(G)]}",
+            flush=True,
+        )
 
 
 def emulate_kernel(q8, keys_r, own_rec, rk, scale, n, pscale, pdtype=F8, lq=False):
@@ -914,9 +1070,19 @@ def emulate_kernel(q8, keys_r, own_rec, rk, scale, n, pscale, pdtype=F8, lq=Fals
             p = torch.exp2(sb - mn.unsqueeze(-1))
             pq = (p * pscale).to(pdtype).float()
             l = l * a + (pq.sum(-1) / pscale if lq else p.sum(-1))
-            acc = acc * a.unsqueeze(-1) + torch.einsum("thk,kd->thd", pq, k[b * 32 : b * 32 + 32, :KV])
+            acc = acc * a.unsqueeze(-1) + torch.einsum(
+                "thk,kd->thd", pq, k[b * 32 : b * 32 + 32, :KV]
+            )
             m = mn
-        o = torch.where(l.unsqueeze(-1) > 0, acc / (l * pscale).clamp_min(1e-30).unsqueeze(-1), 0).half().float()
+        o = (
+            torch.where(
+                l.unsqueeze(-1) > 0,
+                acc / (l * pscale).clamp_min(1e-30).unsqueeze(-1),
+                0,
+            )
+            .half()
+            .float()
+        )
         parts.append((m, l, o))
     mx = torch.stack([x[0] for x in parts]).max(0).values
     wg = [torch.exp2(x[0] - mx) * x[1] for x in parts]
@@ -952,7 +1118,10 @@ def check_cast(device):
         vals = []
         for h in range_constexpr(2):
             x = fx.Int32(w[h])
-            vals += [(x << 16).bitcast(fx.Float32), (x & fx.Int32(-65536)).bitcast(fx.Float32)]
+            vals += [
+                (x << 16).bitcast(fx.Float32),
+                (x & fx.Int32(-65536)).bitcast(fx.Float32),
+            ]
         bo.buffer_store(e4m3x4(vals), rsrc(dst), i)
 
     @flyc.jit
@@ -967,7 +1136,12 @@ def check_cast(device):
     ref = src.to(F8).view(torch.uint8)
     nan = torch.isnan(src.float())
     bad = (dst != ref) & ~(nan & torch.isnan(dst.view(F8).float()))
-    return int(bad.sum()), src[bad][:8].float().tolist(), dst[bad][:8].tolist(), ref[bad][:8].tolist()
+    return (
+        int(bad.sum()),
+        src[bad][:8].float().tolist(),
+        dst[bad][:8].tolist(),
+        ref[bad][:8].tolist(),
+    )
 
 
 def check_frontier():
@@ -990,7 +1164,9 @@ def check_frontier():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ctx", type=int, nargs="+", default=[10000])
-    ap.add_argument("--ranks", type=int, default=1, help="1: rank --rank; 8: emulate DCP8")
+    ap.add_argument(
+        "--ranks", type=int, default=1, help="1: rank --rank; 8: emulate DCP8"
+    )
     ap.add_argument("--rank", type=int, nargs="+", default=[0])
     ap.add_argument("--copy", default=None, help="a one-rank real-weights copy dir")
     ap.add_argument("--layer", type=int, default=3)
@@ -1000,23 +1176,48 @@ def main():
     ap.add_argument("--repeat", type=int, default=2)
     ap.add_argument("--skip-units", action="store_true")
     ap.add_argument("--diag", action="store_true")
-    ap.add_argument("--time", action="store_true", help="time the front and the stock ops only")
+    ap.add_argument(
+        "--time", action="store_true", help="time the front and the stock ops only"
+    )
     ap.add_argument("--sets", type=int, default=10)
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--warmup", type=int, default=10)
-    ap.add_argument("--invariance", action="store_true", help="the batch-invariance suite")
-    ap.add_argument("--x-in", action="store_true", help="the SGLang-attention (x_in) widths' suite")
-    ap.add_argument("--time-wide", action="store_true", help="time the front at 4 and 8 requests")
+    ap.add_argument(
+        "--invariance", action="store_true", help="the batch-invariance suite"
+    )
+    ap.add_argument(
+        "--x-in", action="store_true", help="the SGLang-attention (x_in) widths' suite"
+    )
+    ap.add_argument(
+        "--time-wide", action="store_true", help="time the front at 4 and 8 requests"
+    )
     ap.add_argument("--max-reqs", type=int, default=8)
-    ap.add_argument("--qg-par", type=int, default=0, choices=(0, 1), help="the QG copy the launches take")
-    ap.add_argument("--digest", action="store_true", help="print a hash of every launch's outputs")
-    ap.add_argument("--scratch-fill", type=int, default=None, help="fill each launch's scratch with this byte first")
+    ap.add_argument(
+        "--qg-par",
+        type=int,
+        default=0,
+        choices=(0, 1),
+        help="the QG copy the launches take",
+    )
+    ap.add_argument(
+        "--digest", action="store_true", help="print a hash of every launch's outputs"
+    )
+    ap.add_argument(
+        "--scratch-fill",
+        type=int,
+        default=None,
+        help="fill each launch's scratch with this byte first",
+    )
     args = ap.parse_args()
     QG_PAR[0] = args.qg_par
     SCRATCH_FILL[0] = args.scratch_fill
     if args.digest:
         DIGEST[0] = [hashlib.sha256(), 0]
-        atexit.register(lambda: print(f"DIGEST {DIGEST[0][0].hexdigest()} launches={DIGEST[0][1]}", flush=True))
+        atexit.register(
+            lambda: print(
+                f"DIGEST {DIGEST[0][0].hexdigest()} launches={DIGEST[0][1]}", flush=True
+            )
+        )
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     from sgl_amd_mono.common.peer import PeerBuffer
@@ -1025,7 +1226,10 @@ def main():
     fails = []
     if not args.skip_units:
         nbad, xs, got, want = check_cast(device)
-        print(f"cast: {65536 - nbad}/65536 bf16 values bit for bit" + (f" BAD {xs} {got} {want}" if nbad else ""))
+        print(
+            f"cast: {65536 - nbad}/65536 bf16 values bit for bit"
+            + (f" BAD {xs} {got} {want}" if nbad else "")
+        )
         if nbad:
             fails.append("cast")
         fb = check_frontier()
@@ -1065,7 +1269,9 @@ def main():
                 one-rank checks read them, q_b assembled from every rank's heads."""
                 bs = [Batch([(p, keys, args.seed + p)], o, device) for o in range(DCP)]
                 frs = run_ranks(w, st, bs, epoch, args.layer)
-                qb = torch.cat([frs[o]["qb"][:, NHL * o : NHL * (o + 1)] for o in range(DCP)], 1)
+                qb = torch.cat(
+                    [frs[o]["qb"][:, NHL * o : NHL * (o + 1)] for o in range(DCP)], 1
+                )
                 out = []
                 for o in range(DCP):
                     fr = dict(frs[o])
@@ -1082,16 +1288,26 @@ def main():
                 rk, fr = runs[r]
                 sk = stock_rank(w, fr["x"], rk, args.page_size)
                 # the send records in SGLang's a2a layout
-                assert fr["send"].shape == sk["send"].shape, (fr["send"].shape, sk["send"].shape)
+                assert fr["send"].shape == sk["send"].shape, (
+                    fr["send"].shape,
+                    sk["send"].shape,
+                )
                 tag = f"P={p} temp={temp} rank={r} splits={fr['splits']}"
                 # the seam
                 rx = rel(fr["x"], xr)
                 # the KV record: SGLang's norm + casts of the front's own latent
                 lat = fr["lat"]
                 _, kn = _qk_rmsnorm()(
-                    lat[:, :QL], w["q_nw"], w["q_eps"], lat[:, QL : QL + KV], w["kv_nw"], w["kv_eps"]
+                    lat[:, :QL],
+                    w["q_nw"],
+                    w["q_eps"],
+                    lat[:, QL : QL + KV],
+                    w["kv_nw"],
+                    w["kv_eps"],
                 )
-                want_rec = torch.cat([kn.to(F8), lat[:, QL + KV :].to(F8)], -1).view(torch.uint8)
+                want_rec = torch.cat([kn.to(F8), lat[:, QL + KV :].to(F8)], -1).view(
+                    torch.uint8
+                )
                 kv_ok = True
                 if rk.own < G:
                     got_rec = rk.pool[int(rk.rows[rk.lr])].view(torch.uint8)
@@ -1103,8 +1319,16 @@ def main():
                 # the absorb of SGLang's bmm on it)
                 qb = fr["qb"]
                 qn = qb.new_empty(G, NHA, KV)
-                torch.bmm(qb[..., :QN].transpose(0, 1), w["w_kc"], out=qn.transpose(0, 1))
-                q_want = torch.cat([qn, qb[..., QN:]], -1).view(G, -1).to(F8).view(G, NHA, DQK).view(torch.uint8)
+                torch.bmm(
+                    qb[..., :QN].transpose(0, 1), w["w_kc"], out=qn.transpose(0, 1)
+                )
+                q_want = (
+                    torch.cat([qn, qb[..., QN:]], -1)
+                    .view(G, -1)
+                    .to(F8)
+                    .view(G, NHA, DQK)
+                    .view(torch.uint8)
+                )
                 q_rope_eq = bool(torch.equal(fr["q8"][..., KV:], q_want[..., KV:]))
                 # both paths' e4m3 q against the cast of the fp32 q chain from the same x
                 lat32 = fr["x"].float() @ w["w_qkv"].float().t()
@@ -1112,31 +1336,65 @@ def main():
                 qb32 = (qa32 @ w["w_qb"].float().t()).view(G, NHA, QHD)
                 qn32 = torch.einsum("thn,hnk->thk", qb32[..., :QN], w["w_kc"].float())
                 q32 = torch.cat([qn32, qb32[..., QN:]], -1).to(F8).view(torch.uint8)
-                q_fid = ((fr["q8"] == q32).float().mean().item(), (sk["q8"] == q32).float().mean().item())
-                q_nope_frac = (fr["q8"][..., :KV] == q_want[..., :KV]).float().mean().item()
-                q_ulp = ((fr["q8"][..., :KV].view(F8).float() - q_want[..., :KV].view(F8).float()).abs()
-                         / q_want[..., :KV].view(F8).float().abs().clamp_min(2**-9)).max().item()
+                q_fid = (
+                    (fr["q8"] == q32).float().mean().item(),
+                    (sk["q8"] == q32).float().mean().item(),
+                )
+                q_nope_frac = (
+                    (fr["q8"][..., :KV] == q_want[..., :KV]).float().mean().item()
+                )
+                q_ulp = (
+                    (
+                        (
+                            fr["q8"][..., :KV].view(F8).float()
+                            - q_want[..., :KV].view(F8).float()
+                        ).abs()
+                        / q_want[..., :KV].view(F8).float().abs().clamp_min(2**-9)
+                    )
+                    .max()
+                    .item()
+                )
                 # attention partials against fp32 of each path's own fp8 q and KV
                 keys_r = keys[rk.r :: DCP][: rk.lr]
                 own_rec = rk.pool[int(rk.rows[rk.lr])] if rk.own < G else None
                 o_f, lse_f = merged(fr)
                 ref_f, rlse_f = ref_attention(fr["q8"], keys_r, own_rec, rk, w["scale"])
-                ref_s, rlse_s = ref_attention(sk["q8"], keys_r, sk["rec"][rk.own] if rk.own < G else None, rk, w["scale"])
+                ref_s, rlse_s = ref_attention(
+                    sk["q8"],
+                    keys_r,
+                    sk["rec"][rk.own] if rk.own < G else None,
+                    rk,
+                    w["scale"],
+                )
                 e_attn = rel(o_f, ref_f)
                 if args.diag:
-                    emu, _ = emulate_kernel(fr["q8"], keys_r, own_rec, rk, w["scale"], fr["splits"], 256.0)
-                    emu1, _ = emulate_kernel(fr["q8"], keys_r, own_rec, rk, w["scale"], fr["splits"], 1.0)
+                    emu, _ = emulate_kernel(
+                        fr["q8"], keys_r, own_rec, rk, w["scale"], fr["splits"], 256.0
+                    )
+                    emu1, _ = emulate_kernel(
+                        fr["q8"], keys_r, own_rec, rk, w["scale"], fr["splits"], 1.0
+                    )
                     emus[r] = {
-                        v: emulate_kernel(fr["q8"], keys_r, own_rec, rk, w["scale"], fr["splits"], *a_)
+                        v: emulate_kernel(
+                            fr["q8"], keys_r, own_rec, rk, w["scale"], fr["splits"], *a_
+                        )
                         for v, a_ in {
-                            "fp8x1": (1.0,), "fp8x256": (256.0,), "fp8x256_lq": (256.0, F8, True),
-                            "fp8x1_lq": (1.0, F8, True), "bf16": (1.0, BF),
+                            "fp8x1": (1.0,),
+                            "fp8x256": (256.0,),
+                            "fp8x256_lq": (256.0, F8, True),
+                            "fp8x1_lq": (1.0, F8, True),
+                            "bf16": (1.0, BF),
                         }.items()
                     }
-                    sc = lambda a_, b_: ((a_.float() * b_.float()).sum() / (b_.float() ** 2).sum()).item()  # noqa: E731
-                    print(f"  scale vs ref: front {sc(o_f, ref_f):.5f} stock {sc(sk['out'], ref_s):.5f} "
-                          f"emu256 {sc(emu, ref_f):.5f} emu1 {sc(emu1, ref_f):.5f}; front vs emu256 {rel(o_f, emu):.3e}, "
-                          f"emu256 vs ref {rel(emu, ref_f):.3e}, emu1 vs ref {rel(emu1, ref_f):.3e}", flush=True)
+                    sc = lambda a_, b_: (
+                        (a_.float() * b_.float()).sum() / (b_.float() ** 2).sum()
+                    ).item()  # noqa: E731
+                    print(
+                        f"  scale vs ref: front {sc(o_f, ref_f):.5f} stock {sc(sk['out'], ref_s):.5f} "
+                        f"emu256 {sc(emu, ref_f):.5f} emu1 {sc(emu1, ref_f):.5f}; front vs emu256 {rel(o_f, emu):.3e}, "
+                        f"emu256 vs ref {rel(emu, ref_f):.3e}, emu1 vs ref {rel(emu1, ref_f):.3e}",
+                        flush=True,
+                    )
                 if args.diag:
                     diag_splits(fr, keys_r, own_rec, rk, w["scale"])
                 e_attn_st = rel(sk["out"], ref_s)
@@ -1149,8 +1407,16 @@ def main():
                 rproj_sr, _ = ref_send(ref_s, rlse_s, w)
                 e_send = rel(proj_f, rproj_fr)
                 e_send_st = rel(sk["proj"], rproj_sr)
-                lse_send = fr["send"].view(torch.float32)[..., VD // 2].permute(1, 0, 2).reshape(G, NHA)
-                lse_eq = bool(torch.equal(lse_send, lse_f)) or (lse_send - lse_f).abs().max().item() < 1e-5
+                lse_send = (
+                    fr["send"]
+                    .view(torch.float32)[..., VD // 2]
+                    .permute(1, 0, 2)
+                    .reshape(G, NHA)
+                )
+                lse_eq = (
+                    bool(torch.equal(lse_send, lse_f))
+                    or (lse_send - lse_f).abs().max().item() < 1e-5
+                )
                 gref = fr["x"].float() @ w["w_g"].float().t()
                 gate_rel = rel(fr["gate"], sk["gate"])
                 gate_ref = (rel(fr["gate"], gref), rel(sk["gate"], gref))
@@ -1171,7 +1437,13 @@ def main():
                     fr2 = rep_[r][1]
                     names = ("x", "lat", "qb", "q8", "pv", "ml", "gate", "send", "core")
                     # bit patterns: the send records' LSE words read as bf16 can be NaNs
-                    diff = [n for n in names if not torch.equal(fr2[n].view(torch.uint8), fr[n].view(torch.uint8))]
+                    diff = [
+                        n
+                        for n in names
+                        if not torch.equal(
+                            fr2[n].view(torch.uint8), fr[n].view(torch.uint8)
+                        )
+                    ]
                     same = not diff
                     if not same:
                         fails.append(tag + " run-to-run")
@@ -1179,10 +1451,32 @@ def main():
                 sends[r], stock_sends[r] = fr["send"], sk["send"]
                 gates[r], stock_gates[r] = fr["gate"], sk["gate"]
                 cores[r] = fr["core"]
-                refs[r] = (rproj_sr, rlse_s, gref, o_f, lse_f, sk["out"], sk["lse"], ref_s, proj_f, sk["proj"],
-                           rproj_fr, rlse_f, ref_f)
+                refs[r] = (
+                    rproj_sr,
+                    rlse_s,
+                    gref,
+                    o_f,
+                    lse_f,
+                    sk["out"],
+                    sk["lse"],
+                    ref_s,
+                    proj_f,
+                    sk["proj"],
+                    rproj_fr,
+                    rlse_f,
+                    ref_f,
+                )
             if args.ranks == DCP:
-                fails += emulate(sends, stock_sends, gates, stock_gates, refs, f"P={p} temp={temp}", emus, cores)
+                fails += emulate(
+                    sends,
+                    stock_sends,
+                    gates,
+                    stock_gates,
+                    refs,
+                    f"P={p} temp={temp}",
+                    emus,
+                    cores,
+                )
     print("ALL PASS" if not fails else f"FAILED: {fails}", flush=True)
     sys.exit(1 if fails else 0)
 
@@ -1204,7 +1498,10 @@ def graph_time(fn, sets, reps, warmup):
         g.replay()
     out = []
     for _ in range(sets):
-        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        a, b = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
         a.record()
         g.replay()
         b.record()
@@ -1227,7 +1524,9 @@ def time_cells(w, st, keys, p, r, scratch, epoch, layer, args):
     b = Batch([(p, keys, args.seed + p)], r, dev)
     rk = b.reqs[0]
     run_batch(w, st, b, epoch, layer)  # every rank's q in the QG copies
-    t_front = graph_time(front_closure(w, st, b, epoch, layer), args.sets, args.reps, args.warmup)
+    t_front = graph_time(
+        front_closure(w, st, b, epoch, layer), args.sets, args.reps, args.warmup
+    )
     # stock: x from the seam (op A is not here), then ops 1-13 and 16
     x = seam_x(st, w)
     from sglang.srt.layers.attention import aiter_backend as ab
@@ -1249,7 +1548,12 @@ def time_cells(w, st, keys, p, r, scratch, epoch, layer, args):
 
     ab.AiterAttnBackend._forward_verify_dcp = grab
     try:
-        stock_attention(torch.zeros(G, NHA, DQK, dtype=BF, device=dev), rk2, w["scale"], args.page_size)
+        stock_attention(
+            torch.zeros(G, NHA, DQK, dtype=BF, device=dev),
+            rk2,
+            w["scale"],
+            args.page_size,
+        )
     finally:
         ab.AiterAttnBackend._forward_verify_dcp = orig
     par = types.SimpleNamespace(attn_dcp_rank=rk.r)
@@ -1257,7 +1561,12 @@ def time_cells(w, st, keys, p, r, scratch, epoch, layer, args):
     def stock():
         lat = _linear(x, w["w_qkv"])
         q, k_nope = _qk_rmsnorm()(
-            lat[:, :QL], w["q_nw"], w["q_eps"], lat[:, QL : QL + KV], w["kv_nw"], w["kv_eps"]
+            lat[:, :QL],
+            w["q_nw"],
+            w["q_eps"],
+            lat[:, QL : QL + KV],
+            w["kv_nw"],
+            w["kv_eps"],
         )
         qb = a16w16_linear(q, w["w_qb"]).view(G, NHA, QHD)
         torch.bmm(qb[..., :QN].transpose(0, 1), w["w_kc"], out=qn_out.transpose(0, 1))
@@ -1288,9 +1597,27 @@ def time_cells(w, st, keys, p, r, scratch, epoch, layer, args):
     print_stamps(fr["tl"], f"P={p} rank={r}")
 
 
-STAMP_NAMES = ["start", "x seen", "stage 1", "q latent", "q_b", "absorb", "attn q seen", "attn done",
-               "W_UV seen", "W_UV done", "blk start", "blk qk", "blk pv", "blk stored", "blk sm", "blk pv start",
-               "blk bar1", "blk dma issued", "blk dma waited"]
+STAMP_NAMES = [
+    "start",
+    "x seen",
+    "stage 1",
+    "q latent",
+    "q_b",
+    "absorb",
+    "attn q seen",
+    "attn done",
+    "W_UV seen",
+    "W_UV done",
+    "blk start",
+    "blk qk",
+    "blk pv",
+    "blk stored",
+    "blk sm",
+    "blk pv start",
+    "blk bar1",
+    "blk dma issued",
+    "blk dma waited",
+]
 
 
 def print_stamps(tl, tag):
@@ -1302,15 +1629,26 @@ def print_stamps(tl, tag):
         if live.any():
             us = ((col[live] - t0).double() / 100.0).sort().values
             pts.append(f"{n} {us[len(us) // 2].item():.1f}/{us[-1].item():.1f}")
-    print(f"STAMPS {tag} (us from launch, median/latest CTA): " + ", ".join(pts), flush=True)
-    groups = {"0-27": (0, 28), "28-55": (28, 56), "56-127": (56, 128), "128-191": (128, 192), "192-255": (192, 256)}
+    print(
+        f"STAMPS {tag} (us from launch, median/latest CTA): " + ", ".join(pts),
+        flush=True,
+    )
+    groups = {
+        "0-27": (0, 28),
+        "28-55": (28, 56),
+        "56-127": (56, 128),
+        "128-191": (128, 192),
+        "192-255": (192, 256),
+    }
     for gname, (a_, b_) in groups.items():
         cols = []
         for k, n in enumerate(STAMP_NAMES[:10]):
             col = tl[a_:b_, k]
             live = col > 0
             if live.any():
-                cols.append(f"{n} {((col[live].max() - t0).double() / 100.0).item():.1f}")
+                cols.append(
+                    f"{n} {((col[live].max() - t0).double() / 100.0).item():.1f}"
+                )
         print(f"  CTAs {gname} latest: " + ", ".join(cols), flush=True)
     from sgl_amd_mono.kimi_k3.gfx950.attention import mla_front as mf
 
@@ -1320,9 +1658,21 @@ def print_stamps(tl, tag):
         # 100 MHz ticks a step, the median over the CTAs that ran attention steps
         per = lambda k: (tl[live, k].double() / steps[live] / 100.0).median().item()  # noqa: E731
         ph = ["qk", "vt", "pv", "dma"]
-        cells = [f"w{w} " + "/".join(f"{per(mf.TL_ROLE + mf.TL_PHASES * w + k):.2f}" for k in range(mf.TL_PHASES)) for w in range(8)]
-        print(f"  PHASES {tag} (us a step: " + " / ".join(ph) + f"; steps a CTA median {steps[live].median().item():.0f}): "
-              + ", ".join(cells), flush=True)
+        cells = [
+            f"w{w} "
+            + "/".join(
+                f"{per(mf.TL_ROLE + mf.TL_PHASES * w + k):.2f}"
+                for k in range(mf.TL_PHASES)
+            )
+            for w in range(8)
+        ]
+        print(
+            f"  PHASES {tag} (us a step: "
+            + " / ".join(ph)
+            + f"; steps a CTA median {steps[live].median().item():.0f}): "
+            + ", ".join(cells),
+            flush=True,
+        )
 
 
 def emulate(sends, stock_sends, gates, stock_gates, refs, tag, emus=None, cores=None):
@@ -1337,7 +1687,8 @@ def emulate(sends, stock_sends, gates, stock_gates, refs, tag, emus=None, cores=
         for o in range(DCP):
             recv = torch.stack([snd[src][o] for src in range(DCP)])  # [8, S, 12, 130]
             comb, _ = dcp_lse_combine_triton(
-                recv[..., :VD].contiguous(), recv.view(torch.float32)[..., VD // 2].contiguous(),
+                recv[..., :VD].contiguous(),
+                recv.view(torch.float32)[..., VD // 2].contiguous(),
                 is_lse_base_on_e=True,
             )
             x = comb.reshape(G, NHL * VD).contiguous()
@@ -1350,8 +1701,12 @@ def emulate(sends, stock_sends, gates, stock_gates, refs, tag, emus=None, cores=
         outs = []
         for o in range(DCP):
             hs = slice(o * NHL, (o + 1) * NHL)
-            pr = torch.stack([refs[r][pi][:, hs] for r in range(DCP)])  # [8, S, 12, 128]
-            ls = torch.stack([refs[r][li][:, hs] for r in range(DCP)]).float()  # [8, S, 12]
+            pr = torch.stack(
+                [refs[r][pi][:, hs] for r in range(DCP)]
+            )  # [8, S, 12, 128]
+            ls = torch.stack(
+                [refs[r][li][:, hs] for r in range(DCP)]
+            ).float()  # [8, S, 12]
             m = ls.max(0).values
             wg = torch.exp(ls - m)
             x = (wg.unsqueeze(-1) * pr).sum(0) / wg.sum(0).unsqueeze(-1)
@@ -1363,8 +1718,12 @@ def emulate(sends, stock_sends, gates, stock_gates, refs, tag, emus=None, cores=
     c_rf, c_rs = ref_core(10, 11), ref_core(0, 1)
     ones = {o: torch.full_like(gates[o], 30.0) for o in range(DCP)}
     xf, xs = core(sends, ones), core(stock_sends, ones)
-    mixed = {r: torch.cat([sends[r][..., :VD], stock_sends[r][..., VD:]], -1) for r in range(DCP)}
+    mixed = {
+        r: torch.cat([sends[r][..., :VD], stock_sends[r][..., VD:]], -1)
+        for r in range(DCP)
+    }
     xm = core(mixed, ones)
+
     def comb(outs, lses):
         o = torch.stack([x.float() for x in outs])
         ls = torch.stack([x.float() for x in lses])
@@ -1383,13 +1742,24 @@ def emulate(sends, stock_sends, gates, stock_gates, refs, tag, emus=None, cores=
     p_s = comb([x[9] for x in R], [x[6] for x in R])
     if emus:
         for v in emus[0]:
-            a_v = comb([emus[r][v][0] for r in range(DCP)], [emus[r][v][1] for r in range(DCP)])
-            print(f"{tag}: emulated {v}: combined rel {rel(a_v, a_reff):.3e}, rank-0 rel {rel(emus[0][v][0], R[0][12]):.3e}", flush=True)
-    print(f"{tag}: attention-level combine rel to fp32 of its own q: front {rel(a_f, a_reff):.3e} stock {rel(a_s, a_ref):.3e}; "
-          f"the two fp32 references apart {rel(a_reff, a_ref):.3e}; "
-          f"projected: front {rel(p_f, p_ref):.3e} stock {rel(p_s, p_refs):.3e}", flush=True)
-    print(f"{tag}: pre-gate combine front vs stock {rel(xf, xs):.3e}; front values + stock LSE vs stock {rel(xm, xs):.3e}; "
-          f"gated with front gates vs stock gates (stock sends) {rel(core(stock_sends, gates), c_s):.3e}", flush=True)
+            a_v = comb(
+                [emus[r][v][0] for r in range(DCP)], [emus[r][v][1] for r in range(DCP)]
+            )
+            print(
+                f"{tag}: emulated {v}: combined rel {rel(a_v, a_reff):.3e}, rank-0 rel {rel(emus[0][v][0], R[0][12]):.3e}",
+                flush=True,
+            )
+    print(
+        f"{tag}: attention-level combine rel to fp32 of its own q: front {rel(a_f, a_reff):.3e} stock {rel(a_s, a_ref):.3e}; "
+        f"the two fp32 references apart {rel(a_reff, a_ref):.3e}; "
+        f"projected: front {rel(p_f, p_ref):.3e} stock {rel(p_s, p_refs):.3e}",
+        flush=True,
+    )
+    print(
+        f"{tag}: pre-gate combine front vs stock {rel(xf, xs):.3e}; front values + stock LSE vs stock {rel(xm, xs):.3e}; "
+        f"gated with front gates vs stock gates (stock sends) {rel(core(stock_sends, gates), c_s):.3e}",
+        flush=True,
+    )
     e_f, e_s = rel(c_f, c_rf), rel(c_s, c_rs)
     again = torch.equal(c_f.view(torch.int16), core(sends, gates).view(torch.int16))
     ok = e_f <= 1.25 * e_s and again

@@ -570,8 +570,10 @@ class DSV41MonoRunner:
         ug = self.ug_groups
         if ug is None:
             fine = (
-                FINE_UG_ROWS_TP8 if self.tp >= 8
-                else FINE_UG_ROWS_TP4 if self.tp == 4
+                FINE_UG_ROWS_TP8
+                if self.tp >= 8
+                else FINE_UG_ROWS_TP4
+                if self.tp == 4
                 else FINE_UG_ROWS
             )
             ug = 1 if tokens < fine else 2

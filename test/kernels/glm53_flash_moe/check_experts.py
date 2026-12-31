@@ -25,12 +25,17 @@ import sgl_amd_mono.glm53_flash_moe as fm
 from sgl_amd_mono.glm53_flash_moe import experts as ex
 
 I = ex.I
-dev = torch.device("cuda", torch.cuda.current_device())  # indexed: the key of the experts' workspace
+dev = torch.device(
+    "cuda", torch.cuda.current_device()
+)  # indexed: the key of the experts' workspace
 # bytes of a touched expert: w13 4 MB + w2 2 MB fp4 and their e8m0 scales
 EXPERT_BYTES = (2 * I * fm.D + fm.D * I) // 2 + (2 * I * fm.D + fm.D * I) // 32
 
 
-SCALES = (118, 122)  # e8m0 range of the synthetic weights (--scales: wider makes the f32 sums round)
+SCALES = (
+    118,
+    122,
+)  # e8m0 range of the synthetic weights (--scales: wider makes the f32 sums round)
 
 
 def weights(g):
@@ -39,10 +44,18 @@ def weights(g):
     from aiter import dtypes
 
     u8 = torch.uint8
-    w13 = torch.randint(0, 256, (fm.E, 2 * I, fm.D // 2), dtype=u8, device=dev, generator=g).view(dtypes.fp4x2)
-    w2 = torch.randint(0, 256, (fm.E, fm.D, I // 2), dtype=u8, device=dev, generator=g).view(dtypes.fp4x2)
-    s13 = torch.randint(*SCALES, (fm.E, 2 * I, fm.D // 32), dtype=u8, device=dev, generator=g).view(dtypes.fp8_e8m0)
-    s2 = torch.randint(*SCALES, (fm.E, fm.D, I // 32), dtype=u8, device=dev, generator=g).view(dtypes.fp8_e8m0)
+    w13 = torch.randint(
+        0, 256, (fm.E, 2 * I, fm.D // 2), dtype=u8, device=dev, generator=g
+    ).view(dtypes.fp4x2)
+    w2 = torch.randint(
+        0, 256, (fm.E, fm.D, I // 2), dtype=u8, device=dev, generator=g
+    ).view(dtypes.fp4x2)
+    s13 = torch.randint(
+        *SCALES, (fm.E, 2 * I, fm.D // 32), dtype=u8, device=dev, generator=g
+    ).view(dtypes.fp8_e8m0)
+    s2 = torch.randint(
+        *SCALES, (fm.E, fm.D, I // 32), dtype=u8, device=dev, generator=g
+    ).view(dtypes.fp8_e8m0)
     for t in (w13, w2):
         t.is_shuffled = True
     raw = (
@@ -88,7 +101,9 @@ def stock_shared(x, raw):
 
 def stock(x, gw, bias, ws, raw, given=None):
     f = fm.front(x, gw, bias, SCALE, shared=False, sorted_scale=True, given=given)
-    return (stock_routed(x, f, ws).float() + stock_shared(x, raw).float()).to(torch.bfloat16)
+    return (stock_routed(x, f, ws).float() + stock_shared(x, raw).float()).to(
+        torch.bfloat16
+    )
 
 
 def ours(f, ws, raw, buf):
@@ -104,11 +119,15 @@ def shared_only(f, m):
     blocks = (m + fm.BM - 1) // fm.BM
     cap = blocks * fm.BM
     rows = torch.arange(cap, dtype=torch.int32, device=dev)
-    sid = torch.where(rows < m, rows | (fm.TOPK << 24), torch.full_like(rows, (fm.TOPK + 1) << 24 | m))
+    sid = torch.where(
+        rows < m, rows | (fm.TOPK << 24), torch.full_like(rows, (fm.TOPK + 1) << 24 | m)
+    )
     g = dict(f)
     g["sorted_ids"] = sid
     g["sorted_weights"] = (rows < m).float()
-    g["sorted_expert_ids"] = torch.full((blocks,), ex.SHARED, dtype=torch.int32, device=dev)
+    g["sorted_expert_ids"] = torch.full(
+        (blocks,), ex.SHARED, dtype=torch.int32, device=dev
+    )
     g["num_valid_ids"] = torch.tensor([cap, m], dtype=torch.int32, device=dev)
     g["tile_target"] = ex.tile_targets(sid, g["num_valid_ids"], m)
     return g
@@ -158,8 +177,13 @@ def ours_intermediate(f):
     for r, v in enumerate(f["sorted_ids"][:nv].cpu().tolist()):
         t, slot = v & 0xFFFFFF, v >> 24
         if t < m and slot < fm.TOPK:
-            out[(t, slot)] = (mid[r * ex.MID_ROW : (r + 1) * ex.MID_ROW],
-                              mid[ex.MID_SCALE_AT + r * ex.MID_SCALES : ex.MID_SCALE_AT + (r + 1) * ex.MID_SCALES])
+            out[(t, slot)] = (
+                mid[r * ex.MID_ROW : (r + 1) * ex.MID_ROW],
+                mid[
+                    ex.MID_SCALE_AT + r * ex.MID_SCALES : ex.MID_SCALE_AT
+                    + (r + 1) * ex.MID_SCALES
+                ],
+            )
     return out
 
 
@@ -172,7 +196,12 @@ def one_route(x, f, ws, raw, g):
     from aiter.ops.quant import fused_dynamic_mxfp4_quant_moe_sort
 
     m = x.shape[0]
-    eid = torch.randint(0, fm.E, (m,), device=dev, generator=g).sort().values.cpu().tolist()
+    eid = (
+        torch.randint(0, fm.E, (m,), device=dev, generator=g)
+        .sort()
+        .values.cpu()
+        .tolist()
+    )
     w = (torch.rand(m, generator=g, device=dev) + 0.5).cpu().tolist()
     rows, wts, blocks = [], [], []
     t = 0
@@ -247,10 +276,14 @@ def check(rows, ws, raw):
         qbad = sum(int((mine[k][0] != theirs[k][0]).sum()) for k in theirs)
         sbad = sum(int((mine[k][1] != theirs[k][1]).sum()) for k in theirs)
         if qbad or sbad:
-            msgs.append(f"intermediate differs from stock's: {qbad} fp4 bytes, {sbad} scales of {len(theirs)} routes")
+            msgs.append(
+                f"intermediate differs from stock's: {qbad} fp4 bytes, {sbad} scales of {len(theirs)} routes"
+            )
         one = one_route(x, f, ws, raw, g)
         if one:
-            msgs.append(f"one route a token: {one:.2%} of bf16 values differ from stock's")
+            msgs.append(
+                f"one route a token: {one:.2%} of bf16 values differ from stock's"
+            )
         sh_ref = stock_shared(x, raw)
         g1 = shared_only(f, m)
         buf = torch.zeros(m, fm.D, dtype=torch.bfloat16, device=dev)
@@ -266,11 +299,14 @@ def check(rows, ws, raw):
         if err_sh > 5e-3:
             msgs.append("shared rows")
         ok &= not msgs
-        print(f"experts m={m}: intermediate {'bitwise = stock' if not (qbad or sbad) else 'DIFFERS'}, "
-              f"one-route outputs {'bitwise = stock' if not one else f'{one:.2%} differ'}; "
-              f"rel-L2 vs stock {err:.2e} / {err2:.2e} (stock run-to-run {floor:.2e}, ours run-to-run "
-              f"{rel(outs[1], outs[0]):.2e}); shared rows alone vs stock's shared path {err_sh:.2e} "
-              f"({bits:.1%} of bf16 values differ) {'OK' if not msgs else '; '.join(msgs)}", flush=True)
+        print(
+            f"experts m={m}: intermediate {'bitwise = stock' if not (qbad or sbad) else 'DIFFERS'}, "
+            f"one-route outputs {'bitwise = stock' if not one else f'{one:.2%} differ'}; "
+            f"rel-L2 vs stock {err:.2e} / {err2:.2e} (stock run-to-run {floor:.2e}, ours run-to-run "
+            f"{rel(outs[1], outs[0]):.2e}); shared rows alone vs stock's shared path {err_sh:.2e} "
+            f"({bits:.1%} of bf16 values differ) {'OK' if not msgs else '; '.join(msgs)}",
+            flush=True,
+        )
     return ok
 
 
@@ -283,15 +319,27 @@ def time_all(rows, ws, raw):
         fs = fm.front(x, gw, bias, SCALE, shared=False, sorted_scale=True)
         b0 = torch.zeros(m, fm.D, dtype=torch.bfloat16, device=dev)
         t_ours = graph_time(lambda: ours(f, ws, raw, b0), iters=100)
-        t_stock = graph_time(lambda: (stock_routed(x, fs, ws), stock_shared(x, raw)), iters=100)
+        t_stock = graph_time(
+            lambda: (stock_routed(x, fs, ws), stock_shared(x, raw)), iters=100
+        )
         blocks = int(f["num_valid_ids"][0].item()) // fm.BM
         touched = int(torch.unique(f["sorted_expert_ids"][:blocks]).numel())
         nbytes = touched * EXPERT_BYTES
-        res[m] = dict(experts=t_ours, stock=t_stock, blocks=blocks, touched=touched, counters_left=counters_left(),
-                      tbs=nbytes / t_ours / 1e6, stock_tbs=nbytes / t_stock / 1e6)
-        print(f"time m={m} ({blocks} blocks, {touched} experts, {nbytes / 1e6:.0f} MB): experts {t_ours:.1f} us "
-              f"{res[m]['tbs']:.2f} TB/s, stock routed + shared {t_stock:.1f} us {res[m]['stock_tbs']:.2f} TB/s"
-              f"{'' if not res[m]['counters_left'] else ' (COUNTERS LEFT)'}", flush=True)
+        res[m] = dict(
+            experts=t_ours,
+            stock=t_stock,
+            blocks=blocks,
+            touched=touched,
+            counters_left=counters_left(),
+            tbs=nbytes / t_ours / 1e6,
+            stock_tbs=nbytes / t_stock / 1e6,
+        )
+        print(
+            f"time m={m} ({blocks} blocks, {touched} experts, {nbytes / 1e6:.0f} MB): experts {t_ours:.1f} us "
+            f"{res[m]['tbs']:.2f} TB/s, stock routed + shared {t_stock:.1f} us {res[m]['stock_tbs']:.2f} TB/s"
+            f"{'' if not res[m]['counters_left'] else ' (COUNTERS LEFT)'}",
+            flush=True,
+        )
     return res
 
 
@@ -307,8 +355,16 @@ def main():
     SCALES = tuple(int(v) for v in a.scales.split(","))
     skip = set(a.skip.split(","))
     ws, raw = weights(torch.Generator(device=dev).manual_seed(5))
-    ok = check([int(v) for v in a.rows.split(",")], ws, raw) if "check" not in skip else True
-    res = time_all([int(v) for v in a.time_rows.split(",")], ws, raw) if "time" not in skip else {}
+    ok = (
+        check([int(v) for v in a.rows.split(",")], ws, raw)
+        if "check" not in skip
+        else True
+    )
+    res = (
+        time_all([int(v) for v in a.time_rows.split(",")], ws, raw)
+        if "time" not in skip
+        else {}
+    )
     if a.json:
         with open(a.json, "w") as fh:
             json.dump(dict(ok=ok, times=res), fh, indent=1)

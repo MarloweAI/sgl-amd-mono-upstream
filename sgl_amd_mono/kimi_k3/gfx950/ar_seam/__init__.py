@@ -65,13 +65,28 @@ class ArSeam:
         self.ca = ca
         self.buf = handoff(device)
 
-    def read(self, x, res, bank, nvb: int, cw, ow, score_eps: float, out_eps: float, write: bool = False):
+    def read(
+        self,
+        x,
+        res,
+        bank,
+        nvb: int,
+        cw,
+        ow,
+        score_eps: float,
+        out_eps: float,
+        write: bool = False,
+    ):
         """(out, prefix): the FFN input (the output RMSNorm of the bank's mix) and the written residual, from
         this rank's o_proj partial ``x`` [m, 7168], the pending residual ``res`` (or None) and the bank
         [m, blocks, 7168] (its first ``nvb`` snapshots; ``write`` snapshots the prefix into row ``nvb``).
         The input takes aiter's path: registered in its graph capture, else copied into its pool."""
         ca = self.ca
-        registered = ca._IS_CAPTURING and torch.cuda.is_current_stream_capturing() and ca._capture_registered(x)
+        registered = (
+            ca._IS_CAPTURING
+            and torch.cuda.is_current_stream_capturing()
+            and ca._capture_registered(x)
+        )
         pool = ca._pool["input"]
         out = torch.empty_like(x)
         pre = torch.empty_like(x)

@@ -37,7 +37,9 @@ def _case(*, requests, ctx, seed, dev="cuda"):
     perm = torch.randperm(pages - 4, generator=g, device=dev).to(torch.int32) + 4
     cols = rowgroup_table_columns(MAX_CTX, 1, 64)
     table = torch.zeros((rows, cols), dtype=torch.int32, device=dev)
-    table[:, :ppr] = perm[: requests * ppr].view(requests, ppr).repeat_interleave(PER_REQ, 0)
+    table[:, :ppr] = (
+        perm[: requests * ppr].view(requests, ppr).repeat_interleave(PER_REQ, 0)
+    )
     # requests at different lengths, a request's rows one position apart
     lens = torch.tensor(
         [max(ctx - 997 * (b % 5) - (PER_REQ - 1 - i), 1) for b in range(requests) for i in range(PER_REQ)],
@@ -47,7 +49,9 @@ def _case(*, requests, ctx, seed, dev="cuda"):
     def query():
         q = torch.randint(0, 256, (rows, HEADS, 64), **u8)
         qs = torch.randint(123, 130, (rows, 1, 4, 16, 4), **u8)
-        w = (torch.randn(rows, HEADS, generator=g, device=dev) * 0.05).to(torch.bfloat16)
+        w = (torch.randn(rows, HEADS, generator=g, device=dev) * 0.05).to(
+            torch.bfloat16
+        )
         return q, qs, w
 
     return dict(plane=(payload.view(torch.float4_e2m1fn_x2), scale), table=table, lens=lens,
@@ -144,13 +148,17 @@ def test_reindex_wide_against_sglang(requests, ctx):
     # the same slots and positions as SGLang's, each row ascending, every launch alike
     assert torch.equal(_sets(page), _sets(want_page))
     assert torch.equal(_sets(raw), _sets(want_raw))
-    assert torch.equal(raw, _sets(raw).masked_fill(_sets(raw) == torch.iinfo(torch.int32).max, -1))
+    assert torch.equal(
+        raw, _sets(raw).masked_fill(_sets(raw) == torch.iinfo(torch.int32).max, -1)
+    )
     for p, r in got[1:]:
         assert torch.equal(p, page) and torch.equal(r, raw)
 
 
 @pytest.mark.parametrize(
-    "requests,ctx", [(10, 20000), (16, 131072), (64, 131072)], ids=["60r20k", "96r128k", "384r128k"]
+    "requests,ctx",
+    [(10, 20000), (16, 131072), (64, 131072)],
+    ids=["60r20k", "96r128k", "384r128k"],
 )
 def test_block_maxima_against_sglang(requests, ctx):
     """The wide producer's level one: block maxima bit for bit SGLang's, its lengths SGLang's,

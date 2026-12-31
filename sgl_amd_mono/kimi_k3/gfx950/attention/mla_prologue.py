@@ -31,9 +31,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
-
-from flydsl.expr import const_expr, gpu, range_constexpr
 
 from sgl_amd_mono.common.ops import bf16_round, rsrc
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
@@ -101,7 +100,9 @@ def _absorb(qb, wkc, q8, s, bid, tid, lds):
         task = bid + BLOCKS * k
         h = task // (KV // ABS_COLS)
         cb = task % (KV // ABS_COLS)
-        xl, wl = (lds.xl0.ptr, lds.wl0.ptr) if k % 2 == 0 else (lds.xl1.ptr, lds.wl1.ptr)
+        xl, wl = (
+            (lds.xl0.ptr, lds.wl0.ptr) if k % 2 == 0 else (lds.xl1.ptr, lds.wl1.ptr)
+        )
         w, q = nxt
         for i in range_constexpr(len(w)):
             p = tid + THREADS * i
@@ -119,15 +120,29 @@ def _absorb(qb, wkc, q8, s, bid, tid, lds):
             t0 = (tg + 4 * ti) * gemv.ROWS
             if t0 < s:
                 sj = fx.min(fx.Int32(gemv.ROWS), s - t0)
-                acc = mf._tgemv(lane, wl, W_ROW, 32 * vq, 0, QN // 32, xl + t0 * (ABS_ROW // 2), ABS_ROW, sj)
+                acc = mf._tgemv(
+                    lane,
+                    wl,
+                    W_ROW,
+                    32 * vq,
+                    0,
+                    QN // 32,
+                    xl + t0 * (ABS_ROW // 2),
+                    ABS_ROW,
+                    sj,
+                )
                 if r16 < sj:
                     vals = [None] * 8
                     for dt in range_constexpr(2):
                         for i in range_constexpr(4):
                             vals[2 * i + dt] = bf16_round(fx.Float32(acc[dt][i]))
-                    words = fx.Vector.from_elements([mf.e4m3x4(vals[0:4]), mf.e4m3x4(vals[4:8])], fx.Int32)
+                    words = fx.Vector.from_elements(
+                        [mf.e4m3x4(vals[0:4]), mf.e4m3x4(vals[4:8])], fx.Int32
+                    )
                     col = cb * ABS_COLS + 32 * vq + 8 * g
-                    bo.buffer_store(words, rsrc(q8), (((t0 + r16) * NHA + h) * DQK + col) // 4)
+                    bo.buffer_store(
+                        words, rsrc(q8), (((t0 + r16) * NHA + h) * DQK + col) // 4
+                    )
 
 
 @fx.struct
@@ -144,12 +159,17 @@ def _bf16x8(base, i):
     out = []
     for k in range(4):
         x = fx.Int32(w[k])
-        out += [(x << 16).bitcast(fx.Float32), (x & fx.Int32(-65536)).bitcast(fx.Float32)]
+        out += [
+            (x << 16).bitcast(fx.Float32),
+            (x & fx.Int32(-65536)).bitcast(fx.Float32),
+        ]
     return out
 
 
 def _e4m3x16(vals):
-    return fx.Vector.from_elements([mf.e4m3x4(vals[4 * k : 4 * k + 4]) for k in range(4)], fx.Int32)
+    return fx.Vector.from_elements(
+        [mf.e4m3x4(vals[4 * k : 4 * k + 4]) for k in range(4)], fx.Int32
+    )
 
 
 def build(key: MlaPrologueBuild):
@@ -158,7 +178,10 @@ def build(key: MlaPrologueBuild):
     keyed = key_tuple(key, SOURCES)
     nthreads = BLOCKS * THREADS
 
-    @flyc.kernel(name=f"k3_mono_mla_prologue_a{int(key.absorb)}", known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(
+        name=f"k3_mono_mla_prologue_a{int(key.absorb)}",
+        known_block_size=[THREADS, 1, 1],
+    )
     def mla_prologue(
         qn: Int64, qp: Int64, kn: Int64, kn_rs: Int32, kp: Int64, kp_rs: Int32, loc: Int64,
         q8: Int64, kv: Int64, s: Int32, rank: Int32,
@@ -177,9 +200,13 @@ def build(key: MlaPrologueBuild):
                 pc = fx.min(p, nr - 1)
                 th = pc // (ROPE // PIECE)
                 j = pc % (ROPE // PIECE)
-                vals = _bf16x8(qn, th * QHD + QN + j * PIECE) + _bf16x8(qn, th * QHD + QN + j * PIECE + 8)
+                vals = _bf16x8(qn, th * QHD + QN + j * PIECE) + _bf16x8(
+                    qn, th * QHD + QN + j * PIECE + 8
+                )
                 if p < nr:
-                    bo.buffer_store(_e4m3x16(vals), rsrc(q8), (th * DQK + KV + j * PIECE) // 4)
+                    bo.buffer_store(
+                        _e4m3x16(vals), rsrc(q8), (th * DQK + KV + j * PIECE) // 4
+                    )
         else:
             nq = s * NHA * Q_PIECES
             # q: a (row, head, 16 columns) piece a thread a step
@@ -209,7 +236,11 @@ def build(key: MlaPrologueBuild):
             slot = fx.Int64(bo.buffer_load(rsrc(loc), t * 2, vec_width=1, dtype=T.i32))
             # slot 0 is SGLang's reserved padding slot (padded rows' loc): never written, as
             # set_mla_kv_buffer's reserved_skip_index; real requests' reads may touch it
-            owned = (p < nk) & (slot != fx.Int64(0)) & ((slot & fx.Int64(DCP - 1)) == fx.Int64(rank))
+            owned = (
+                (p < nk)
+                & (slot != fx.Int64(0))
+                & ((slot & fx.Int64(DCP - 1)) == fx.Int64(rank))
+            )
             nope = j < KV // PIECE
             a = _bf16x8(kn, t * kn_rs + fx.min(j, KV // PIECE - 1) * PIECE)
             b = _bf16x8(kn, t * kn_rs + fx.min(j, KV // PIECE - 1) * PIECE + 8)
@@ -239,7 +270,20 @@ def build(key: MlaPrologueBuild):
     return launch
 
 
-def mla_prologue_launch(key: MlaPrologueBuild, *, q_pe, k_nope, k_pe, loc, q8, kv, rank, q_nope_out=None, q_b=None, w_kc=None):
+def mla_prologue_launch(
+    key: MlaPrologueBuild,
+    *,
+    q_pe,
+    k_nope,
+    k_pe,
+    loc,
+    q8,
+    kv,
+    rank,
+    q_nope_out=None,
+    q_b=None,
+    w_kc=None,
+):
     """Host launcher. ``q_nope_out`` bf16 [S, 96, 512] (contiguous: SGLang's
     absorb output) and ``q_pe`` [S, 96, 64] (the rope columns of q_b's
     contiguous [S, 96, 192] output, a view); an ``absorb`` build: ``q_b`` (that
@@ -250,20 +294,35 @@ def mla_prologue_launch(key: MlaPrologueBuild, *, q_pe, k_nope, k_pe, loc, q8, k
     ``kv``: this rank's KV pool rows [., 576]."""
     s = q_pe.shape[0]
     bf = torch.bfloat16
-    assert q_pe.dtype == bf and tuple(q_pe.shape) == (s, NHA, ROPE) and q_pe.stride() == (NHA * QHD, QHD, 1)
+    assert (
+        q_pe.dtype == bf
+        and tuple(q_pe.shape) == (s, NHA, ROPE)
+        and q_pe.stride() == (NHA * QHD, QHD, 1)
+    )
     if key.absorb:
         assert q_nope_out is None and s <= MAX_ROWS
         assert q_b.dtype == bf and q_b.is_contiguous() and q_b.numel() == s * NHA * QHD
         assert q_pe.data_ptr() == q_b.data_ptr() + QN * 2
-        assert w_kc.dtype == bf and tuple(w_kc.shape) == (NHA, QN, KV) and w_kc.is_contiguous(), w_kc.stride()
+        assert (
+            w_kc.dtype == bf
+            and tuple(w_kc.shape) == (NHA, QN, KV)
+            and w_kc.is_contiguous()
+        ), w_kc.stride()
         a0, a1 = q_b.data_ptr(), w_kc.data_ptr()
     else:
-        assert q_nope_out.dtype == bf and q_nope_out.is_contiguous() and tuple(q_nope_out.shape) == (s, NHA, KV)
+        assert (
+            q_nope_out.dtype == bf
+            and q_nope_out.is_contiguous()
+            and tuple(q_nope_out.shape) == (s, NHA, KV)
+        )
         a0, a1 = q_nope_out.data_ptr(), q_pe.data_ptr()
     k_nope, k_pe = k_nope.reshape(s, -1), k_pe.reshape(s, -1)
     assert k_nope.dtype == bf and k_nope.shape[1] == KV and k_nope.stride(1) == 1
     assert k_pe.dtype == bf and k_pe.shape[1] == ROPE and k_pe.stride(1) == 1
-    assert k_nope.stride(0) % 8 == 0 and k_pe.stride(0) % 8 == 0, (k_nope.stride(), k_pe.stride())
+    assert k_nope.stride(0) % 8 == 0 and k_pe.stride(0) % 8 == 0, (
+        k_nope.stride(),
+        k_pe.stride(),
+    )
     assert loc.dtype == torch.int64 and loc.numel() >= s
     assert q8.numel() == s * NHA * DQK and q8.element_size() == 1 and q8.is_contiguous()
     assert kv.element_size() == 1 and kv.stride(-2) == DQK

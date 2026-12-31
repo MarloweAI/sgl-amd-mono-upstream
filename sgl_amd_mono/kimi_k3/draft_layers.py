@@ -95,17 +95,34 @@ def disable_reasons(model, tp_size: int) -> list[str]:
         a = layer.self_attn
         if layer.attention_conv is not None or layer.mlp_conv is not None:
             reasons.append(f"draft layer {i}: grouped convolutions")
-        if a.v_scale is not None or a.attention_sink_bias is not None or not a.use_table_qk_norm_rope:
-            reasons.append(f"draft layer {i}: a V scale, attention sinks or no table RoPE")
+        if (
+            a.v_scale is not None
+            or a.attention_sink_bias is not None
+            or not a.use_table_qk_norm_rope
+        ):
+            reasons.append(
+                f"draft layer {i}: a V scale, attention sinks or no table RoPE"
+            )
         for name, t in _views(layer).items():
             if name == "cos_sin":
-                ok = t.dtype == torch.float32 and t.is_contiguous() and t.dim() == 2 and t.shape[1] == D.HEAD_DIM
+                ok = (
+                    t.dtype == torch.float32
+                    and t.is_contiguous()
+                    and t.dim() == 2
+                    and t.shape[1] == D.HEAD_DIM
+                )
                 want = f"contiguous fp32 [*, {D.HEAD_DIM}]"
             else:
-                ok = t.dtype == torch.bfloat16 and t.is_contiguous() and tuple(t.shape) == _SHAPES[name]
+                ok = (
+                    t.dtype == torch.bfloat16
+                    and t.is_contiguous()
+                    and tuple(t.shape) == _SHAPES[name]
+                )
                 want = f"contiguous bf16 {_SHAPES[name]}"
             if not ok:
-                reasons.append(f"draft layer {i} {name}: {t.dtype} {tuple(t.shape)}, the launches take {want}")
+                reasons.append(
+                    f"draft layer {i} {name}: {t.dtype} {tuple(t.shape)}, the launches take {want}"
+                )
     return reasons
 
 
@@ -129,15 +146,24 @@ class DrafterLayers:
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
-        self.scratch_pre = torch.zeros(D.scratch_bytes(D.dp_scratch_layout()), dtype=torch.uint8, device=dev)
-        self.scratch_mlp = torch.zeros(D.scratch_bytes(D.dm_scratch_layout()), dtype=torch.uint8, device=dev)
+        self.scratch_pre = torch.zeros(
+            D.scratch_bytes(D.dp_scratch_layout()), dtype=torch.uint8, device=dev
+        )
+        self.scratch_mlp = torch.zeros(
+            D.scratch_bytes(D.dm_scratch_layout()), dtype=torch.uint8, device=dev
+        )
+
         # collective: every rank builds them in this order
         # sentinel regions: armed to all ones before any peer can push into them
         def arm(buf):
             buf.fill_(0xFF)
 
-        self.sym_post = PeerBuffer(D.sym_bytes() + guard.FLAG_BYTES, group, rank, D.TP, dev, init=arm)
-        self.sym_mlp = PeerBuffer(D.sym_bytes() + guard.FLAG_BYTES, group, rank, D.TP, dev, init=arm)
+        self.sym_post = PeerBuffer(
+            D.sym_bytes() + guard.FLAG_BYTES, group, rank, D.TP, dev, init=arm
+        )
+        self.sym_mlp = PeerBuffer(
+            D.sym_bytes() + guard.FLAG_BYTES, group, rank, D.TP, dev, init=arm
+        )
         n = D.MAX_TOKENS
 
         def rows(width):
@@ -147,7 +173,10 @@ class DrafterLayers:
         self.res = (rows(D.H), rows(D.H))
         self.qkv = rows(D.QKV_ROWS)
         # each token's sums of squares by all-reduce CTA: D-post's for D-MLP, D-MLP's for the next D-pre
-        self.ss = tuple(torch.zeros(n, D.SS_PARTS, dtype=torch.float32, device=dev) for _ in range(2))
+        self.ss = tuple(
+            torch.zeros(n, D.SS_PARTS, dtype=torch.float32, device=dev)
+            for _ in range(2)
+        )
         self._launch: dict = {}
 
     def kernels(self, s: int):
@@ -180,7 +209,9 @@ class DrafterLayers:
                 _p(v["k_norm"]), _p(v["cos_sin"]), _p(pos), pos64, _p(qkv), _p(self.scratch_pre), _p(self.epoch), i,
                 0, stream=stream,
             )  # fmt: skip
-            q, k, vv = qkv.split([D.Q_K, D.KV_HEADS * D.HEAD_DIM, D.KV_HEADS * D.HEAD_DIM], dim=-1)
+            q, k, vv = qkv.split(
+                [D.Q_K, D.KV_HEADS * D.HEAD_DIM, D.KV_HEADS * D.HEAD_DIM], dim=-1
+            )
             o = layer.self_attn.attn(q, k, vv, forward_batch, save_kv_cache=False)
             o = o.reshape(s, D.Q_K)
             assert o.is_contiguous()
@@ -205,17 +236,35 @@ def install(model, group, deadline_s: float = 20.0) -> bool:
     if reasons:
         logger.info("kimi_k3 drafter layers: not installed: %s", "; ".join(reasons))
         return False
-    runner = DrafterLayers(model, group.cpu_group, group.rank_in_group, model.norm.weight.device, deadline_s)
+    runner = DrafterLayers(
+        model,
+        group.cpu_group,
+        group.rank_in_group,
+        model.norm.weight.device,
+        deadline_s,
+    )
     original = model.forward
 
-    def forward(self, input_ids, positions, forward_batch, input_embeds=None, *args, **kwargs):
+    def forward(
+        self, input_ids, positions, forward_batch, input_embeds=None, *args, **kwargs
+    ):
         s = positions.shape[0]
-        if not forward_batch.forward_mode.is_target_verify() or s == 0 or s > FUSED_ROWS:
-            return original(input_ids, positions, forward_batch, input_embeds, *args, **kwargs)
+        if (
+            not forward_batch.forward_mode.is_target_verify()
+            or s == 0
+            or s > FUSED_ROWS
+        ):
+            return original(
+                input_ids, positions, forward_batch, input_embeds, *args, **kwargs
+            )
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
         if input_embeds is None:
-            input_embeds = self.embed_tokens(input_ids) if self.embed_tokens is not None else self.forward_embed(input_ids)
+            input_embeds = (
+                self.embed_tokens(input_ids)
+                if self.embed_tokens is not None
+                else self.forward_embed(input_ids)
+            )
         hidden = self.norm(runner.layers(input_embeds, positions, forward_batch))
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
 

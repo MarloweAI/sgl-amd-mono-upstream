@@ -47,8 +47,9 @@ import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
 from sgl_amd_mono.common.ops import ballot, hw_exp2, popcount, rsrc, uniform, xred
@@ -61,7 +62,9 @@ NHA, KV, DQK, G, DCP = md.NHA, md.KV, md.DQK, md.G, md.DCP
 THREADS = 256
 WAVES = THREADS // 64
 BK = 64  # keys a block
-ROWW = (DQK // 16 + 1) * 4  # 148 words a key row in LDS: 36 pieces of 16 bytes, then a pad
+ROWW = (
+    DQK // 16 + 1
+) * 4  # 148 words a key row in LDS: 36 pieces of 16 bytes, then a pad
 SLOT_W = BK * ROWW
 NSLOT = 2
 PIECES = DQK // 16  # 36 pieces a key
@@ -78,13 +81,18 @@ LN2 = 0.6931471805599453
 LOG2E = 1.4426950408889634
 MAX_REQS = md.MAX_REQS
 MAX_SPLITS = md.MAX_SPLITS
-W_NUM, W_DEN = 11, 10  # a split: W_NUM / W_DEN of a CTA's share of the batch's work (/ k)
+W_NUM, W_DEN = (
+    11,
+    10,
+)  # a split: W_NUM / W_DEN of a CTA's share of the batch's work (/ k)
 ITEM_OVH = 5  # an item's setup and partial stores, in blocks (measured ~12 us an item at ~2.4 us a block)
 MAX_PART = md.MAX_PART
 TBL, TBL_WORDS = md.TBL, md.TBL_WORDS
 T_R, T_KIND, T_N, T_NB, T_WR, T_IPRE, T_L, T_P, T_PB, T_KVP = range(10)
 MERGE_K = 8  # a merge's split loads in flight
-T_NTILE = 2 * MAX_REQS * TBL + 1  # the plan table's word: the requests with more than one split
+T_NTILE = (
+    2 * MAX_REQS * TBL + 1
+)  # the plan table's word: the requests with more than one split
 
 
 DecodeBuffers = md.DecodeBuffers
@@ -136,7 +144,10 @@ def _merge(o, lse, logits, plse, indptr, fmap, pmap, ntile, first, stride, lane)
         row = uniform(_ld(fmap, 2 * t)) + j
         prow = _ld(pmap, p0 + fx.min(lane, ns - 1)) + j
         ls = (lane < ns).select(
-            fx.Float32(bo.buffer_load(rsrc(plse), prow * NHA + h, vec_width=1, dtype=T.f32)), fx.Float32(NEG)
+            fx.Float32(
+                bo.buffer_load(rsrc(plse), prow * NHA + h, vec_width=1, dtype=T.f32)
+            ),
+            fx.Float32(NEG),
         )
         m = _wave_fmax(ls)
         w = (lane < ns).select(hw_exp2((ls - m) * LOG2E), fx.Float32(0.0))
@@ -147,19 +158,36 @@ def _merge(o, lse, logits, plse, indptr, fmap, pmap, ntile, first, stride, lane)
             parts = []
             for q in range_constexpr(MERGE_K):
                 sp = fx.min(c0 + q, ns - 1)
-                wsp = fx.Int32(rocdl.readlane(T.i32, w.bitcast(fx.Int32), sp)).bitcast(fx.Float32)
+                wsp = fx.Int32(rocdl.readlane(T.i32, w.bitcast(fx.Int32), sp)).bitcast(
+                    fx.Float32
+                )
                 pr = fx.Int32(rocdl.readlane(T.i32, prow, sp))
                 base = (pr * NHA + h) * KV + 8 * lane
-                lo = fx.Vector(bo.buffer_load(rsrc(logits), base, vec_width=4, dtype=T.f32))
-                hi = fx.Vector(bo.buffer_load(rsrc(logits), base + 4, vec_width=4, dtype=T.f32))
+                lo = fx.Vector(
+                    bo.buffer_load(rsrc(logits), base, vec_width=4, dtype=T.f32)
+                )
+                hi = fx.Vector(
+                    bo.buffer_load(rsrc(logits), base + 4, vec_width=4, dtype=T.f32)
+                )
                 parts.append(((c0 + q < ns).select(wsp, fx.Float32(0.0)), lo, hi))
             for wsp, lo, hi in parts:
-                acc = [acc[e] + wsp * fx.Float32((lo if e < 4 else hi)[e % 4]) for e in range(8)]
+                acc = [
+                    acc[e] + wsp * fx.Float32((lo if e < 4 else hi)[e % 4])
+                    for e in range(8)
+                ]
         inv = fx.Float32(1.0) / ws
-        ob = fx.Vector.from_elements([acc[e] * inv for e in range(8)], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
+        ob = (
+            fx.Vector.from_elements([acc[e] * inv for e in range(8)], fx.Float32)
+            .to(fx.BFloat16)
+            .bitcast(fx.Int32)
+        )
         bo.buffer_store(ob, rsrc(o), ((row * NHA + h) * KV + 8 * lane) // 2)
         if lane == 0:
-            bo.buffer_store(m + fx.Float32(rocdl.log(T.f32, ws.ir_value())) * LN2, rsrc(lse), row * NHA + h)
+            bo.buffer_store(
+                m + fx.Float32(rocdl.log(T.f32, ws.ir_value())) * LN2,
+                rsrc(lse),
+                row * NHA + h,
+            )
 
 
 def _wave_fmax(v):
@@ -180,12 +208,20 @@ def _st16(ptr, v):
 
 def _mfma32(a, b, c):
     one = fx.Int32(127)
-    return fx.Vector(rocdl.mfma_scale_f32_32x32x64_f8f6f4(T.vec(16, T.f32), [a, b, c, 0, 0, 0, one, 0, one]))
+    return fx.Vector(
+        rocdl.mfma_scale_f32_32x32x64_f8f6f4(
+            T.vec(16, T.f32), [a, b, c, 0, 0, 0, one, 0, one]
+        )
+    )
 
 
 def _mfma16(a, b, c):
     one = fx.Int32(127)
-    return fx.Vector(rocdl.mfma_scale_f32_16x16x128_f8f6f4(T.vec(4, T.f32), [a, b, c, 0, 0, 0, one, 0, one]))
+    return fx.Vector(
+        rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+            T.vec(4, T.f32), [a, b, c, 0, 0, 0, one, 0, one]
+        )
+    )
 
 
 def _kdim(s, g):
@@ -219,7 +255,14 @@ def _load1(c, base, k):
 
 
 def _store1(c, v, slot, k):
-    _st16(c["ring"] + slot * SLOT_W + (c["tid"] // 4) * ROWW + (c["tid"] % 4) * 4 + 16 * k, v)
+    _st16(
+        c["ring"]
+        + slot * SLOT_W
+        + (c["tid"] // 4) * ROWW
+        + (c["tid"] % 4) * 4
+        + 16 * k,
+        v,
+    )
 
 
 @flyc.jit
@@ -242,12 +285,16 @@ PLAN_SCR = PLAN_WAVES * 768 + 8
 
 def _layout(nb, work, kk, equal):
     """A request's split count and run (blocks) for candidate (kk, equal)."""
-    t = fx.max(fx.Int32(1), (work * W_NUM + BLOCKS * W_DEN * kk - 1) // (BLOCKS * W_DEN * kk))
+    t = fx.max(
+        fx.Int32(1), (work * W_NUM + BLOCKS * W_DEN * kk - 1) // (BLOCKS * W_DEN * kk)
+    )
     nk = fx.min(fx.Int32(MAX_SPLITS), fx.max(fx.Int32(1), (nb + t - 1) // t))
     if equal:
         wk = fx.max(fx.Int32(1), (nb + nk - 1) // nk)
     else:
-        wk = (nk >= MAX_SPLITS).select(fx.max(fx.Int32(1), (nb + MAX_SPLITS - 1) // MAX_SPLITS), t)
+        wk = (nk >= MAX_SPLITS).select(
+            fx.max(fx.Int32(1), (nb + MAX_SPLITS - 1) // MAX_SPLITS), t
+        )
     return fx.max(fx.Int32(1), (nb + wk - 1) // wk), wk
 
 
@@ -260,28 +307,60 @@ def _estimate(nb, live, nk, wk, scr, lane):
     nbb = live.select(fx.Int32(NG), fx.Int32(0))
     parts = _wave_sum((live & (nk > 1)).select(nk, fx.Int32(0)))
     total = _wave_sum(na * ca + nbb * cb)
-    est = fx.max((total + BLOCKS - 1) // BLOCKS, _wave_max(live.select(fx.max(ca, cb), fx.Int32(0))))
+    est = fx.max(
+        (total + BLOCKS - 1) // BLOCKS,
+        _wave_max(live.select(fx.max(ca, cb), fx.Int32(0))),
+    )
     # each class's place in the costs sorted down: [items costlier, items at least as costly)
     _st16(scr + 4 * lane, fx.Vector.from_elements([ca, na, cb, nbb], fx.Int32))
     ea, eb, sa, sb = fx.Int32(0), fx.Int32(0), fx.Int32(0), fx.Int32(0)
     for r2 in range(MAX_REQS):  # lanes past the batch count no items
         v = _lds16(scr + 4 * r2)
-        ca2, na2, cb2, nb2 = fx.Int32(v[0]), fx.Int32(v[1]), fx.Int32(v[2]), fx.Int32(v[3])
-        ea = ea + (ca2 >= ca).select(na2, fx.Int32(0)) + (cb2 >= ca).select(nb2, fx.Int32(0))
-        eb = eb + (ca2 >= cb).select(na2, fx.Int32(0)) + (cb2 >= cb).select(nb2, fx.Int32(0))
-        sa = sa + (ca2 > ca).select(na2, fx.Int32(0)) + (cb2 > ca).select(nb2, fx.Int32(0))
-        sb = sb + (ca2 > cb).select(na2, fx.Int32(0)) + (cb2 > cb).select(nb2, fx.Int32(0))
+        ca2, na2, cb2, nb2 = (
+            fx.Int32(v[0]),
+            fx.Int32(v[1]),
+            fx.Int32(v[2]),
+            fx.Int32(v[3]),
+        )
+        ea = (
+            ea
+            + (ca2 >= ca).select(na2, fx.Int32(0))
+            + (cb2 >= ca).select(nb2, fx.Int32(0))
+        )
+        eb = (
+            eb
+            + (ca2 >= cb).select(na2, fx.Int32(0))
+            + (cb2 >= cb).select(nb2, fx.Int32(0))
+        )
+        sa = (
+            sa
+            + (ca2 > ca).select(na2, fx.Int32(0))
+            + (cb2 > ca).select(nb2, fx.Int32(0))
+        )
+        sb = (
+            sb
+            + (ca2 > cb).select(na2, fx.Int32(0))
+            + (cb2 > cb).select(nb2, fx.Int32(0))
+        )
     ea, sa = (na > 0).select(ea, fx.Int32(0)), (na > 0).select(sa, fx.Int32(0))
     eb, sb = (nbb > 0).select(eb, fx.Int32(0)), (nbb > 0).select(sb, fx.Int32(0))
     # some CTA takes j + 1 of the 256 j + 1 costliest items: (j + 1) x the (256 j + 1)-th cost
     for j in range(1, 4):
         q = BLOCKS * j
-        cq = _wave_max(fx.max((ea > q).select(ca, fx.Int32(0)), (eb > q).select(cb, fx.Int32(0))))
+        cq = _wave_max(
+            fx.max((ea > q).select(ca, fx.Int32(0)), (eb > q).select(cb, fx.Int32(0)))
+        )
         est = fx.max(est, (j + 1) * cq)
     # the snake's first two rounds give place p the items p and 511 - p: classes X (this lane's)
     # and Y pair when some p < 256 in X has 511 - p in Y
-    _st16(scr + 256 + 8 * lane, fx.Vector.from_elements([ca, sa, ea, fx.Int32(0)], fx.Int32))
-    _st16(scr + 260 + 8 * lane, fx.Vector.from_elements([cb, sb, eb, fx.Int32(0)], fx.Int32))
+    _st16(
+        scr + 256 + 8 * lane,
+        fx.Vector.from_elements([ca, sa, ea, fx.Int32(0)], fx.Int32),
+    )
+    _st16(
+        scr + 260 + 8 * lane,
+        fx.Vector.from_elements([cb, sb, eb, fx.Int32(0)], fx.Int32),
+    )
     t2 = fx.Int32(0)
     for r2 in range(MAX_REQS):
         for h in range(2):
@@ -374,7 +453,9 @@ def plan(c, tbl, scr, kv_ptr, g_ptr, nreq, indptr, fmap, pmap, bid, tid):
         ipre = fx.Int32(0)
         fx.ptr_store(cost, scr + 64 + 2 * lane)
         fx.ptr_store(cnt, scr + 65 + 2 * lane)
-        for c2 in range_constexpr(2 * MAX_REQS):  # classes past the batch: cost -1, no items
+        for c2 in range_constexpr(
+            2 * MAX_REQS
+        ):  # classes past the batch: cost -1, no items
             k2 = fx.Int32(fx.ptr_load(scr + 64 + 2 * c2))
             i2 = fx.Int32(fx.ptr_load(scr + 65 + 2 * c2))
             before = (k2 > cost) | ((k2 == cost) & (fx.Int32(c2) < lane))
@@ -455,9 +536,17 @@ def build(key: MlaDecodeBuild):
             vs = []
             for rho in range_constexpr(4):
                 key = 32 * hb + 8 * rho + grp // 2
-                byte = key * (ROWW * 4) + 128 * wave + 32 * d + 16 * ((lane // 16) % 2) + 8 * (grp % 2)
+                byte = (
+                    key * (ROWW * 4)
+                    + 128 * wave
+                    + 32 * d
+                    + 16 * ((lane // 16) % 2)
+                    + 8 * (grp % 2)
+                )
                 vs.append(_tr8(kbp + byte // 4))
-            return fx.Vector.from_elements([vs[r_][w_] for r_ in range(4) for w_ in range(2)], fx.Int32)
+            return fx.Vector.from_elements(
+                [vs[r_][w_] for r_ in range(4) for w_ in range(2)], fx.Int32
+            )
 
         def pops_of(pbp):
             """P V's B operands (P^T, columns 32 ct + n32, keys 32 hb ..) from the P buffer at ``pbp``."""
@@ -476,7 +565,11 @@ def build(key: MlaDecodeBuild):
             for kt in range_constexpr(2):
                 for e in range_constexpr(4):
                     if const_expr(masked):
-                        xc.append((fx.Int32(16 * kt + e) < room).select(fx.Float32(sacc[3 * kt + ct][e]), fx.Float32(NINF)))
+                        xc.append(
+                            (fx.Int32(16 * kt + e) < room).select(
+                                fx.Float32(sacc[3 * kt + ct][e]), fx.Float32(NINF)
+                            )
+                        )
                     else:
                         xc.append(fx.Float32(sacc[3 * kt + ct][e]))
             mb = xc[0]
@@ -507,7 +600,10 @@ def build(key: MlaDecodeBuild):
             for e in range_constexpr(1, 8):
                 tot = tot + ps[e]
             for kt in range_constexpr(2):
-                fx.ptr_store(_e4m3x4(ps[4 * kt : 4 * kt + 4]), pbp + col * PROW + 8 * kh + 4 * kt + g)
+                fx.ptr_store(
+                    _e4m3x4(ps[4 * kt : 4 * kt + 4]),
+                    pbp + col * PROW + 8 * kh + 4 * kt + g,
+                )
             fx.ptr_store(fx.Float32(al), alp + col)
             return mn, l_old * al + tot
 
@@ -522,12 +618,19 @@ def build(key: MlaDecodeBuild):
         place = (bid % 8) * (BLOCKS // 8) + bid // 8
         full_rounds = nitems // BLOCKS
         last_place = (full_rounds % 2 == 0).select(place, BLOCKS - 1 - place)
-        nrounds = full_rounds + (last_place < nitems % BLOCKS).select(fx.Int32(1), fx.Int32(0))
+        nrounds = full_rounds + (last_place < nitems % BLOCKS).select(
+            fx.Int32(1), fx.Int32(0)
+        )
         for rnd in range(nrounds):
             ta = _memtime() if const_expr(tlon) else z
             k = rnd * BLOCKS + (rnd % 2 == 0).select(place, BLOCKS - 1 - place)
             # the item's class: the last table row whose first item is <= k (rows ascend; lane r: row r)
-            ip = (lane < 2 * nreq).select(fx.Int32(fx.ptr_load(tbl + fx.min(lane, 2 * MAX_REQS - 1) * TBL + T_IPRE)), fx.Int32(1 << 30))
+            ip = (lane < 2 * nreq).select(
+                fx.Int32(
+                    fx.ptr_load(tbl + fx.min(lane, 2 * MAX_REQS - 1) * TBL + T_IPRE)
+                ),
+                fx.Int32(1 << 30),
+            )
             rk = uniform(popcount(ballot(ip <= k)) - 1)
             row = tbl + rk * TBL
             rq = uniform(fx.ptr_load(row + T_R))
@@ -551,7 +654,12 @@ def build(key: MlaDecodeBuild):
             lims = []
             for ct in range_constexpr(3):
                 j = 3 * ch + ct
-                lims.append(fx.max(fx.Int32(0), fx.min(L, (P + j - rank + 8 * DCP) // 8 - DCP + 1)) - b0 * BK)
+                lims.append(
+                    fx.max(
+                        fx.Int32(0), fx.min(L, (P + j - rank + 8 * DCP) // 8 - DCP + 1)
+                    )
+                    - b0 * BK
+                )
             lmin = uniform(fx.min(lims[0], fx.min(lims[1], lims[2])))
             # every wave done with the ring and the item before's buffers
             _bar()
@@ -566,14 +674,22 @@ def build(key: MlaDecodeBuild):
                     w = (qrow + _kdim(s, g)) // 4
                     v = _cat8(_ld4(q8, w), _ld4(q8, w + 4))
                     if const_expr(s == KSTEPS - 1):
-                        v = fx.Vector.from_elements([(g < 2).select(fx.Int32(v[e]), fx.Int32(0)) for e in range(8)], fx.Int32)
+                        v = fx.Vector.from_elements(
+                            [
+                                (g < 2).select(fx.Int32(v[e]), fx.Int32(0))
+                                for e in range(8)
+                            ],
+                            fx.Int32,
+                        )
                     qops.append(v)
             # block 0 into slot 0, block 1 into registers
             stg0 = _load(sc, rows0)
             stg = _load(sc, rows1)
             if const_expr(not noload):
                 _store(sc, stg0, fx.Int32(0))
-            acc = [fx.Vector.filled(16, 0.0, fx.Float32) for _ in range(12)]  # acc[3 d + ct]
+            acc = [
+                fx.Vector.filled(16, 0.0, fx.Float32) for _ in range(12)
+            ]  # acc[3 d + ct]
             ms = [fx.Float32(NEG)] * 3
             ls = [fx.Float32(0.0)] * 3
             one = fx.Float32(1.0)
@@ -598,7 +714,9 @@ def build(key: MlaDecodeBuild):
                             aop = kop(kb, u + 1)
                         for ct in range_constexpr(3):
                             rocdl.sched_barrier(0)
-                            sacc[3 * (u % 2) + ct] = _mfma16(cur, qops[KSTEPS * ct + u // 2], sacc[3 * (u % 2) + ct])
+                            sacc[3 * (u % 2) + ct] = _mfma16(
+                                cur, qops[KSTEPS * ct + u // 2], sacc[3 * (u % 2) + ct]
+                            )
                             rocdl.sched_barrier(0)
                 # the mask only where a row's visible keys end inside the block (wave-uniform)
                 xs = [[fx.Float32(0.0)] * 8 for _ in range(3)]
@@ -632,10 +750,15 @@ def build(key: MlaDecodeBuild):
                 p4 = _memtime() if const_expr(phon) else z
                 # PV: this wave's dims 128 wave + 32 d + .., columns 32 ct + n32
                 als = [fx.Float32(fx.ptr_load(alph + 32 * ct + n32)) for ct in range(3)]
-                resc = ballot((als[0] != one) | (als[1] != one) | (als[2] != one)) != fx.Int64(0)
+                resc = ballot(
+                    (als[0] != one) | (als[1] != one) | (als[2] != one)
+                ) != fx.Int64(0)
                 if resc:
                     acc = [
-                        fx.Vector.from_elements([fx.Float32(acc[t][e]) * als[t % 3] for e in range(16)], fx.Float32)
+                        fx.Vector.from_elements(
+                            [fx.Float32(acc[t][e]) * als[t % 3] for e in range(16)],
+                            fx.Float32,
+                        )
                         for t in range(12)
                     ]
                 if const_expr("nopv" not in probe):
@@ -651,7 +774,14 @@ def build(key: MlaDecodeBuild):
                             rocdl.sched_barrier(0)
                 if const_expr(phon):
                     p5 = _memtime()
-                    ph = [ph[0] + (p1 - p0), ph[1] + (p2 - p1), ph[2] + (p3 - p2), ph[3] + (p4 - p3), ph[4] + (p5 - p4), ph[5]]
+                    ph = [
+                        ph[0] + (p1 - p0),
+                        ph[1] + (p2 - p1),
+                        ph[2] + (p3 - p2),
+                        ph[3] + (p4 - p3),
+                        ph[4] + (p5 - p4),
+                        ph[5],
+                    ]
             tc = _memtime() if const_expr(tlon) else z
             # the split's output: both key halves' row sums, O / l
             for ct in range_constexpr(3):
@@ -666,11 +796,23 @@ def build(key: MlaDecodeBuild):
             invs, lvals, heads, prows = [], [], [], []
             for ct in range_constexpr(3):
                 col = 32 * ct + n32
-                lt = fx.Float32(fx.ptr_load(lsum + col)) + fx.Float32(fx.ptr_load(lsum + COLS + col))
+                lt = fx.Float32(fx.ptr_load(lsum + col)) + fx.Float32(
+                    fx.ptr_load(lsum + COLS + col)
+                )
                 mm = fx.Float32(fx.ptr_load(mfin + col))
                 okl = lt > fx.Float32(0.0)
                 invs.append(okl.select(fx.Float32(1.0) / lt, fx.Float32(0.0)))
-                lvals.append(okl.select((mm - PRE + fx.Float32(rocdl.log(T.f32, fx.Float32(lt).ir_value()))) * LN2, fx.Float32(NEG)))
+                lvals.append(
+                    okl.select(
+                        (
+                            mm
+                            - PRE
+                            + fx.Float32(rocdl.log(T.f32, fx.Float32(lt).ir_value()))
+                        )
+                        * LN2,
+                        fx.Float32(NEG),
+                    )
+                )
                 j = 2 * ct + n32 // 16
                 heads.append(HG * hg + n32 % 16)
                 prows.append(direct.select(G * rq + j, pb + G * sp + j))
@@ -687,27 +829,58 @@ def build(key: MlaDecodeBuild):
                         for d in range_constexpr(4):
                             for qd in range_constexpr(4):
                                 dim = 128 * wave + 32 * d + 8 * qd + 4 * hb
-                                vals = [fx.Float32(acc[3 * d + ct][4 * qd + e]) * invs[ct] for e in range(4)]
-                                ob = fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-                                bo.buffer_store(ob, rsrc(o), ((prows[ct] * NHA + heads[ct]) * KV + dim) // 2)
+                                vals = [
+                                    fx.Float32(acc[3 * d + ct][4 * qd + e]) * invs[ct]
+                                    for e in range(4)
+                                ]
+                                ob = (
+                                    fx.Vector.from_elements(vals, fx.Float32)
+                                    .to(fx.BFloat16)
+                                    .bitcast(fx.Int32)
+                                )
+                                bo.buffer_store(
+                                    ob,
+                                    rsrc(o),
+                                    ((prows[ct] * NHA + heads[ct]) * KV + dim) // 2,
+                                )
                         if (wave == 0) & (hb == 0):
-                            bo.buffer_store(lvals[ct], rsrc(lse), prows[ct] * NHA + heads[ct])
+                            bo.buffer_store(
+                                lvals[ct], rsrc(lse), prows[ct] * NHA + heads[ct]
+                            )
                 else:
                     for ct in range_constexpr(3):
                         for d in range_constexpr(4):
                             for qd in range_constexpr(4):
                                 dim = 128 * wave + 32 * d + 8 * qd + 4 * hb
-                                vals = [fx.Float32(acc[3 * d + ct][4 * qd + e]) * invs[ct] for e in range(4)]
-                                bo.buffer_store(fx.Vector.from_elements(vals, fx.Float32), rsrc(logits), (prows[ct] * NHA + heads[ct]) * KV + dim)
+                                vals = [
+                                    fx.Float32(acc[3 * d + ct][4 * qd + e]) * invs[ct]
+                                    for e in range(4)
+                                ]
+                                bo.buffer_store(
+                                    fx.Vector.from_elements(vals, fx.Float32),
+                                    rsrc(logits),
+                                    (prows[ct] * NHA + heads[ct]) * KV + dim,
+                                )
                         if (wave == 0) & (hb == 0):
-                            bo.buffer_store(lvals[ct], rsrc(plse), prows[ct] * NHA + heads[ct])
+                            bo.buffer_store(
+                                lvals[ct], rsrc(plse), prows[ct] * NHA + heads[ct]
+                            )
             if const_expr(tlon):
                 td = _memtime()
                 t_loop = t_loop + (tc - tb)
                 t_epi = t_epi + (td - tc)
         if const_expr(tlon):
             if tid == 0:
-                vals = [t_plan, t_set, t_loop, t_epi, _memtime() - tk0, _realtime() - rk0, n_it, n_bl]
+                vals = [
+                    t_plan,
+                    t_set,
+                    t_loop,
+                    t_epi,
+                    _memtime() - tk0,
+                    _realtime() - rk0,
+                    n_it,
+                    n_bl,
+                ]
                 if const_expr(phon):
                     vals = ph + [n_it, n_bl]
                 for f in range_constexpr(8):
@@ -720,9 +893,9 @@ def build(key: MlaDecodeBuild):
         stream: fx.Stream = _STREAM,
     ):  # fmt: skip
         _ = keyed
-        mla_decode_b(q8, kv, kv_idx, kv_ptr, g_ptr, nreq, rank, o, lse, logits, plse, ptbl, tl).launch(
-            grid=(BLOCKS,), block=(THREADS,), stream=stream
-        )
+        mla_decode_b(
+            q8, kv, kv_idx, kv_ptr, g_ptr, nreq, rank, o, lse, logits, plse, ptbl, tl
+        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     _BUILDS[key] = launch
     return launch
@@ -737,17 +910,40 @@ def build_merge():
     keyed = key_tuple({"merge": 1}, SOURCES)
 
     @flyc.kernel(name="k3_mono_mla_decode_b_merge", known_block_size=[64, 1, 1])
-    def mla_decode_b_merge(o: Int64, lse: Int64, logits: Int64, plse: Int64, indptr: Int64, fmap: Int64, pmap: Int64, ptbl: Int64):
+    def mla_decode_b_merge(
+        o: Int64,
+        lse: Int64,
+        logits: Int64,
+        plse: Int64,
+        indptr: Int64,
+        fmap: Int64,
+        pmap: Int64,
+        ptbl: Int64,
+    ):
         _ = keyed
         lane = fx.thread_idx.x
         ntile = uniform(_ld(ptbl, T_NTILE))
-        _merge(o, lse, logits, plse, indptr, fmap, pmap, ntile, fx.block_idx.x, MERGE_CTAS, lane)
+        _merge(
+            o,
+            lse,
+            logits,
+            plse,
+            indptr,
+            fmap,
+            pmap,
+            ntile,
+            fx.block_idx.x,
+            MERGE_CTAS,
+            lane,
+        )
 
     @flyc.jit
     def launch(o: Int64, lse: Int64, logits: Int64, plse: Int64, indptr: Int64, fmap: Int64, pmap: Int64, ptbl: Int64,
                stream: fx.Stream = _STREAM):  # fmt: skip
         _ = keyed
-        mla_decode_b_merge(o, lse, logits, plse, indptr, fmap, pmap, ptbl).launch(grid=(MERGE_CTAS,), block=(64,), stream=stream)
+        mla_decode_b_merge(o, lse, logits, plse, indptr, fmap, pmap, ptbl).launch(
+            grid=(MERGE_CTAS,), block=(64,), stream=stream
+        )
 
     _BUILDS["merge"] = launch
     return launch
@@ -766,13 +962,35 @@ def build_plan():
         tbl: fx.Array[fx.Int32, TBL_WORDS, 16]
         scr: fx.Array[fx.Int32, PLAN_SCR, 16]
 
-    @flyc.kernel(name="k3_mono_mla_decode_b_plan", known_block_size=[64 * PLAN_WAVES, 1, 1])
-    def mla_decode_b_plan(kv_ptr: Int64, g_ptr: Int64, nreq: Int32, indptr: Int64, fmap: Int64, pmap: Int64, ptbl: Int64):
+    @flyc.kernel(
+        name="k3_mono_mla_decode_b_plan", known_block_size=[64 * PLAN_WAVES, 1, 1]
+    )
+    def mla_decode_b_plan(
+        kv_ptr: Int64,
+        g_ptr: Int64,
+        nreq: Int32,
+        indptr: Int64,
+        fmap: Int64,
+        pmap: Int64,
+        ptbl: Int64,
+    ):
         _ = keyed
         tid = fx.thread_idx.x
         lds = fx.SharedAllocator().allocate(Smem).peek()
         tbl = lds.tbl.ptr
-        plan(None, tbl, lds.scr.ptr, kv_ptr, g_ptr, nreq, indptr, fmap, pmap, fx.Int32(0), tid)
+        plan(
+            None,
+            tbl,
+            lds.scr.ptr,
+            kv_ptr,
+            g_ptr,
+            nreq,
+            indptr,
+            fmap,
+            pmap,
+            fx.Int32(0),
+            tid,
+        )
         for k_ in range_constexpr(-(-TBL_WORDS // (64 * PLAN_WAVES))):
             w_ = tid + 64 * PLAN_WAVES * k_
             if w_ < TBL_WORDS:
@@ -782,7 +1000,9 @@ def build_plan():
     def launch(kv_ptr: Int64, g_ptr: Int64, nreq: Int32, indptr: Int64, fmap: Int64, pmap: Int64, ptbl: Int64,
                stream: fx.Stream = _STREAM):  # fmt: skip
         _ = keyed
-        mla_decode_b_plan(kv_ptr, g_ptr, nreq, indptr, fmap, pmap, ptbl).launch(grid=(1,), block=(64 * PLAN_WAVES,), stream=stream)
+        mla_decode_b_plan(kv_ptr, g_ptr, nreq, indptr, fmap, pmap, ptbl).launch(
+            grid=(1,), block=(64 * PLAN_WAVES,), stream=stream
+        )
 
     _BUILDS["plan"] = launch
     return launch
@@ -797,7 +1017,9 @@ def mla_decode_plan_launch(*, kv_ptr, g_ptr, nreq, bufs):
     )  # fmt: skip
 
 
-def mla_decode_launch(key: MlaDecodeBuild, *, q8, kv, kv_idx, kv_ptr, g_ptr, rank, o, lse, bufs, tl=None):
+def mla_decode_launch(
+    key: MlaDecodeBuild, *, q8, kv, kv_idx, kv_ptr, g_ptr, rank, o, lse, bufs, tl=None
+):
     """Host launcher, as ``mla_decode.mla_decode_launch``: ``q8`` e4m3 [S, 96,
     576]; ``kv`` the rank's pool rows [., 576] e4m3; ``kv_idx`` / ``kv_ptr`` /
     ``g_ptr`` int32; ``o`` bf16 [S, 96, 512] and ``lse`` fp32 [S, 96] (the

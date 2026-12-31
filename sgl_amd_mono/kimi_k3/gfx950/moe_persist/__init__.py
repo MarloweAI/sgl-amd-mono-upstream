@@ -26,9 +26,18 @@ BM = 16
 
 # aiter's kimik3_a8w4 tuned rows per bucket (get_padded_M: 64, 128, 256): stage-1 flags, stage-2 tile
 _STOCK = {
-    64: dict(g1=dict(use_nt=True, prefetch_hidden=False, xcd_swizzle=2), g2=dict(BN=128, BK=128, use_nt=True)),
-    128: dict(g1=dict(use_nt=True, prefetch_hidden=True, xcd_swizzle=4), g2=dict(BN=128, BK=128, use_nt=True)),
-    256: dict(g1=dict(use_nt=True, prefetch_hidden=True, xcd_swizzle=0), g2=dict(BN=256, BK=128, use_nt=True)),
+    64: dict(
+        g1=dict(use_nt=True, prefetch_hidden=False, xcd_swizzle=2),
+        g2=dict(BN=128, BK=128, use_nt=True),
+    ),
+    128: dict(
+        g1=dict(use_nt=True, prefetch_hidden=True, xcd_swizzle=4),
+        g2=dict(BN=128, BK=128, use_nt=True),
+    ),
+    256: dict(
+        g1=dict(use_nt=True, prefetch_hidden=True, xcd_swizzle=0),
+        g2=dict(BN=256, BK=128, use_nt=True),
+    ),
 }
 
 # this launch per bucket: CTAs a XCD (co-resident: grid <= CUs x CTAs a CU), stage-1 and stage-2 block grouping
@@ -44,7 +53,13 @@ def bucket(rows: int) -> int:
 
 
 @functools.cache
-def _launcher(b: int, situ_beta: float, situ_linear_beta: float, stamps: bool, overrides: tuple = ()):
+def _launcher(
+    b: int,
+    situ_beta: float,
+    situ_linear_beta: float,
+    stamps: bool,
+    overrides: tuple = (),
+):
     st, cf = _STOCK[b], dict(CONFIGS[b])
     cf.update(dict(overrides))
     return compile_persist(
@@ -72,7 +87,12 @@ _MAX_BLOCKS = 1152  # sorted M blocks at 192 rows (Opus: 192 x 16 + 896 x 16 - 1
 def _sync(device: torch.device) -> torch.Tensor:
     # [ticket count, epoch] a XCD, then the stage-1 flags of each M block (-1: no launch's tag). The launch leaves
     # every count at 0. Made outside graph capture (SGLang warms up eagerly first).
-    s = torch.full(((SYNC_HEAD_B + _MAX_BLOCKS * LINE_B) // 4,), -1, dtype=torch.int32, device=device)
+    s = torch.full(
+        ((SYNC_HEAD_B + _MAX_BLOCKS * LINE_B) // 4,),
+        -1,
+        dtype=torch.int32,
+        device=device,
+    )
     s[: SYNC_HEAD_B // 4] = 0
     return s
 
@@ -82,9 +102,24 @@ def check_g1(g1: dict) -> int:
     rows = g1["n_tokens"]
     assert MIN_ROWS <= rows <= MAX_ROWS, rows
     b = bucket(rows)
-    want1 = dict(BM=BM, BN=128, BK=256, inline_quant=True, interleave=True, native_scale_layout=True, a_dtype="fp8",
-                 out_dtype="fp8", act="situv2", num_waves=4, k_wave=1, NE=EXPERTS, D_HIDDEN=HIDDEN, D_INTER=INTER,
-                 topk=TOPK, **_STOCK[b]["g1"])
+    want1 = dict(
+        BM=BM,
+        BN=128,
+        BK=256,
+        inline_quant=True,
+        interleave=True,
+        native_scale_layout=True,
+        a_dtype="fp8",
+        out_dtype="fp8",
+        act="situv2",
+        num_waves=4,
+        k_wave=1,
+        NE=EXPERTS,
+        D_HIDDEN=HIDDEN,
+        D_INTER=INTER,
+        topk=TOPK,
+        **_STOCK[b]["g1"],
+    )
     got1 = {k: g1.get(k) for k in want1}
     assert got1 == want1 and g1.get("bias") is None, (got1, want1)
     return b
@@ -96,16 +131,48 @@ def check(g1: dict, g2: dict) -> int:
     assert MIN_ROWS <= rows <= MAX_ROWS, rows
     b = bucket(rows)
     st = _STOCK[b]
-    want1 = dict(BM=BM, BN=128, BK=256, inline_quant=True, interleave=True, native_scale_layout=True, a_dtype="fp8",
-                 out_dtype="fp8", act="situv2", num_waves=4, k_wave=1, NE=EXPERTS, D_HIDDEN=HIDDEN, D_INTER=INTER,
-                 topk=TOPK, **st["g1"])
+    want1 = dict(
+        BM=BM,
+        BN=128,
+        BK=256,
+        inline_quant=True,
+        interleave=True,
+        native_scale_layout=True,
+        a_dtype="fp8",
+        out_dtype="fp8",
+        act="situv2",
+        num_waves=4,
+        k_wave=1,
+        NE=EXPERTS,
+        D_HIDDEN=HIDDEN,
+        D_INTER=INTER,
+        topk=TOPK,
+        **st["g1"],
+    )
     got1 = {k: g1.get(k) for k in want1}
     assert got1 == want1 and g1.get("bias") is None, (got1, want1)
-    want2 = dict(BM=BM, SBM=BM, a_dtype="fp8", b_dtype="fp4", epilog="atomic", persist=False, out_dtype="bf16",
-                 NE=EXPERTS, D_HIDDEN=HIDDEN, D_INTER=INTER, **st["g2"])
+    want2 = dict(
+        BM=BM,
+        SBM=BM,
+        a_dtype="fp8",
+        b_dtype="fp4",
+        epilog="atomic",
+        persist=False,
+        out_dtype="bf16",
+        NE=EXPERTS,
+        D_HIDDEN=HIDDEN,
+        D_INTER=INTER,
+        **st["g2"],
+    )
     got2 = {k: g2.get(k) for k in want2}
-    assert got2 == want2 and g2.get("bias") is None and not g2.get("is_ep"), (got2, want2)
-    assert g2.get("g2_bf16_lds") in (None, True) and g2.get("g2_spart") in (None, 402), g2
+    assert got2 == want2 and g2.get("bias") is None and not g2.get("is_ep"), (
+        got2,
+        want2,
+    )
+    assert g2.get("g2_bf16_lds") in (None, True) and g2.get("g2_spart") in (
+        None,
+        402,
+    ), g2
     assert not g2.get("use_valid_token_count"), g2
     assert g2["inter_sorted_quant"].data_ptr() == g1["inter_sorted_quant"].data_ptr()
     assert g2["sorted_expert_ids"].data_ptr() == g1["sorted_expert_ids"].data_ptr()
@@ -118,14 +185,21 @@ def _u8(t):
     return t.view(torch.uint8) if t.dtype != torch.uint8 else t
 
 
-def persist_moe(g1: dict, g2: dict, stamps: torch.Tensor | None = None, overrides: tuple = ()) -> None:
+def persist_moe(
+    g1: dict, g2: dict, stamps: torch.Tensor | None = None, overrides: tuple = ()
+) -> None:
     """Stage 1 + stage 2 of one MoE call in one launch (arguments: see the module doc). ``stamps``: an int64 buffer
     of [grid, STAMP_WORDS] for the stamped build (timing study only)."""
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
     b = check(g1, g2)
-    launch, grid = _launcher(b, float(g1["situ_beta"]), float(g1["situ_linear_beta"]), stamps is not None,
-                             overrides)
+    launch, grid = _launcher(
+        b,
+        float(g1["situ_beta"]),
+        float(g1["situ_linear_beta"]),
+        stamps is not None,
+        overrides,
+    )
     dev = g1["hidden_states"].device
     sync = _sync(dev)
     if stamps is not None:

@@ -132,7 +132,7 @@ class TopKCp:
     """The context-parallel launches on one rank: each row's own picks and exchange parity, beside
     a ``TopKOne``'s workspace (``one``), and the group's ``Exchange``."""
 
-    def __init__(self, one: TopKOne, exchange: "Exchange"):
+    def __init__(self, one: TopKOne, exchange: Exchange):
         i32 = dict(dtype=torch.int32, device=one.hist.device)
         slots = _PROBLEMS * MAX_ROWS
         self.one, self.exchange = one, exchange

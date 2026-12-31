@@ -37,13 +37,17 @@ LAYER = 4  # the attention's tag slot; K2's is 128 + it
 class Layer:
     """One width's two forms on the same weights and the runner's scratch."""
 
-    def __init__(self, R, w, sw, k2w, scratch, addresses, epoch, device, timeline=False):
+    def __init__(
+        self, R, w, sw, k2w, scratch, addresses, epoch, device, timeline=False
+    ):
         from sgl_amd_mono.kimi_k3.gfx950 import kda_layer as kl
         from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
 
         self.k2mod, self.kl = k2, kl
         self.S = R * kc.L
-        self.front = Front(w, sw, self.S, NB, -1, device, layer=LAYER, timeline=timeline)
+        self.front = Front(
+            w, sw, self.S, NB, -1, device, layer=LAYER, timeline=timeline
+        )
         self.w, self.sw, self.k2w = w, sw, k2w
         self.scratch, self.addresses, self.epoch = scratch, addresses, epoch
         self.key = k2.K2Build(
@@ -101,13 +105,17 @@ class Layer:
             akey, core_out=core, scratch=kl.attn_scratch(akey, self.scratch),
             **self.attn_kwargs(stream, blocks, pools),
         )  # fmt: skip
-        self.run_k2(core, kprefix, stream, blocks, out, attn=kl.Attn(key=akey, vals=vals))
+        self.run_k2(
+            core, kprefix, stream, blocks, out, attn=kl.Attn(key=akey, vals=vals)
+        )
         return core
 
 
 def inputs(S, gen, device):
     stream = (torch.randn(S, kc.H, generator=gen, device=device) * 0.3).to(kc.BF)
-    blocks = (torch.randn(S, NB + 1, kc.H, generator=gen, device=device) * 0.3).to(kc.BF)
+    blocks = (torch.randn(S, NB + 1, kc.H, generator=gen, device=device) * 0.3).to(
+        kc.BF
+    )
     return stream, blocks
 
 
@@ -130,13 +138,24 @@ def run_case(R, w, sw, k2w, env, device):
         pools, kp = base.clone(), torch.zeros(S, kc.H, dtype=kc.BF, device=device)
         out = torch.empty_like(kp)
         if form == "two":
-            core = lay.two(stream, blocks, pools, kp, out, torch.empty(S, kc.PROJ, dtype=kc.BF, device=device))
+            core = lay.two(
+                stream,
+                blocks,
+                pools,
+                kp,
+                out,
+                torch.empty(S, kc.PROJ, dtype=kc.BF, device=device),
+            )
         else:
             core = lay.one(stream, blocks, pools, kp, out)
         torch.cuda.synchronize()
         got[form] = snap(lay, pools, core, out, kp)
-    res["vs_two"] = {k: bool(torch.equal(v, got["two"][k])) for k, v in got["one"].items()}
-    res["repeatable"] = all(torch.equal(v, got["one"][k]) for k, v in got["one_again"].items())
+    res["vs_two"] = {
+        k: bool(torch.equal(v, got["two"][k])) for k, v in got["one"].items()
+    }
+    res["repeatable"] = all(
+        torch.equal(v, got["one"][k]) for k, v in got["one_again"].items()
+    )
     res["out_vs_two"] = kc.cmp(got["one"]["out"], got["two"]["out"])
     res["ok"] = all(res["vs_two"].values()) and res["repeatable"]
     return res
@@ -171,7 +190,12 @@ def run_invariance(w, sw, k2w, env, device, reqs=(1, 2, 4, 8)):
                 "core": core[rs].clone(),
                 "x": lay.front.x_rows(S)[rs].clone(),
                 "window": pools.window[row].clone(),
-                **{n: t[slot, :, :L].clone() for n, t in zip(("ring_k", "ring_v", "ring_g", "ring_b"), pools.ring)},
+                **{
+                    n: t[slot, :, :L].clone()
+                    for n, t in zip(
+                        ("ring_k", "ring_v", "ring_g", "ring_b"), pools.ring
+                    )
+                },
             }
             if ref is None:
                 ref = g
@@ -189,7 +213,14 @@ def time_forms(R, w, sw, k2w, env, device, sets=8, reps=20):
     data = []
     for _ in range(sets):
         stream, blocks = inputs(S, gen, device)
-        data.append((stream, blocks, kc.Pools(R, gen, device), torch.zeros(S, kc.H, dtype=kc.BF, device=device)))
+        data.append(
+            (
+                stream,
+                blocks,
+                kc.Pools(R, gen, device),
+                torch.zeros(S, kc.H, dtype=kc.BF, device=device),
+            )
+        )
     out = torch.empty(S, kc.H, dtype=kc.BF, device=device)
     core = torch.empty(S, kc.PROJ, dtype=kc.BF, device=device)
     us = {}
@@ -208,7 +239,10 @@ def time_forms(R, w, sw, k2w, env, device, sets=8, reps=20):
                 run(d)
         ts = []
         for _ in range(reps):
-            a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            a, b = (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
             a.record()
             g.replay()
             b.record()
@@ -219,8 +253,18 @@ def time_forms(R, w, sw, k2w, env, device, sets=8, reps=20):
 
 
 # K2's timeline points reported (name: point); the attention's task end is its 8
-K2_POINTS = {"k2 start": 0, "oproj gemv": 25, "oproj pushed/AR": 1, "x": 9, "route": 10,
-             "route table": 11, "ug": 3, "down": 4, "up": 6, "reduce": 7}
+K2_POINTS = {
+    "k2 start": 0,
+    "oproj gemv": 25,
+    "oproj pushed/AR": 1,
+    "x": 9,
+    "route": 10,
+    "route table": 11,
+    "ug": 3,
+    "down": 4,
+    "up": 6,
+    "reduce": 7,
+}
 
 
 def timeline(R, w, sw, k2w, env, device, runs=3):
@@ -238,7 +282,14 @@ def timeline(R, w, sw, k2w, env, device, runs=3):
         lay.front.tl.zero_()
         lay.k2_tl.zero_()
         if form == "two":
-            lay.two(stream, blocks, pools, kp, o, torch.empty(S, kc.PROJ, dtype=kc.BF, device=device))
+            lay.two(
+                stream,
+                blocks,
+                pools,
+                kp,
+                o,
+                torch.empty(S, kc.PROJ, dtype=kc.BF, device=device),
+            )
         else:
             lay.one(stream, blocks, pools, kp, o)
         torch.cuda.synchronize()
@@ -288,7 +339,6 @@ def main():
     load_tree(args.tree)
     from sgl_amd_mono.common import guard
     from sgl_amd_mono.common.peer import PeerBuffer
-    from sgl_amd_mono.kimi_k3.gfx950 import kda_layer as kl
     from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
 
     device = torch.device("cuda", 0)
@@ -316,7 +366,9 @@ def main():
         res["cases"].append(r)
         bad += not r["ok"]
         print("KDA_ONE_CHECK", json.dumps(r), flush=True)
-    for r in [] if args.no_check else run_invariance(w, sw, k2w, env, device, tuple(reqs)):
+    for r in (
+        [] if args.no_check else run_invariance(w, sw, k2w, env, device, tuple(reqs))
+    ):
         res["invariance"].append(r)
         bad += not r["equal"]
         print("KDA_ONE_INVARIANCE", json.dumps(r), flush=True)

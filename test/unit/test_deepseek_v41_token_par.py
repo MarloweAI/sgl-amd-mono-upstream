@@ -15,7 +15,6 @@ from sgl_amd_mono.deepseek_v41.gfx950.token_par import (
 from sgl_amd_mono.deepseek_v41.spec import SPEC
 
 
-
 def widths(tp: int) -> tuple:
     return SPEC.widths_at("gfx950", tp)
 

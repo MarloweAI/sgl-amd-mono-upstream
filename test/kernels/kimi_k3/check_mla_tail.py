@@ -125,11 +125,15 @@ def stock_decode(q, b):
     be.mla_kernel_num_head_padded = be.cprr_kernel_heads
     be._cprr_launch_logged, be.input_dtype = True, BF
     be.pad_heads = types.MethodType(ab.AiterAttnBackend.pad_heads, be)
-    be._forward_verify_asm_cprr = types.MethodType(ab.AiterAttnBackend._forward_verify_asm_cprr, be)
+    be._forward_verify_asm_cprr = types.MethodType(
+        ab.AiterAttnBackend._forward_verify_asm_cprr, be
+    )
     be._kernel_num_kv_splits = lambda: 32
     be._resolve_fp8_kv_scale_float = lambda layer, k_descale: 1.0
     kv = b.pool
-    be.kv_layers = types.SimpleNamespace(read=lambda i: types.SimpleNamespace(key=lambda: kv))
+    be.kv_layers = types.SimpleNamespace(
+        read=lambda i: types.SimpleNamespace(key=lambda: kv)
+    )
     qo_indptr = torch.arange(nreq + 1, dtype=torch.int32, device=dev) * G
     last = torch.ones(nreq, dtype=torch.int32, device=dev)
     meta = ab.AiterAttnBackend.make_mla_decode_meta_data_buffer(
@@ -149,7 +153,9 @@ def stock_decode(q, b):
         work_info_set=meta[2], reduce_indptr=meta[3], reduce_final_map=meta[4],
         reduce_partial_map=meta[5], global_kv_indptr=b.g_kv_ptr, num_kv_splits=32,
     )  # fmt: skip
-    layer = types.SimpleNamespace(tp_q_head_num=NHA, qk_head_dim=DQK, v_head_dim=KV, scaling=SCALE, layer_id=0)
+    layer = types.SimpleNamespace(
+        tp_q_head_num=NHA, qk_head_dim=DQK, v_head_dim=KV, scaling=SCALE, layer_id=0
+    )
     par = types.SimpleNamespace(attn_dcp_rank=b.r)
     old = ab.get_parallel
     ab.get_parallel = lambda: par
@@ -158,7 +164,9 @@ def stock_decode(q, b):
     finally:
         ab.get_parallel = old
     cap = dict(_CAPTURE.pop("args"))
-    assert cap["o_ptr"] == out.data_ptr(), "the reduce's output is not the decode's (a head transform)"
+    assert cap["o_ptr"] == out.data_ptr(), (
+        "the reduce's output is not the decode's (a head transform)"
+    )
     cap.update(out=out.clone(), lse_out=lse.clone(), empty=b.local.eq(0).contiguous())
     return cap
 
@@ -166,7 +174,10 @@ def stock_decode(q, b):
 def stock_core(caps, w_vc, gates, s):
     """SGLang's chain past the decode on every rank's (filled) outputs: the
     all-to-all pack (a copy for the exchange), LSE combine, W_UV, output gate."""
-    from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton, dcp_pack_a2a_send
+    from sglang.kernels.ops.attention.dcp_kernels import (
+        dcp_lse_combine_triton,
+        dcp_pack_a2a_send,
+    )
     from sglang.kernels.ops.elementwise import mla_output_gate
 
     sends = []
@@ -180,12 +191,21 @@ def stock_core(caps, w_vc, gates, s):
     for o in range(DCP):
         recv = torch.stack([sends[src][o] for src in range(DCP)])
         comb, _ = dcp_lse_combine_triton(
-            recv[..., :KV].contiguous(), recv.view(torch.float32)[..., KV // 2].contiguous(),
+            recv[..., :KV].contiguous(),
+            recv.view(torch.float32)[..., KV // 2].contiguous(),
             is_lse_base_on_e=True,
         )
         proj = torch.empty(s, NHL, VD, dtype=BF, device=w_vc.device)
-        torch.bmm(comb.view(s, NHL, KV).transpose(0, 1), w_vc[NHL * o : NHL * (o + 1)], out=proj.transpose(0, 1))
-        outs.append(mla_output_gate.kimi_k3_mla_output_gate(proj.reshape(s, GATE).contiguous(), gates[o]))
+        torch.bmm(
+            comb.view(s, NHL, KV).transpose(0, 1),
+            w_vc[NHL * o : NHL * (o + 1)],
+            out=proj.transpose(0, 1),
+        )
+        outs.append(
+            mla_output_gate.kimi_k3_mla_output_gate(
+                proj.reshape(s, GATE).contiguous(), gates[o]
+            )
+        )
     return outs
 
 
@@ -199,7 +219,11 @@ def ref_core(caps, w_vc, gates, s):
         lse = c["lse"].double().view(s, NHA).clone()
         lg = c["logits"].double().view(-1, NHA, KV)
         pl = c["plse"].double().view(-1, NHA)
-        ip, fm, pm = c["indptr"].tolist(), c["fmap"].view(-1, 2).tolist(), c["pmap"].tolist()
+        ip, fm, pm = (
+            c["indptr"].tolist(),
+            c["fmap"].view(-1, 2).tolist(),
+            c["pmap"].tolist(),
+        )
         lastp = ip[-1]
         for i in range(len(ip) - 1):
             if ip[i] == lastp or ip[i + 1] <= ip[i]:
@@ -210,7 +234,9 @@ def ref_core(caps, w_vc, gates, s):
                 ls = pl[rows]  # [n, 96]
                 m = ls.max(0).values
                 wgt = (ls - m).exp()
-                o[seq] = (wgt.unsqueeze(-1) * lg[rows]).sum(0) / wgt.sum(0).unsqueeze(-1)
+                o[seq] = (wgt.unsqueeze(-1) * lg[rows]).sum(0) / wgt.sum(0).unsqueeze(
+                    -1
+                )
                 lse[seq] = wgt.sum(0).log() + m
         em = c["empty"]
         o[em] = 0
@@ -244,11 +270,19 @@ class TailPeers:
         self.buf = PeerBuffer(DCP * self.stride, None, 0, 1, device)
         self.buf.bytes.zero_()
         self.rearm()
-        self.table = torch.tensor([self.buf.local + o * self.stride for o in range(DCP)], dtype=torch.int64, device=device)
+        self.table = torch.tensor(
+            [self.buf.local + o * self.stride for o in range(DCP)],
+            dtype=torch.int64,
+            device=device,
+        )
 
     def a2a(self, o, s, par):
         off = o * self.stride + self.mt.peer_offset() + par * self.mt.a2a_copy_bytes()
-        return self.buf.bytes[off : off + self.mc.a2a_cells(s) * 8].view(torch.int32).view(DCP, s, NHL, self.mc.REC_CELLS, 2)
+        return (
+            self.buf.bytes[off : off + self.mc.a2a_cells(s) * 8]
+            .view(torch.int32)
+            .view(DCP, s, NHL, self.mc.REC_CELLS, 2)
+        )
 
     def stand_in(self, o, s, par, srcs):
         a = self.a2a(o, s, par)
@@ -257,7 +291,10 @@ class TailPeers:
 
     def rearm(self):
         for o in range(DCP):
-            self.buf.bytes[o * self.stride + self.mt.peer_offset() : o * self.stride + self.mt.peer_end()].fill_(0xFF)
+            self.buf.bytes[
+                o * self.stride + self.mt.peer_offset() : o * self.stride
+                + self.mt.peer_end()
+            ].fill_(0xFF)
 
 
 def tail_once(cap, w_vc, gate, r, peers, epoch, par, layer=3, records=False):
@@ -291,7 +328,12 @@ def run_ranks(caps, w_vc, gates, peers, epoch, par):
         peers.stand_in(o, s, par, range(o + 1, DCP))
     outs = []
     for _ in range(3):
-        outs.append([tail_once(caps[r], w_vc, gates[r], r, peers, epoch, par) for r in range(DCP)])
+        outs.append(
+            [
+                tail_once(caps[r], w_vc, gates[r], r, peers, epoch, par)
+                for r in range(DCP)
+            ]
+        )
     peers.rearm()
     return outs[1], outs[2]
 
@@ -339,7 +381,9 @@ def diag_reduce(cap, o, lse, s):
     print(f"    mismatches by (splits, dim % 4): {sorted(mod.items())}")
     for n in sorted(by):
         d = by[n]
-        print(f"    splits {n}: {d[0]} (row, head): o equal {d[1]}, lse equal {d[2]}, lse max ulps {d[3]}, o max ulps {d[4]}")
+        print(
+            f"    splits {n}: {d[0]} (row, head): o equal {d[1]}, lse equal {d[2]}, lse max ulps {d[3]}, o max ulps {d[4]}"
+        )
 
 
 def case(ps, args, device, peers, epoch, w_vc):
@@ -347,7 +391,9 @@ def case(ps, args, device, peers, epoch, w_vc):
     reqs = [Req(p, args.seed * 1000 + 7 * i, device) for i, p in enumerate(ps)]
     g = torch.Generator(device=device).manual_seed(args.seed + 5)
     q = torch.randn(s, NHA, DQK, generator=g, device=device).to(BF)
-    gates = [torch.randn(s, GATE, generator=g, device=device).to(BF) for _ in range(DCP)]
+    gates = [
+        torch.randn(s, GATE, generator=g, device=device).to(BF) for _ in range(DCP)
+    ]
     caps = [stock_decode(q, RankBatch(reqs, r, device)) for r in range(DCP)]
     fails = []
     # the reduce, bit for bit, every rank's covered rows
@@ -372,10 +418,14 @@ def case(ps, args, device, peers, epoch, w_vc):
             diag_reduce(cap, o, lse, s)
         if not (bool((a == b).all()) and bool((la == lb).all())):
             bad = (a != b).any(-1).nonzero()[:4].tolist()
-            print(f"  rank {r}: reduce differs at (row, head) {bad}; lse equal {(la == lb).float().mean().item():.4f}")
+            print(
+                f"  rank {r}: reduce differs at (row, head) {bad}; lse equal {(la == lb).float().mean().item():.4f}"
+            )
     peers.rearm()
     ok_red = n_eq == n_all
-    print(f"reduce: {n_eq}/{n_all} (row, head) outputs and LSEs bit for bit {'ok' if ok_red else 'FAIL'}")
+    print(
+        f"reduce: {n_eq}/{n_all} (row, head) outputs and LSEs bit for bit {'ok' if ok_red else 'FAIL'}"
+    )
     if not ok_red:
         fails.append("reduce")
     # the core on eight ranks
@@ -387,10 +437,14 @@ def case(ps, args, device, peers, epoch, w_vc):
         e_t, e_s = cf.rel(p3[o][2], ref[o]), cf.rel(stock[o], ref[o])
         worst = max(worst, e_t / max(e_s, 1e-30))
         if o == 0:
-            print(f"  rank 0 core rel to fp64: tail {e_t:.3e} stock {e_s:.3e}; tail vs stock {cf.rel(p3[o][2], stock[o]):.3e}")
+            print(
+                f"  rank 0 core rel to fp64: tail {e_t:.3e} stock {e_s:.3e}; tail vs stock {cf.rel(p3[o][2], stock[o]):.3e}"
+            )
     same = all(torch.equal(p2[o][2], p3[o][2]) for o in range(DCP))
     ok = worst <= 1.25 and same
-    print(f"core: worst rank tail/stock error {worst:.3f} (bound 1.25), passes bit for bit {same} {'ok' if ok else 'FAIL'}")
+    print(
+        f"core: worst rank tail/stock error {worst:.3f} (bound 1.25), passes bit for bit {same} {'ok' if ok else 'FAIL'}"
+    )
     if not ok:
         fails.append("core")
     return fails, caps, gates, p3
@@ -422,11 +476,14 @@ def time_case(caps, w_vc, gates, s, peers, epoch, par):
     each launch, that store's time taken off) against SGLang's chain past the
     decode on the same outputs: reduce, fills, pack, the all-to-all as a copy,
     LSE combine, W_UV, gate."""
-    from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton, dcp_pack_a2a_send
+    from sglang.kernels.ops.attention.dcp_kernels import (
+        dcp_lse_combine_triton,
+        dcp_pack_a2a_send,
+    )
     from sglang.kernels.ops.elementwise import mla_output_gate
+
     from sgl_amd_mono.common.peer import PeerBuffer
     from sgl_amd_mono.kimi_k3.gfx950.attention import mla_tail as mt
-    import aiter.mla as am
 
     cap, dev = caps[0], w_vc.device
     key = mt.MlaTailBuild(par=par)
@@ -463,21 +520,51 @@ def time_case(caps, w_vc, gates, s, peers, epoch, par):
     proj = torch.empty(s, NHL, VD, dtype=BF, device=dev)
 
     def stock():
-        reduce(cap["logits"], cap["plse"], cap["indptr"], cap["fmap"], cap["pmap"], G, 32, so, sl)
+        reduce(
+            cap["logits"],
+            cap["plse"],
+            cap["indptr"],
+            cap["fmap"],
+            cap["pmap"],
+            G,
+            32,
+            so,
+            sl,
+        )
         ov, lv = so.view(s, NHA, KV), sl.view(s, NHA)
         ov.masked_fill_(em[:, None, None], 0.0)
         lv.masked_fill_(em[:, None], -1e30)
-        dcp_pack_a2a_send(ov, lv, send[..., :KV], send.view(torch.float32)[..., KV // 2])
+        dcp_pack_a2a_send(
+            ov, lv, send[..., :KV], send.view(torch.float32)[..., KV // 2]
+        )
         recv.copy_(send)
-        comb, _ = dcp_lse_combine_triton(recv[..., :KV], recv.view(torch.float32)[..., KV // 2], is_lse_base_on_e=True)
-        torch.bmm(comb.view(s, NHL, KV).transpose(0, 1), w_vc[:NHL], out=proj.transpose(0, 1))
+        comb, _ = dcp_lse_combine_triton(
+            recv[..., :KV],
+            recv.view(torch.float32)[..., KV // 2],
+            is_lse_base_on_e=True,
+        )
+        torch.bmm(
+            comb.view(s, NHL, KV).transpose(0, 1), w_vc[:NHL], out=proj.transpose(0, 1)
+        )
         mla_output_gate.kimi_k3_mla_output_gate(proj.view(s, GATE), gates[0])
 
     def stock_reduce():
-        reduce(cap["logits"], cap["plse"], cap["indptr"], cap["fmap"], cap["pmap"], G, 32, so, sl)
+        reduce(
+            cap["logits"],
+            cap["plse"],
+            cap["indptr"],
+            cap["fmap"],
+            cap["pmap"],
+            G,
+            32,
+            so,
+            sl,
+        )
 
     t_stock, t_red = graph_us(stock), graph_us(stock_reduce)
-    print(f"time {s // G} requests: tail {t_tail:.1f} us, stock chain {t_stock:.1f} us (its reduce {t_red:.1f})")
+    print(
+        f"time {s // G} requests: tail {t_tail:.1f} us, stock chain {t_stock:.1f} us (its reduce {t_red:.1f})"
+    )
     return t_tail, t_stock
 
 
@@ -505,14 +592,24 @@ def check_prologue(device, seed):
                 v[3::1999] = float("inf")
             kn, kp = lat[:, 1536 : 1536 + KV], lat[:, 1536 + KV :]
             nloc = 4 * s
-            slots = torch.randperm(nloc * DCP, generator=torch.Generator().manual_seed(s + rank))[:s]
+            slots = torch.randperm(
+                nloc * DCP, generator=torch.Generator().manual_seed(s + rank)
+            )[:s]
             # padded rows: SGLang's reserved slot 0, never written
             slots[-G:] = 0
             loc = slots.to(device=device, dtype=torch.int64)
-            pool = torch.randint(0, 255, (nloc, DQK), generator=g, device=device, dtype=torch.int32).to(torch.uint8)
+            pool = torch.randint(
+                0, 255, (nloc, DQK), generator=g, device=device, dtype=torch.int32
+            ).to(torch.uint8)
             want = pool.clone()
             own = ((loc % DCP) == rank) & (loc != 0)
-            rec = torch.cat([kn, kp], -1).float().clamp(-448, 448).to(F8).view(torch.uint8)
+            rec = (
+                torch.cat([kn, kp], -1)
+                .float()
+                .clamp(-448, 448)
+                .to(F8)
+                .view(torch.uint8)
+            )
             want[loc[own] // DCP] = rec[own]
             q8 = torch.empty(s, NHA, DQK, dtype=F8, device=device)
             mp.mla_prologue_launch(
@@ -520,8 +617,15 @@ def check_prologue(device, seed):
                 k_nope=kn, k_pe=kp, loc=loc, q8=q8, kv=pool, rank=rank,
             )  # fmt: skip
             torch.cuda.synchronize()
-            wq = torch.cat([qn, qb[..., mp.QHD - mp.ROPE :]], -1).float().clamp(-448, 448).to(F8)
-            ok = torch.equal(q8.view(torch.uint8), wq.view(torch.uint8)) and torch.equal(pool, want)
+            wq = (
+                torch.cat([qn, qb[..., mp.QHD - mp.ROPE :]], -1)
+                .float()
+                .clamp(-448, 448)
+                .to(F8)
+            )
+            ok = torch.equal(
+                q8.view(torch.uint8), wq.view(torch.uint8)
+            ) and torch.equal(pool, want)
             if not ok:
                 fails.append((s, rank))
     print(f"prologue: q and KV records bit for bit at {len(range(mt.MIN_ROWS, mt.MAX_ROWS + 1, G)) * 2} (width, rank) cases"
@@ -550,19 +654,35 @@ def check_prologue_absorb(device, seed):
         kw = dict(k_nope=lat[:, 1536:2048], k_pe=lat[:, 2048:], loc=loc, kv=kv, rank=0)
 
         def ours():
-            mp.mla_prologue_launch(mp.MlaPrologueBuild(absorb=True), q_pe=qb[..., 128:], q8=q8, q_b=qb, w_kc=w_kc, **kw)
+            mp.mla_prologue_launch(
+                mp.MlaPrologueBuild(absorb=True),
+                q_pe=qb[..., 128:],
+                q8=q8,
+                q_b=qb,
+                w_kc=w_kc,
+                **kw,
+            )
 
         def stock():
             torch.bmm(qb[..., :128].transpose(0, 1), w_kc, out=qno.transpose(0, 1))
-            mp.mla_prologue_launch(mp.MlaPrologueBuild(), q_nope_out=qno, q_pe=qb[..., 128:], q8=q8s, **kw)
+            mp.mla_prologue_launch(
+                mp.MlaPrologueBuild(), q_nope_out=qno, q_pe=qb[..., 128:], q8=q8s, **kw
+            )
 
         ours()
         stock()
         torch.cuda.synchronize()
-        rope_eq = torch.equal(q8.view(torch.uint8)[..., KV:], q8s.view(torch.uint8)[..., KV:])
+        rope_eq = torch.equal(
+            q8.view(torch.uint8)[..., KV:], q8s.view(torch.uint8)[..., KV:]
+        )
         ref = torch.einsum("shn,hnk->shk", qb[..., :128].float(), w_kc.float())
         e_o, e_s = cf.rel(q8[..., :KV].float(), ref), cf.rel(q8s[..., :KV].float(), ref)
-        same = (q8.view(torch.uint8)[..., :KV] == q8s.view(torch.uint8)[..., :KV]).float().mean().item()
+        same = (
+            (q8.view(torch.uint8)[..., :KV] == q8s.view(torch.uint8)[..., :KV])
+            .float()
+            .mean()
+            .item()
+        )
         t_o, t_s = graph_us(ours), graph_us(stock)
         ok = rope_eq and e_o <= 1.25 * e_s
         print(f"absorb prologue {s} rows: rope bit for bit {rope_eq}, nope bytes equal {same:.4f}, rel to fp32 {e_o:.3e} "
@@ -604,8 +724,12 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--par", type=int, default=0, choices=(0, 1))
     ap.add_argument("--diag", action="store_true")
-    ap.add_argument("--qkv-g", action="store_true", help="the fused qkv_a + g_proj GEMM only")
-    ap.add_argument("--time", action="store_true", help="time rank 0's tail against SGLang's chain")
+    ap.add_argument(
+        "--qkv-g", action="store_true", help="the fused qkv_a + g_proj GEMM only"
+    )
+    ap.add_argument(
+        "--time", action="store_true", help="time rank 0's tail against SGLang's chain"
+    )
     args = ap.parse_args()
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)

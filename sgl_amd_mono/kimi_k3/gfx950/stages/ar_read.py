@@ -102,7 +102,10 @@ def _st4(vec, addr, word, cm=0):
 def st_sent(a, word, vec):
     """A 16 B system-scope store of four words into sentinel region ``a`` (a ``sync.Addr``)."""
     v = fx.Vector.from_elements(
-        [(vec[e] == fx.Int32(SENT)).select(fx.Int32(SENT_NAN), vec[e]) for e in range(4)],
+        [
+            (vec[e] == fx.Int32(SENT)).select(fx.Int32(SENT_NAN), vec[e])
+            for e in range(4)
+        ],
         fx.Int32,
     )
     _st4(v, a.value, word, CM_SYS)
@@ -130,7 +133,10 @@ def poll_sent4(base, words):
     sent = fx.Vector.from_elements([fx.Int32(SENT)] * 4, fx.Int32)
     for w in words:
         _st4(sent, base, w, CM_SYS)
-    return [fx.Vector.from_elements([v[4 * i + e] for e in range(4)], fx.Int32) for i in range(n)]
+    return [
+        fx.Vector.from_elements([v[4 * i + e] for e in range(4)], fx.Int32)
+        for i in range(n)
+    ]
 
 
 def f8(vec):
@@ -170,7 +176,9 @@ def total(red, j):
 def lds4(lt, r, tid):
     """Snapshot r's 16 B unit of thread ``tid`` from the LDS tile [r][NT][4 words]."""
     return fx.Vector(
-        fx.ptr_load(lt + (r * NT + tid) * 4, result_type=fx.Vector.make_type(4, fx.Int32))
+        fx.ptr_load(
+            lt + (r * NT + tid) * 4, result_type=fx.Vector.make_type(4, fx.Int32)
+        )
     )
 
 
@@ -260,7 +268,10 @@ def ar_read_row(c, t, a, red, lt, max_rows, eps_s, eps_o):
     bmax = scores[0]
     for r in range_constexpr(1, NB_MAX):
         bmax = fx.max(bmax, scores[r])
-    ex = [(nvb > r).select(hw_exp2((scores[r] - bmax) * LOG2E), zero) for r in range(NB_MAX)]
+    ex = [
+        (nvb > r).select(hw_exp2((scores[r] - bmax) * LOG2E), zero)
+        for r in range(NB_MAX)
+    ]
     esum = ex[0]
     for r in range_constexpr(1, NB_MAX):
         esum = esum + ex[r]
@@ -280,7 +291,9 @@ def ar_read_row(c, t, a, red, lt, max_rows, eps_s, eps_o):
     with_res = has_res != 0
     pv = [with_res.select(bf16_round(r8[e] + s8[e]), s8[e]) for e in range(8)]
     _st4(words8(pv), a["pre_out"] + fx.Int64(row_w) * 4, 4 * tid)
-    block_sums([dot8(pv, cws), dot8(pv, pv), dot8(pv, bmix)], red, S_PRE, tid, lane, wave)
+    block_sums(
+        [dot8(pv, cws), dot8(pv, pv), dot8(pv, bmix)], red, S_PRE, tid, lane, wave
+    )
     gpu.barrier()
     pp = total(red, S_PRE + 1)
     p_score = total(red, S_PRE) * hw_rsq(pp * inv_h + eps_s)
@@ -290,7 +303,11 @@ def ar_read_row(c, t, a, red, lt, max_rows, eps_s, eps_o):
     inv = hw_rcp(ex_p + fb * esum)
     wp = ex_p * inv
     fb = fb * inv
-    ssq = wp * wp * pp + 2.0 * wp * fb * total(red, S_PRE + 2) + fb * fb * total(red, S_MIX)
+    ssq = (
+        wp * wp * pp
+        + 2.0 * wp * fb * total(red, S_PRE + 2)
+        + fb * fb * total(red, S_MIX)
+    )
     scale = hw_rsq(ssq * inv_h + eps_o)
     ws = f8(wov)
     _st4(
@@ -298,6 +315,7 @@ def ar_read_row(c, t, a, red, lt, max_rows, eps_s, eps_o):
         a["out"] + fx.Int64(row_w) * 4,
         4 * tid,
     )
+
 
 _BUILDS: dict = {}
 
@@ -361,7 +379,9 @@ def build(eps_s, eps_o, launches, max_rows=MAX_ROWS, blocks=BLOCKS, emulate=Fals
             rank = rank_arg
         own = load_ptr64(peers, rank)
         with guard.scope(
-            guard.Guard(epoch, own=own, peers=peers, rank=rank, npes=TP, flags_offset=fo)
+            guard.Guard(
+                epoch, own=own, peers=peers, rank=rank, npes=TP, flags_offset=fo
+            )
         ):
             alloc = fx.SharedAllocator()
             red = alloc.allocate(Red).peek().v.ptr
@@ -405,7 +425,21 @@ def build(eps_s, eps_o, launches, max_rows=MAX_ROWS, blocks=BLOCKS, emulate=Fals
     ):  # noqa: B008
         _ = keyed
         ar_read_kernel(
-            x, res, bank, cw, w_o, pre_out, out, m, nvb, nbk, has_res, peers, rank, epoch, slot
+            x,
+            res,
+            bank,
+            cw,
+            w_o,
+            pre_out,
+            out,
+            m,
+            nvb,
+            nbk,
+            has_res,
+            peers,
+            rank,
+            epoch,
+            slot,
         ).launch(grid=(grid,), block=(NT,), stream=stream)
 
     _BUILDS[key] = launch

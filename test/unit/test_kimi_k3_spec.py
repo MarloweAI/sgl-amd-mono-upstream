@@ -81,7 +81,9 @@ def test_the_spec_is_tp8_and_at_most_k2_max_rows():
     assert limits.widths == tuple(range(1, K2_MAX_ROWS + 1))
     # With DSpark the runtime serves only the widths that hold whole requests:
     # block size 5 (6 tokens a request) gives batch sizes 1 .. K2_MAX_ROWS // 6.
-    assert [w // 6 for w in limits.widths if w % 6 == 0] == list(range(1, K2_MAX_ROWS // 6 + 1))
+    assert [w // 6 for w in limits.widths if w % 6 == 0] == list(
+        range(1, K2_MAX_ROWS // 6 + 1)
+    )
 
 
 def test_the_shapes_are_checked_on_the_text_config():
@@ -205,7 +207,14 @@ def test_the_guard_flags_sit_past_every_width(monkeypatch):
 
 @pytest.mark.parametrize(
     "rows,front_rows",
-    [(K2_MAX_ROWS, max(K2_MAX_ROWS, FRONT_MAX_ROWS)), (12, 30), (18, 18), (18, 30), (24, 30), (48, 48)],
+    [
+        (K2_MAX_ROWS, max(K2_MAX_ROWS, FRONT_MAX_ROWS)),
+        (12, 30),
+        (18, 18),
+        (18, 30),
+        (24, 30),
+        (48, 48),
+    ],
 )
 def test_the_scratch_regions_are_disjoint_at_every_width(rows, front_rows):
     """No launch family's scratch overlaps another's at any built width.
@@ -234,7 +243,11 @@ def test_the_scratch_regions_are_disjoint_at_every_width(rows, front_rows):
     assert k2_end <= reg["k2"][1]
     assert reg["xt"][1] == rows * HIDDEN // 2 * 8
     assert k1.scratch_bytes(rows) <= reg["k1"][1]
-    fronts = [s for s in range(mf.G_ROWS, front_rows + 1, mf.G_ROWS) if s // mf.G_ROWS <= mf.MAX_REQS]
+    fronts = [
+        s
+        for s in range(mf.G_ROWS, front_rows + 1, mf.G_ROWS)
+        if s // mf.G_ROWS <= mf.MAX_REQS
+    ]
     for s in fronts:
         for nb in blocks:
             for x_in in (False, True):
@@ -259,7 +272,9 @@ def test_the_scratch_regions_are_disjoint_at_every_width(rows, front_rows):
         assert s * HIDDEN // 2 * 8 <= reg["tstream"][1], s
     # and K2's own layout keeps none of them, tail or not
     for s in range(1, rows + 1):
-        tail = layer.K2Build(tokens=s, nblocks=MAX_BLOCKS, core_box=True, tail=layer.TailSeam())
+        tail = layer.K2Build(
+            tokens=s, nblocks=MAX_BLOCKS, core_box=True, tail=layer.TailSeam()
+        )
         assert layer.scratch_bytes(tail) <= reg["k2"][1]
 
 
@@ -275,9 +290,13 @@ def test_every_launch_takes_its_region_from_the_one_layout():
     assert layer.tag_offset() == reg["xt"][0]
     assert kda_layer.attn_offset() == reg["attn"][0]
     assert layer.scratch_alloc_bytes() >= max(o + n for o, n in reg.values())
-    akey = kw.KdaWideBuild(tokens=K2_MAX_ROWS // kw.WT * kw.WT, qlen=kw.WT, front=True, nblocks=MAX_BLOCKS)
+    akey = kw.KdaWideBuild(
+        tokens=K2_MAX_ROWS // kw.WT * kw.WT, qlen=kw.WT, front=True, nblocks=MAX_BLOCKS
+    )
     o, n = reg["attn"]
-    assert all(o <= a and a + b <= o + n for a, b in kda_layer.scratch_layout(akey).values())
+    assert all(
+        o <= a and a + b <= o + n for a, b in kda_layer.scratch_layout(akey).values()
+    )
     for s in range(mf.G_ROWS, FRONT_MAX_ROWS + 1, mf.G_ROWS):
         key = mf.MlaFrontBuild(tokens=s, nblocks=0, scale=1.0, x_in=True)
         assert mf.scratch_bytes(key) <= reg["front"][1], s
@@ -336,9 +355,12 @@ def test_other_context_parallel_shapes_are_refused(monkeypatch):
 
 
 def test_the_replayssm_ring_is_required(monkeypatch):
-    snapshots = SimpleNamespace(**{**vars(TP8_DCP8), "enable_linear_replayssm_spec": False})
+    snapshots = SimpleNamespace(
+        **{**vars(TP8_DCP8), "enable_linear_replayssm_spec": False}
+    )
     assert any(
-        "--enable-linear-replayssm-spec" in r for r in _config_reasons(monkeypatch, snapshots)
+        "--enable-linear-replayssm-spec" in r
+        for r in _config_reasons(monkeypatch, snapshots)
     )
     monkeypatch.setenv("SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", "1")
     from sglang.srt.mem_cache import kv_cache_configurator as kvc

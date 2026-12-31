@@ -31,7 +31,9 @@ def load_layer(copy, layer, device):
     pre = f"language_model.model.layers.{layer}.self_attn."
     with open(os.path.join(copy, f"L{layer}.pt.json")) as f:
         meta = json.load(f)
-    data = torch.load(os.path.join(copy, f"L{layer}.pt"), map_location="cpu", weights_only=True)
+    data = torch.load(
+        os.path.join(copy, f"L{layer}.pt"), map_location="cpu", weights_only=True
+    )
 
     def view(storage, name, shape, dtype):
         for vname, off, vshape, _stride, vdt in meta[storage]["views"]:
@@ -45,14 +47,20 @@ def load_layer(copy, layer, device):
         raise KeyError(name)
 
     w = {
-        "w_in": view(pre + "fused_qkvg_proj.weight", pre + "fused_qkvg_proj.weight", (NPROJ, H), BF),
+        "w_in": view(
+            pre + "fused_qkvg_proj.weight",
+            pre + "fused_qkvg_proj.weight",
+            (NPROJ, H),
+            BF,
+        ),
         "w_fb": view(pre + "_bfa_f_b_w", pre + "f_b_proj.weight", (PROJ, HD), BF),
-        "conv_w": view(pre + "qkv_conv1d.weight", pre + "attn.conv_weights", (QKV, 4), F32),
+        "conv_w": view(
+            pre + "qkv_conv1d.weight", pre + "attn.conv_weights", (QKV, 4), F32
+        ),
         "a_log": view(pre + "A_log", pre + "A_log", (NH,), F32),
         "dt_bias": view(pre + "dt_bias", pre + "dt_bias", (PROJ,), F32),
         "on_w": view(pre + "o_norm.weight", pre + "o_norm.weight", (HD,), BF),
     }
-    del data
     return w
 
 
@@ -80,7 +88,9 @@ class Pools:
     def __init__(self, R, gen, device, extra=3, state_scale=0.05):
         self.R = R
         n = R + extra
-        self.temporal = torch.randn(n, NH, HD, HD, generator=gen, device=device) * state_scale
+        self.temporal = (
+            torch.randn(n, NH, HD, HD, generator=gen, device=device) * state_scale
+        )
         self.conv = (torch.randn(n, 3, QKV, generator=gen, device=device) * 0.5).to(BF)
         self.window = torch.zeros(n, L, 3, QKV, dtype=BF, device=device)
         self.ring = (
@@ -97,7 +107,11 @@ class Pools:
     def clone(self):
         o = Pools.__new__(Pools)
         o.R = self.R
-        o.temporal, o.conv, o.window = self.temporal.clone(), self.conv.clone(), self.window.clone()
+        o.temporal, o.conv, o.window = (
+            self.temporal.clone(),
+            self.conv.clone(),
+            self.window.clone(),
+        )
         o.ring = tuple(t.clone() for t in self.ring)
         o.slots, o.rows = self.slots, self.rows
         return o
@@ -126,14 +140,18 @@ class Stock:
         self.inproj = UnquantizedLinearMethod()
         self.merged = SimpleNamespace(weight=w["w_in"])
         self.f_b = kda_f_b_gemm_hip
-        self.o_norm = FusedRMSNormGated(HD, eps=EPS, activation="sigmoid").to(w["w_in"].device)
+        self.o_norm = FusedRMSNormGated(HD, eps=EPS, activation="sigmoid").to(
+            w["w_in"].device
+        )
         self.o_norm.weight.data = w["on_w"].clone()
 
     def proj(self, x):
         return self.inproj.apply(self.merged, x, None)
 
     def attn(self, fused, pools, keep=None):
-        from sglang.kernels.ops.attention.linear.kda_verify_gfx950 import kda_verify_gfx950
+        from sglang.kernels.ops.attention.linear.kda_verify_gfx950 import (
+            kda_verify_gfx950,
+        )
 
         qkv, g, f_a, beta, _ = torch.split(fused, SPLITS, dim=-1)
         fg = self.f_b(f_a, self.w["w_fb"])
@@ -185,7 +203,9 @@ class Wide:
         self.kw = kw
         self.w = w
         self.w_in = kw.pack_w_in(w["w_in"])
-        opts = dict(onorm_eps=EPS, lower_bound=LB, debug=debug, depth=depth, timeline=timeline)
+        opts = dict(
+            onorm_eps=EPS, lower_bound=LB, debug=debug, depth=depth, timeline=timeline
+        )
         # past 8 requests the GEMM form, at the width SGLang's path builds (inproj.layer_entry)
         self.key = (
             kw.KdaWideBuild(tokens=S, qlen=L, **opts)
@@ -193,7 +213,9 @@ class Wide:
             else kw.gemm_key(S // L, L, **opts)
         )
         self.tl = (
-            torch.zeros(kw.BLOCKS, kw.TL_POINTS, dtype=torch.int64, device=device) if timeline else None
+            torch.zeros(kw.BLOCKS, kw.TL_POINTS, dtype=torch.int64, device=device)
+            if timeline
+            else None
         )
         # uncached, as the layer runner's scratch
         self._scratch = PeerBuffer(kw.scratch_bytes(self.key), None, 0, 1, device)
@@ -201,7 +223,10 @@ class Wide:
         self.layer = layer
         self.S = S
         self.dbg = (
-            (torch.zeros(S, NPROJ, dtype=BF, device=device), torch.zeros(S, PROJ, dtype=BF, device=device))
+            (
+                torch.zeros(S, NPROJ, dtype=BF, device=device),
+                torch.zeros(S, PROJ, dtype=BF, device=device),
+            )
             if debug
             else (None, None)
         )
@@ -244,7 +269,12 @@ def floor_bytes(R):
     windows, core)."""
     S = R * L
     w = NPROJ * H * 2 + PROJ * HD * 2 + QKV * 16 + PROJ * 4 + NH * 4 + HD * 2
-    per_req = NH * HD * HD * 4 + 3 * QKV * 2 + NH * L * (HD * 2 * 2 + HD * 4 + 4) + L * 3 * QKV * 2
+    per_req = (
+        NH * HD * HD * 4
+        + 3 * QKV * 2
+        + NH * L * (HD * 2 * 2 + HD * 4 + 4)
+        + L * 3 * QKV * 2
+    )
     return w + S * H * 2 + R * per_req + S * PROJ * 2
 
 
