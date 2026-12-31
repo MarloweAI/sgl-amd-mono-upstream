@@ -401,6 +401,15 @@ CLASSES = (96, 192, 384)
 TP_WIDTHS = {2: WIDTHS, 4: WIDTHS}
 
 
+def _run_compiled(launch, *args) -> None:
+    """Run a FlyDSL launcher through the function its first call compiled. Calling the
+    launcher itself traces the whole kernel again every time (FlyDSL 0.6), seconds a call.
+    ``args`` are positional, the stream last."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled as run
+
+    run(launch, *args)
+
+
 def width_class(rows: int) -> int:
     """The class of a wide step's rows (``CLASSES``)."""
     return next(c for c in CLASSES if rows <= c)
@@ -1412,12 +1421,13 @@ class SpanA:
                 qq = view("qq", torch.float8_e4m3fn, (n, spana.QR))
                 qqs = view("qs", torch.uint8, (n, spana.QR // 32))
             out = _FrontOut(q_out, dense.Mxfp8Activation(qq, qqs))
-        spana.build(p)(
+        _run_compiled(
+            spana.build(p),
             ptr(x_in), scr.bytes.data_ptr(), self.peer.addresses.data_ptr(), self.peer.local,
             self.rank, residual.data_ptr(), ptr(post), ptr(comb), ptr(state.pre), fn.data_ptr(),
             scale.data_ptr(), base.data_ptr(), norm_w.data_ptr(), res_out.data_ptr(),
             normed.data_ptr(), ptr(q), ptr(qs), mixes.pre.data_ptr(), mixes.post.data_ptr(),
-            mixes.comb.data_ptr(), *fargs, stream=torch.cuda.current_stream(),
+            mixes.comb.data_ptr(), *fargs, torch.cuda.current_stream(),
         )  # fmt: skip
         if p.seam.quant == "mxfp8":
             x_quant = dense.Mxfp8Activation(q, qs)
@@ -1642,11 +1652,12 @@ class SeamStages(Stages):
         def ptr(t):
             return 0 if t is None else t.data_ptr()
 
-        sw.standalone(m, form)(
+        _run_compiled(
+            sw.standalone(m, form),
             ptr(x), ptr(residual), ptr(post), ptr(comb), ptr(pre), ptr(fn), ptr(scale),
             ptr(base), ptr(w), ptr(res_out if x is not None else None), ptr(normed), ptr(q),
             ptr(qs), ptr(mixes.pre), ptr(mixes.post), ptr(mixes.comb), ptr(r.scratch),
-            ptr(r.flags[m]), stream=torch.cuda.current_stream(),
+            ptr(r.flags[m]), torch.cuda.current_stream(),
         )  # fmt: skip
         return res_out, normed, (q, qs), mixes
 
@@ -1760,10 +1771,11 @@ class WideWoa(Stages):
         part, flags = self._ws[width_class(T)]
         q = torch.empty(T, G * 1024, dtype=torch.float8_e4m3fn, device=o.device)
         s = torch.empty(T, G * 32, dtype=torch.uint8, device=o.device)
-        woa_wide.standalone(T, G, ldx=o.stride(0))(
+        _run_compiled(
+            woa_wide.standalone(T, G, ldx=o.stride(0)),
             o.data_ptr(), w[0].data_ptr(), w[1].data_ptr(), q.data_ptr(), s.data_ptr(),
             part.data_ptr(), flags.data_ptr(),
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )  # fmt: skip
         return Mxfp8Activation(q, s)
 
@@ -1874,25 +1886,28 @@ class UnionStages(Stages):
         s = torch.cuda.current_stream()
         if layer == 0:
             win, win_n = md.swa_page_indices, md.swa_topk_lengths
-            wc.union_build(128, win.stride(0), swa.shape[0] * wcache.page)(
+            _run_compiled(
+                wc.union_build(128, win.stride(0), swa.shape[0] * wcache.page),
                 win.data_ptr(), win_n.data_ptr(), buf["ws"].data_ptr(), buf["wm"].data_ptr(),
-                buf["wn"].data_ptr(), reqs, stream=s,
+                buf["wn"].data_ptr(), reqs, s,
             )  # fmt: skip
         if not ratio:
             return super().attn_core(attn, front, forward_batch)
         if getattr(attn, "indexer", None) is not None:
             top, top_n = md.sparse_page_indices(ratio), md.sparse_topk_lengths(ratio)
-            wc.union_build(512, top.stride(0), ext.shape[0] * ecache.page)(
+            _run_compiled(
+                wc.union_build(512, top.stride(0), ext.shape[0] * ecache.page),
                 top.data_ptr(), top_n.data_ptr(), buf["es"].data_ptr(), buf["em"].data_ptr(),
-                buf["en"].data_ptr(), reqs, stream=s,
+                buf["en"].data_ptr(), reqs, s,
             )  # fmt: skip
         out = q.new_empty((T, H, 512))
-        wc.core_build(b)(
+        _run_compiled(
+            wc.core_build(b),
             q.data_ptr(), swa.data_ptr(), ext.data_ptr(), buf["ws"].data_ptr(), buf["wm"].data_ptr(),
             buf["wn"].data_ptr(), buf["es"].data_ptr(), buf["em"].data_ptr(),
             buf["en"].data_ptr(), front.sink.data_ptr(), freqs.data_ptr(),
             positions.data_ptr(), out.data_ptr(), buf["part"].data_ptr(), buf["pml"].data_ptr(),
-            buf["flags"].data_ptr(), reqs, wc.groups_per_xcd(reqs, H), stream=s,
+            buf["flags"].data_ptr(), reqs, wc.groups_per_xcd(reqs, H), s,
         )  # fmt: skip
         return out[:, front.tp_slice, :]
 
@@ -2186,12 +2201,13 @@ class WideReindex(Stages):
                 bounds=im.compressed_seq_lens, ids_out=b.ids[:rows], table=b.table[:rows],
                 context=b.context[:rows],
             )  # fmt: skip
-        reindex_wide.build(width_class(rows))(
+        _run_compiled(
+            reindex_wide.build(width_class(rows)),
             q_fp4.data_ptr(), q_scale.data_ptr(), weights.data_ptr(),
             pool.get_index_k_fp4_payload_buffer(attn.layer_id).data_ptr(),
             pool.get_index_k_fp4_scale_buffer(attn.layer_id).data_ptr(),
             b.table.data_ptr(), b.context.data_ptr(), b.compact.data_ptr(), rows,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )  # fmt: skip
         topk_compact_candidate_rows(
             b.compact[:rows], b.context[:rows], b.ids[:rows], cands, im.compressed_seq_lens,
