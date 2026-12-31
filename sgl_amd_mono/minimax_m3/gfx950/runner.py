@@ -47,10 +47,10 @@ SGLANG_READS = {
         "head_num",
         "page_size",
     ),
-    "srt/layers/attention/minimax_sparse_backend.py": (
+    # SGLang split minimax_sparse_backend.py into this package (#52870)
+    "srt/layers/attention/minimax_sparse/*.py": (
         "index_topk_freq",
         "req_to_token",
-        "max_context_len",
     ),
     "srt/model_executor/forward_batch_info.py": (
         "req_pool_indices",
@@ -154,13 +154,13 @@ class M3MonoRunner:
     def precompile(self, rows: int) -> None:
         compile_only(self.kernel(rows))
 
-    def bind(self, backend, pool) -> None:
+    def bind(self, backend, pool, context_len: int) -> None:
         """Bind the caches, the request table, the K1 arguments and the per-width tables.
 
         The caches: the sparse layers' page16 SHUFFLE K / V and NHD index-K, one KV head
         a rank. The K1 arguments: each layer's pointers that do not change per step. The
-        row tables' width is the backend's context, known only now, after SGLang sized
-        the KV cache: at most 4.5 MB (a 1M context)."""
+        row tables' width is the server's context, bound with the KV cache once SGLang
+        sized it: at most 4.5 MB (a 1M context)."""
         from sgl_amd_mono.minimax_m3.gfx950.pre_attn import K1_ARGS
 
         no_capture("the caches bound")
@@ -185,8 +185,8 @@ class M3MonoRunner:
                 )  # fmt: skip
             )
         self.req_to_token = backend.req_to_token
-        # not the allocator's size: EAGLE's extra lookahead page adds no context or score capacity
-        self.max_context_len = int(backend.max_context_len)
+        # not the backend's max_kv_len: its lookahead rows add no context or score capacity
+        self.max_context_len = context_len
         self.bt_width = (self.max_context_len + SPARSE_BLOCK - 1) // SPARSE_BLOCK
         dev = self.device
         # per token count: the step's block table and sequence lengths
@@ -202,7 +202,7 @@ class M3MonoRunner:
         )  # fmt: skip
         self.pool = pool
 
-    def cache_reasons(self, backend, pool) -> list[str]:
+    def cache_reasons(self, backend, pool, context_len: int) -> list[str]:
         """Reasons the bound caches are not what the kernels write (checked once,
         at the first forward, after SGLang sized them)."""
         why = []
@@ -235,7 +235,7 @@ class M3MonoRunner:
         r2t = backend.req_to_token
         if r2t.dtype != torch.int32 or r2t.dim() != 2:
             why.append(f"req_to_token {r2t.dtype} {tuple(r2t.shape)}")
-        blocks = (int(backend.max_context_len) + SPARSE_BLOCK - 1) // SPARSE_BLOCK
+        blocks = (context_len + SPARSE_BLOCK - 1) // SPARSE_BLOCK
         if not 0 < blocks <= MAX_INDEX_BLOCKS:
             why.append(f"{blocks} blocks a request; the scores hold {MAX_INDEX_BLOCKS}")
         return why

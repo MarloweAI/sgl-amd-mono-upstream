@@ -122,7 +122,7 @@ SGLANG_READS = {
         "get_bool_env_var",
     ),
     # the ring's indexing: by mamba slot unless host-only checkpoints are on
-    "srt/mem_cache/kv_cache_configurator.py": ("host_only_mamba_checkpoint",),
+    "srt/mem_cache/kv_cache_configurator/configurator.py": ("host_only_mamba_checkpoint",),
     # mlp-sync padding, which the launch has no handling for
     "srt/layers/dp_attention.py": ("require_mlp_sync",),
     # the model's own forward, which _Built reproduces for a routed step
@@ -160,6 +160,8 @@ SGLANG_READS = {
     # the wide path's q prepare: SGLang's own fused q/kv norm and q_b GEMM
     "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
         "a16w16_linear",
+    ),
+    "srt/models/deepseek_common/amd/aiter_mla_dependencies.py": (
         "fused_qk_rmsnorm_bf16",
     ),
     # the attention stops here and the launch runs o_proj; both attention
@@ -1307,9 +1309,11 @@ class _SglTails:
                 llama_4_scaling, prev_topk_indices,
             )  # fmt: skip
         from sglang.srt.layers.layer_boundary import get_attn_tp_context
+        from sglang.srt.models.deepseek_common.amd.aiter_mla_dependencies import (
+            fused_qk_rmsnorm_bf16,
+        )
         from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_rocm import (
             a16w16_linear,
-            fused_qk_rmsnorm_bf16,
         )
 
         assert attn.is_dcp_q_replicate_phase(forward_batch) and attn.q_b_proj_qrep_weight is not None

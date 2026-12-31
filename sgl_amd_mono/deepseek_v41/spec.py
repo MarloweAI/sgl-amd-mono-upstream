@@ -108,14 +108,14 @@ SGLANG_READS = {
         "unread_metadata",
     ),
     # an index source whose rows SGLang's decode indexer does not score
-    "kernels/ops/attention/dsv4/__init__.py": ("topk_transform_paged",),
+    "kernels/ops/attention/dsv4/__init__.py": ("topk_transform_paged_aot",),
     "kernels/ops/attention/dsv4/topk.py": (
-        "topk_transform_paged(scores)",
-        "topk_transform_paged(seq_lens)",
-        "topk_transform_paged(page_tables)",
-        "topk_transform_paged(out_page_indices)",
-        "topk_transform_paged(page_size)",
-        "topk_transform_paged(out_raw_indices)",
+        "topk_transform_paged_aot(scores)",
+        "topk_transform_paged_aot(seq_lens)",
+        "topk_transform_paged_aot(page_tables)",
+        "topk_transform_paged_aot(out_page_indices)",
+        "topk_transform_paged_aot(page_size)",
+        "topk_transform_paged_aot(out_raw_indices)",
     ),
     # SGLang's indexer query at decode row counts (``_index_query``)
     "kernels/ops/attention/dsv4/fp4_indexer_hip.py": (
@@ -294,7 +294,7 @@ SGLANG_READS = {
     "kernels/ops/embeddings/engram_gather.py": ("engram_gather",),
     # the hash and gather ``gfx950/engram`` reproduces
     "kernels/ops/embeddings/engram_hash.py": ("_engram_hash_kernel",),
-    "srt/managers/schedule_batch.py": ("MM_PAD_SHIFT_VALUE",),
+    "srt/managers/req_types.py": ("MM_PAD_SHIFT_VALUE",),
     "kernels/ops/quantization/fp4_fake_quant.py": ("FP8_BLOCK_SIZE",),
     "srt/models/deepseek_common/amd/deepseek_v4_hip.py": ("hc_boundary_fused",),
     "srt/models/deepseek_v2.py": (
@@ -923,7 +923,12 @@ def _select(*, runner, L, plan, backend, positions, pos, forward_batch, M):
     nothing, else SGLang's top-k of K2i's logits (``K2iRunner.select``) -- every layer
     of a FULL step, or on a two-level step the candidate source (``producer``) and the
     layers after it, inside its blocks (``reindex``)."""
-    from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
+    try:
+        from sglang.kernels.ops.attention.dsv4 import topk_transform_paged_aot
+    except ImportError:  # SGLang before sgl-project/sglang#58151
+        from sglang.kernels.ops.attention.dsv4 import (
+            topk_transform_paged as topk_transform_paged_aot,
+        )
     from sglang.srt.layers.attention.dsv4.low_ratio_backend_hip import (
         low_ratio_decode_rows_are_identity,
         low_ratio_decode_rows_fit_candidate_span,
@@ -953,7 +958,7 @@ def _select(*, runner, L, plan, backend, positions, pos, forward_batch, M):
         backend=backend, forward_batch=forward_batch, ratio=r
     ):
         # every row sees at most index_topk rows: its top-k is every row, in order
-        topk_transform_paged(
+        topk_transform_paged_aot(
             scores=torch.empty(
                 (page_idx.shape[0], 1), dtype=torch.float32, device=page_idx.device
             ),
@@ -1478,7 +1483,7 @@ class _Built:
             and forward_batch.positions.is_contiguous(),
         ):
             return None
-        from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
+        from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 
         x, tables = _ENGRAM_ROWS[0]
         rows = x.run(

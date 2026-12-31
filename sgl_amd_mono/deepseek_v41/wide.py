@@ -124,7 +124,8 @@ SGLANG_READS = {
         "wo_a_fp8",
         "use_fused_wo_a",
         "use_flashinfer_mxfp8_wo_b",
-        "_kernel_num_heads",
+        "_kernel_num_heads(attn_backend)",
+        "boundary_reduction",
         "_zero_padded_q",
         "_local_attn_sink",
         "_forward_prepare",
@@ -262,7 +263,6 @@ SGLANG_READS = {
         "_use_aiter",
         "_is_hip",
         "MoEOutput",
-        "KTEPWrapperMethod",
         "vision_topk",
         "maybe_fuse_routed_scale_and_shared_add",
         "post_experts_all_reduce",
@@ -289,12 +289,14 @@ SGLANG_READS = {
         "is_hash",
     ),
     "srt/models/deepseek_common/amd/deepseek_v2_hip_moe.py": (
-        "forward_gate",
-        "forward_gate(fused_gate)",
+        "forward_gate_with_topk",
+        "forward_gate_with_topk(fused_gate)",
+        "forward_gate_with_topk(num_token_non_padded)",
         "batch_has_images",
     ),
     "srt/models/deepseek_common/moe_transport.py": (
         "MoeRowTransport",
+        "MoeRowTransport.__init__(boundary_reduction)",
         "MoeRowTransport.__init__(cp_return_contiguous)",
         "scope",
         "return_output",
@@ -315,7 +317,7 @@ SGLANG_READS = {
     # the low-ratio indexers' decode schedules (``prepare_step``)
     "srt/layers/attention/dsv4/low_ratio_backend_hip.py": (
         "build_low_ratio_decode_workspaces",
-        "build_low_ratio_decode_workspaces(max_context_len)",
+        "build_low_ratio_decode_workspaces(max_kv_len)",
         "build_low_ratio_decode_workspaces(num_requests)",
         "build_low_ratio_decode_workspaces(page8_ratios)",
         "low_ratio_decode_rows_are_identity",
@@ -329,7 +331,7 @@ SGLANG_READS = {
         "low_ratios",
         "low_ratio_indexer_metadata_by_ratio",
         "fp4_low_ratio_decode_workspaces",
-        "max_context_len",
+        "max_kv_len",
         "token_to_kv_pool",
         # the union core (``UnionStages``)
         "softmax_scale",
@@ -397,6 +399,15 @@ CLASSES = (96, 192, 384)
 # the TP sizes the wide steps run at, and their rows there. TP8 has none: its steps stay within
 # the monokernel's rows (``spec.MAX_ROWS``), so no wide stage, workspace or peer buffer is built
 TP_WIDTHS = {2: WIDTHS, 4: WIDTHS}
+
+
+def _run_compiled(launch, *args) -> None:
+    """Run a FlyDSL launcher through the function its first call compiled. Calling the
+    launcher itself traces the whole kernel again every time (FlyDSL 0.6), seconds a call.
+    ``args`` are positional, the stream last."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled as run
+
+    run(launch, *args)
 
 
 def width_class(rows: int) -> int:
@@ -509,7 +520,7 @@ class Stages:
             heads = (
                 attn.n_local_heads
                 if hip.skip_head_pad(attn)
-                else attn._kernel_num_heads(M)
+                else attn._kernel_num_heads(M, backend)
             )
             if heads != attn.n_local_heads:
                 # V4.1's kernels read every padded head: the padding is zero
@@ -717,7 +728,7 @@ class Stages:
         import sglang.srt.models.deepseek_v2 as dv2
 
         if dv2._is_hip:
-            return dv2._hip_moe.forward_gate(
+            return dv2._hip_moe.forward_gate_with_topk(
                 moe, x, zero_allocator, fused_gate=not use_vision_topk,
                 num_token_non_padded=num_token_non_padded,
             )  # fmt: skip
@@ -815,6 +826,7 @@ class Stages:
 
         prepared = MoeRowTransport(
             layer.mlp, x, forward_batch, input_ids, input_ids_global,
+            boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
         )  # fmt: skip
         with prepared.scope():
@@ -865,9 +877,7 @@ class Stages:
         routed = self.experts(moe, x, topk_output, pre_quant)
         # aiter's and marlowe-mix's top-k fold the routed scale into the weights
         aiter_topk = dv2._use_aiter or get_moe_runner_backend().is_marlowe_mix()
-        if not (aiter_topk and moe.routed_scaling_factor_fused_in_topk) or (
-            isinstance(moe.experts.quant_method, dv2.KTEPWrapperMethod)
-        ):
+        if not (aiter_topk and moe.routed_scaling_factor_fused_in_topk):
             routed *= moe.routed_scaling_factor
         if defer_shared and not skip_shared_experts:
             shared = moe._forward_shared_experts(x, None, pre_quant_input=pre_quant)
@@ -1026,6 +1036,7 @@ class TokenParallelStages(Stages):
             rows._hip_mxfp8_operand = regrid(operand, rows)
         prepared = MoeRowTransport(
             layer.mlp, rows, forward_batch, input_ids, input_ids_global,
+            boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
         )  # fmt: skip
         assert not (
@@ -1410,12 +1421,13 @@ class SpanA:
                 qq = view("qq", torch.float8_e4m3fn, (n, spana.QR))
                 qqs = view("qs", torch.uint8, (n, spana.QR // 32))
             out = _FrontOut(q_out, dense.Mxfp8Activation(qq, qqs))
-        spana.build(p)(
+        _run_compiled(
+            spana.build(p),
             ptr(x_in), scr.bytes.data_ptr(), self.peer.addresses.data_ptr(), self.peer.local,
             self.rank, residual.data_ptr(), ptr(post), ptr(comb), ptr(state.pre), fn.data_ptr(),
             scale.data_ptr(), base.data_ptr(), norm_w.data_ptr(), res_out.data_ptr(),
             normed.data_ptr(), ptr(q), ptr(qs), mixes.pre.data_ptr(), mixes.post.data_ptr(),
-            mixes.comb.data_ptr(), *fargs, stream=torch.cuda.current_stream(),
+            mixes.comb.data_ptr(), *fargs, torch.cuda.current_stream(),
         )  # fmt: skip
         if p.seam.quant == "mxfp8":
             x_quant = dense.Mxfp8Activation(q, qs)
@@ -1567,6 +1579,7 @@ class TokenParallelSpanA(SpanAStages, TokenParallelStages):
             rows._hip_mxfp8_operand = regrid(operand, rows)
         prepared = MoeRowTransport(
             layer.mlp, rows, forward_batch, input_ids, input_ids_global,
+            boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
         )  # fmt: skip
         assert not (
@@ -1639,11 +1652,12 @@ class SeamStages(Stages):
         def ptr(t):
             return 0 if t is None else t.data_ptr()
 
-        sw.standalone(m, form)(
+        _run_compiled(
+            sw.standalone(m, form),
             ptr(x), ptr(residual), ptr(post), ptr(comb), ptr(pre), ptr(fn), ptr(scale),
             ptr(base), ptr(w), ptr(res_out if x is not None else None), ptr(normed), ptr(q),
             ptr(qs), ptr(mixes.pre), ptr(mixes.post), ptr(mixes.comb), ptr(r.scratch),
-            ptr(r.flags[m]), stream=torch.cuda.current_stream(),
+            ptr(r.flags[m]), torch.cuda.current_stream(),
         )  # fmt: skip
         return res_out, normed, (q, qs), mixes
 
@@ -1757,10 +1771,11 @@ class WideWoa(Stages):
         part, flags = self._ws[width_class(T)]
         q = torch.empty(T, G * 1024, dtype=torch.float8_e4m3fn, device=o.device)
         s = torch.empty(T, G * 32, dtype=torch.uint8, device=o.device)
-        woa_wide.standalone(T, G, ldx=o.stride(0))(
+        _run_compiled(
+            woa_wide.standalone(T, G, ldx=o.stride(0)),
             o.data_ptr(), w[0].data_ptr(), w[1].data_ptr(), q.data_ptr(), s.data_ptr(),
             part.data_ptr(), flags.data_ptr(),
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )  # fmt: skip
         return Mxfp8Activation(q, s)
 
@@ -1871,25 +1886,28 @@ class UnionStages(Stages):
         s = torch.cuda.current_stream()
         if layer == 0:
             win, win_n = md.swa_page_indices, md.swa_topk_lengths
-            wc.union_build(128, win.stride(0), swa.shape[0] * wcache.page)(
+            _run_compiled(
+                wc.union_build(128, win.stride(0), swa.shape[0] * wcache.page),
                 win.data_ptr(), win_n.data_ptr(), buf["ws"].data_ptr(), buf["wm"].data_ptr(),
-                buf["wn"].data_ptr(), reqs, stream=s,
+                buf["wn"].data_ptr(), reqs, s,
             )  # fmt: skip
         if not ratio:
             return super().attn_core(attn, front, forward_batch)
         if getattr(attn, "indexer", None) is not None:
             top, top_n = md.sparse_page_indices(ratio), md.sparse_topk_lengths(ratio)
-            wc.union_build(512, top.stride(0), ext.shape[0] * ecache.page)(
+            _run_compiled(
+                wc.union_build(512, top.stride(0), ext.shape[0] * ecache.page),
                 top.data_ptr(), top_n.data_ptr(), buf["es"].data_ptr(), buf["em"].data_ptr(),
-                buf["en"].data_ptr(), reqs, stream=s,
+                buf["en"].data_ptr(), reqs, s,
             )  # fmt: skip
         out = q.new_empty((T, H, 512))
-        wc.core_build(b)(
+        _run_compiled(
+            wc.core_build(b),
             q.data_ptr(), swa.data_ptr(), ext.data_ptr(), buf["ws"].data_ptr(), buf["wm"].data_ptr(),
             buf["wn"].data_ptr(), buf["es"].data_ptr(), buf["em"].data_ptr(),
             buf["en"].data_ptr(), front.sink.data_ptr(), freqs.data_ptr(),
             positions.data_ptr(), out.data_ptr(), buf["part"].data_ptr(), buf["pml"].data_ptr(),
-            buf["flags"].data_ptr(), reqs, wc.groups_per_xcd(reqs, H), stream=s,
+            buf["flags"].data_ptr(), reqs, wc.groups_per_xcd(reqs, H), s,
         )  # fmt: skip
         return out[:, front.tp_slice, :]
 
@@ -2118,7 +2136,7 @@ class WideReindex(Stages):
             page_table_bucket=LOW_RATIO_PAGE_TABLE_BUCKET, is_decode=True,
             decode_workspace=meta.fp4_low_ratio_decode_workspaces.get(ratio), page8=False,
             rowgroup_table_columns=rowgroup_table_columns(
-                backend.max_context_len, ratio, LOW_RATIO_PAGE_TABLE_BUCKET
+                backend.max_kv_len, ratio, LOW_RATIO_PAGE_TABLE_BUCKET
             ),
         )  # fmt: skip
         rows = logits.shape[0]
@@ -2183,12 +2201,13 @@ class WideReindex(Stages):
                 bounds=im.compressed_seq_lens, ids_out=b.ids[:rows], table=b.table[:rows],
                 context=b.context[:rows],
             )  # fmt: skip
-        reindex_wide.build(width_class(rows))(
+        _run_compiled(
+            reindex_wide.build(width_class(rows)),
             q_fp4.data_ptr(), q_scale.data_ptr(), weights.data_ptr(),
             pool.get_index_k_fp4_payload_buffer(attn.layer_id).data_ptr(),
             pool.get_index_k_fp4_scale_buffer(attn.layer_id).data_ptr(),
             b.table.data_ptr(), b.context.data_ptr(), b.compact.data_ptr(), rows,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )  # fmt: skip
         topk_compact_candidate_rows(
             b.compact[:rows], b.context[:rows], b.ids[:rows], cands, im.compressed_seq_lens,
@@ -2286,7 +2305,7 @@ class WideForward:
                 # identity rows are not scored: they need no schedule
                 if not low_ratio_decode_rows_are_identity(backend, forward_batch, ratio)
             },
-            max_context_len=backend.max_context_len,
+            max_kv_len=backend.max_kv_len,
             num_requests=forward_batch.batch_size,
             page8_ratios=backend.token_to_kv_pool.low_ratio_index_k_page8_ratios(),
         )

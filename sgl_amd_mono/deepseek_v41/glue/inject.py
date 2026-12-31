@@ -31,7 +31,6 @@ SGLANG_READS = {
         "write_target_hidden_kv(swa_loc)",
         "write_target_hidden_kv(positions)",
         "write_target_hidden_kv(pool)",
-        "project_target_hidden",
         "CommitKvProj",
         "is_unified_kv_triton",
         "stages",
@@ -80,7 +79,6 @@ SGLANG_READS = {
         "inject_target_hidden",
     ),
     "srt/speculative/dspark_components/dspark_verify.py": (
-        "deferred_draft_kv",
         "commit_ctx",
         "kv_injector",
     ),
@@ -150,8 +148,6 @@ def _projection_why(epilogue, hidden) -> str | None:
 
     if not flag(ENV) or not _EXCHANGE:
         return "no split main_proj"
-    if epilogue.deferred_draft_kv is not None:
-        return "the commit's KV is deferred"
     injector = epilogue.commit_ctx.kv_injector
     pool = injector.draft_model_runner.token_to_kv_pool
     if not hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):
@@ -361,8 +357,10 @@ def _write_target_hidden_kv(
             st.v41, **slots,
         )  # fmt: skip
         return
+    # SGLang's commit-KV input off its low-latency (NVIDIA megakernel) path
+    stage0 = self.stages[0]
     kvs = sys.modules[DSPARK].CommitKvProj.execute(
-        main_x=self.project_target_hidden(main_hidden),
+        main_x=stage0.main_norm(stage0.main_proj(main_hidden)[0]),
         wkv_linears=st.wkv,
         allow_strided_output=True,
     )

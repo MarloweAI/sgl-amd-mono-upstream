@@ -95,6 +95,7 @@ SGLANG_READS = {
     ),
     "srt/runtime_context.py": (
         "get_parallel",
+        "process_model_config",
         '"tp_size"',
         '"tp_rank"',
         '"tp_group"',
@@ -102,9 +103,11 @@ SGLANG_READS = {
         '"moe_tp_size"',
         '"moe_ep_size"',
     ),
+    "srt/configs/model_config.py": ("context_len",),
     "srt/distributed/parallel_state.py": ("world_size",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
-    "srt/layers/attention/minimax_sparse_backend.py": (
+    # minimax_sparse_backend.py until SGLang split it into this package (#52870)
+    "srt/layers/attention/minimax_sparse/*.py": (
         "MiniMaxHybridAttnBackend",
         "sparse",
         "kv_pool",
@@ -389,24 +392,23 @@ class _Built:
         Every rank runs that forward eagerly together, after SGLang sized the caches;
         the ranks gather each other's reasons, so all refuse or none does."""
         import torch.distributed as dist
-        from sglang.srt.layers.attention.minimax_sparse_backend import (
-            MiniMaxHybridAttnBackend,
-        )
+        from sglang.srt.layers.attention.minimax_sparse import MiniMaxHybridAttnBackend
         from sglang.srt.model_executor.forward_context import get_attn_backend
-        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.runtime_context import get_parallel, process_model_config
 
         backend = get_attn_backend()
         if isinstance(backend, MiniMaxHybridAttnBackend):
             backend = backend.sparse  # the sparse backend owns the MiniMax pool
         pool = backend.kv_pool
-        reasons = self.runner.cache_reasons(backend, pool)
+        context_len = int(process_model_config().context_len)
+        reasons = self.runner.cache_reasons(backend, pool, context_len)
         group = get_parallel().tp_group
         every = [None] * group.world_size
         dist.all_gather_object(every, reasons, group=group.cpu_group)
         bad = [f"rank {k}: {why}" for k, rs in enumerate(every) for why in rs]
         if bad:
             raise ValueError("MiniMax-M3 monokernels: " + "; ".join(bad))
-        self.runner.bind(backend, pool)
+        self.runner.bind(backend, pool, context_len)
         self.backend = backend
 
 

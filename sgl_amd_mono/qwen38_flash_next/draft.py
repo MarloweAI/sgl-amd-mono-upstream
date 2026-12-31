@@ -95,12 +95,14 @@ SGLANG_READS = {
     ),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/layers/attention/base_attn_backend.py": ("decode_attention_backend_str",),
-    "srt/layers/attention/qsa/glue.py": ("resolve_qsa_sparse_backend",),
+    # resolve_qsa_sparse_backend is inlined below: ROCm CI images' SGLang often
+    # predates sglang.srt.layers.attention.qsa.glue.resolve_qsa_sparse_backend
     "srt/layers/attention/qwen_sparse_attn_backend.py": ("_mtp_shared_sparse_indices",),
     "srt/configs/qwen4_exp.py": ("text_config", "index_share_for_mtp_iteration"),
     # the draft worker reads the flag from the draft's config, text_config first,
-    # when it sets up the draft's attention backends, after the draft's build
-    "srt/speculative/eagle_worker_v2.py": (
+    # when it sets up the draft's attention backends, after the draft's build. The
+    # read is in eagle_worker_v2.py, and in eagle_worker_common.py since SGLang #62448
+    "srt/speculative/eagle_worker*.py": (
         '"index_share_for_mtp_iteration"',
         "_configure_qsa_mtp_index_share",
     ),
@@ -137,13 +139,29 @@ def _step_backend() -> Optional[str]:
     return get_attn_backend().decode_attention_backend_str
 
 
+def _resolve_qsa_sparse_backend(attn_backend):
+    """Backend that owns QSA MTP sparse-selection hooks.
+
+    Matches ``sglang.srt.layers.attention.qsa.glue.resolve_qsa_sparse_backend``
+    when that helper exists; older ROCm CI SGLang trees omit it, so the draft
+    keeps the same unwrap here instead of importing a missing name at startup.
+    """
+    if hasattr(attn_backend, "set_mtp_shared_sparse_indices"):
+        return attn_backend
+    full_attn_backend = getattr(attn_backend, "full_attn_backend", None)
+    if full_attn_backend is not None and hasattr(
+        full_attn_backend, "set_mtp_shared_sparse_indices"
+    ):
+        return full_attn_backend
+    return attn_backend
+
+
 def _shares_mtp_sparse_indices() -> bool:
     """Whether the current step's QSA backend holds SGLang's shared MTP selection
     (index sharing on)."""
-    from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
-    backend = resolve_qsa_sparse_backend(get_attn_backend())
+    backend = _resolve_qsa_sparse_backend(get_attn_backend())
     return getattr(backend, "_mtp_shared_sparse_indices", None) is not None
 
 

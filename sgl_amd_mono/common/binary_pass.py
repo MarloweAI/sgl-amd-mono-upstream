@@ -12,8 +12,9 @@ some of AITER's FlyDSL kernels it makes builds vary that are otherwise stable. S
 it applies only while FlyDSL compiles a function defined in this package; every
 other compile in the process runs unchanged.
 
-Importing this module installs it. Remove it once FlyDSL's LLVM no longer depends
-on allocation order.
+Importing this module installs it. It wraps private functions of FlyDSL 0.6, the
+version AITER requires. Remove it once FlyDSL's LLVM no longer depends on allocation
+order.
 """
 
 import contextvars
@@ -26,13 +27,13 @@ _PACKAGE = __name__.split(".")[0]
 # whether the specialization being compiled is one of this package's
 _ours = contextvars.ContextVar("sgl_amd_mono_compile", default=False)
 _run_pipeline = _jit._run_pipeline
-_trace_and_compile = _jit.JitFunction._trace_and_compile
+_compile_or_execute = _jit.JitFunction._compile_or_execute
 
 
-def _trace_and_compile_marked(self, *args, **kwargs):
+def _compile_or_execute_marked(self, *args, **kwargs):
     token = _ours.set(self.func.__module__.split(".")[0] == _PACKAGE)
     try:
-        return _trace_and_compile(self, *args, **kwargs)
+        return _compile_or_execute(self, *args, **kwargs)
     finally:
         _ours.reset(token)
 
@@ -54,5 +55,5 @@ def _run_pipeline_scoped(module, fragments, *, verifier, print_after_all):
     _replace_gpu_module_with_binary_op(module, copy)
 
 
-_jit.JitFunction._trace_and_compile = _trace_and_compile_marked
+_jit.JitFunction._compile_or_execute = _compile_or_execute_marked
 _jit._run_pipeline = _run_pipeline_scoped

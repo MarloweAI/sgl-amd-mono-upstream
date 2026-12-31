@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The static verify graph's accept: SGLang's one-launch tail without the accept-site TP
-broadcast, a site SGLang's ``init`` and ``rng`` presets leave off too. An explicit
-``SGLANG_SPEC_TP_SYNC`` or ``SGLANG_AMD_MONO_DSV41_ACCEPT=0`` keeps SGLang's."""
+"""The static verify graph's accept without the accept-site TP broadcast, a site SGLang's
+``init`` and ``rng`` presets leave off too. An explicit ``SGLANG_SPEC_TP_SYNC`` or
+``SGLANG_AMD_MONO_DSV41_ACCEPT=0`` keeps SGLang's."""
 
 from __future__ import annotations
 
@@ -21,11 +21,10 @@ SGLANG_READS = {
     "srt/speculative/dspark_components/dspark_verify.py": (
         "DsparkVerifyEpilogue",
         "__init__(tp_sync)",
-        "__init__(fused_accept_tail)",
         "TargetVerifyExecutor",
         "begin_simulated_step",
         "_simulate_acc_len",
-        "_simulated_correct_len",
+        "_simulated_num_correct_drafts",
         "gamma",
         "target_worker",
         "SIMULATE_ACC_METHOD",
@@ -33,7 +32,7 @@ SGLANG_READS = {
     ),
     "srt/speculative/spec_tp_sync.py": ("SpecTpSyncSite", "DSPARK_ACCEPT_GRAPH"),
     "srt/managers/tp_worker.py": ("random_seed",),
-    "srt/environ.py": ("SGLANG_SPEC_TP_SYNC", "SGLANG_DSPARK_FUSED_ACCEPT_TAIL"),
+    "srt/environ.py": ("SGLANG_SPEC_TP_SYNC",),
 }
 
 _GEN: list = []
@@ -60,15 +59,18 @@ def _epilogue_init(orig, self, *args, **kwargs):
     if not args and sync is not None:
         site = sys.modules[VERIFY].SpecTpSyncSite.DSPARK_ACCEPT_GRAPH
         kwargs["tp_sync"] = _WithoutAcceptSite(sync, site)
-        if os.environ.get("SGLANG_DSPARK_FUSED_ACCEPT_TAIL") is None:
-            kwargs["fused_accept_tail"] = True
     return orig(self, *args, **kwargs)
 
 
 def _begin_simulated_step(orig, self):
     """The simulated length from one seeded stream, alike on every rank: with the
     broadcast off, nothing else makes the ranks agree."""
-    if self._simulated_correct_len is None:
+    # sglang#54528 renamed _simulated_correct_len; this route runs only on the older
+    # SGLang without simulated_acc_len_generator, which has the old name
+    correct = getattr(self, "_simulated_num_correct_drafts", None)
+    if correct is None:
+        correct = getattr(self, "_simulated_correct_len", None)
+    if correct is None:
         return orig(self)
     if not _GEN:
         seed = int(self.target_worker.random_seed)
@@ -80,7 +82,7 @@ def _begin_simulated_step(orig, self):
         self.gamma + 1,
         generator=_GEN[0],
     )
-    self._simulated_correct_len.fill_(n - 1)
+    correct.fill_(n - 1)
 
 
 def install() -> None:

@@ -1,4 +1,4 @@
-"""DeepSeek-V4.1-Flash with --monokernel-backend amd on MI35x, TP4, across the switch points.
+"""DeepSeek-V4.1-Flash with --enable-amd-monokernel on MI35x, TP4, across the switch points.
 
 DSpark verify steps (8 requests of 6 rows at the largest width) and plain decode steps (48 rows):
 startup lines show the tested batches run the monokernels, GSM8K steps past the largest width and
@@ -35,8 +35,6 @@ from sglang.test.test_utils import (
     popen_launch_server,
     terminate_and_kill_process_tree,
 )
-
-from sgl_amd_mono import BACKEND
 
 LAUNCH_TIMEOUT = 3600
 # the normal path scores 0.88 to 0.91 on this recipe: the bound is for gross failures
@@ -95,7 +93,7 @@ def _launch(args=ARGS, extra_env=None, extra_args=(), log=None):
         MODEL,
         DEFAULT_URL_FOR_TEST,
         timeout=LAUNCH_TIMEOUT,
-        other_args=args + ["--monokernel-backend", BACKEND, *extra_args],
+        other_args=args + ["--enable-amd-monokernel", *extra_args],
         env=env,
         return_stdout_stderr=log,
     )
@@ -164,8 +162,12 @@ class TestMonokernelVerify(_Serving, CustomTestCase):
     RUNS = (
         "monokernel deepseek_v41_hip on gfx950 runs target_verify steps of batch "
         "size [1, 2, 3, 4, 5, 6, 7, 8] x 6 tokens",
-        "monokernel deepseek_v41_dspark_draft_hip on gfx950 runs target_verify steps "
-        "of batch size [1, 2, 3, 4, 5, 6, 7, 8",
+        # the draft reports its own captured steps (sgl-project/sglang#53137)
+        *(
+            "monokernel deepseek_v41_dspark_draft_hip on gfx950 runs target_verify "
+            f"steps of batch size {bs} x "
+            for bs in range(1, 9)
+        ),
         # the glue under real acceptance, its GSM8K and KL checks below
         "DSV4.1 glue verify_meta: one launch",
         "DSV4.1 glue draft_block_meta: one launch",
@@ -233,6 +235,8 @@ class TestMonokernelDecode(_Serving, CustomTestCase):
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_rank_stops_the_server_without_tokens(self):
         # after 5000 launches rank 1 stalls at its first wait; at half the watchdog all ranks stop
         with (

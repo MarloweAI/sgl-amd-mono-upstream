@@ -34,6 +34,7 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int64, T, as_ir_value
@@ -641,9 +642,10 @@ class Projection:
         tl = self.tiles[c]
         part, flags = Projection._ws[(self.n, self.k, tl, c)]
         out = torch.empty(m, self.n, dtype=torch.bfloat16, device=xq.device)
-        standalone(self.n, self.k, tl)(
+        _run_compiled(
+            standalone(self.n, self.k, tl),
             xq.data_ptr(), xs.data_ptr(), self.weight.data_ptr(), self.scales.data_ptr(),
             out.data_ptr(), part.data_ptr(), flags.data_ptr(), m, grid(m, self.n, tl),
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )  # fmt: skip
         return out
