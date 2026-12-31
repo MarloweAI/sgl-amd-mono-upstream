@@ -46,17 +46,23 @@ class Exchange:
     past its peers' addresses). Collective: every rank builds it together, ``group`` the gloo
     group."""
 
-    def __init__(self, group, rank: int, size: int, device: torch.device, gamma: int, part: int):
+    def __init__(
+        self, group, rank: int, size: int, device: torch.device, gamma: int, part: int
+    ):
         from sgl_amd_mono.common.peer import PeerBuffer
 
         self.rank, self.size = rank, size
-        self._buffer = PeerBuffer(EXCHANGE_BYTES + slab_bytes(gamma, part), group, rank, size, device)
+        self._buffer = PeerBuffer(
+            EXCHANGE_BYTES + slab_bytes(gamma, part), group, rank, size, device
+        )
         self.peers = self._buffer.addresses.cpu()
         self._finish(device, gamma, part)
 
     def _finish(self, device, gamma, part):
         self.slab = (
-            self._buffer.bytes[EXCHANGE_BYTES:].view(torch.bfloat16).view(MAX_SEQUENCES, gamma, part)
+            self._buffer.bytes[EXCHANGE_BYTES:]
+            .view(torch.bfloat16)
+            .view(MAX_SEQUENCES, gamma, part)
         )
         self.control = torch.zeros(blocks(part), dtype=torch.int32, device=device)
         self.tok = torch.zeros(MAX_SEQUENCES, dtype=torch.int64, device=device)
@@ -73,7 +79,9 @@ class Loopback(Exchange):
         from sgl_amd_mono.common.peer import PeerBuffer
 
         self.rank, self.size = 0, size
-        self._buffer = PeerBuffer(EXCHANGE_BYTES + slab_bytes(gamma, part), None, 0, 1, device)
+        self._buffer = PeerBuffer(
+            EXCHANGE_BYTES + slab_bytes(gamma, part), None, 0, 1, device
+        )
         self.peers = self._buffer.addresses.cpu().repeat(size)
         self._finish(device, gamma, part)
 

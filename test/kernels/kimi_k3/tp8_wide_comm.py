@@ -41,7 +41,10 @@ def graph_time(fn, sets, reps, warmup, world):
     for _ in range(sets):
         if world > 1:
             dist.barrier()
-        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        a, b = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
         a.record()
         g.replay()
         b.record()
@@ -122,7 +125,14 @@ def main():
             r[name] = {"max": max(ts), "median": sorted(ts)[len(ts) // 2], "ranks": ts}
         res["rows"][s] = r
         if rank == 0:
-            print(f"ROWS {s} " + " ".join(f"{k} max {v['max']:.1f} med {v['median']:.1f}" for k, v in r.items()), flush=True)
+            print(
+                f"ROWS {s} "
+                + " ".join(
+                    f"{k} max {v['max']:.1f} med {v['median']:.1f}"
+                    for k, v in r.items()
+                ),
+                flush=True,
+            )
     if rank == 0:
         json.dump(res, open(args.out, "w"), indent=1)
         print("WROTE", args.out)

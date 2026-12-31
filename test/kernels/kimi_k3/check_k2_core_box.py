@@ -60,7 +60,9 @@ def main():
         if rows == ROWS:
             core, prefix0, blocks = w["core"], w["prefix"], w["blocks"]
         else:
-            core, prefix0, blocks = (wide[n][:rows].contiguous() for n in ("core", "prefix", "blocks"))
+            core, prefix0, blocks = (
+                wide[n][:rows].contiguous() for n in ("core", "prefix", "blocks")
+            )
         key = k2.K2Build(
             tokens=rows, nblocks=3, eps=w["eps"], out_eps=w["out_eps"], opt=k2.K2_OPT,
             core_box=core_box,
@@ -90,7 +92,10 @@ def main():
     for rows in args.widths:
         runs = {cb: [launch(cb, rows), launch(cb, rows)] for cb in (False, True)}
         for cb, (a, b) in runs.items():
-            same = all(torch.equal(x.view(torch.int16), y.view(torch.int16)) for x, y in zip(a, b))
+            same = all(
+                torch.equal(x.view(torch.int16), y.view(torch.int16))
+                for x, y in zip(a, b)
+            )
             print(f"rows={rows} core_box={cb}: run to run bitwise {same}", flush=True)
             if not same:
                 fails.append(f"rows={rows} core_box={cb} run to run")
@@ -98,7 +103,10 @@ def main():
             torch.equal(x.view(torch.int16), y.view(torch.int16))
             for x, y in zip(runs[False][0], runs[True][0])
         )
-        print(f"rows={rows} core_box=True vs False: out and prefix bitwise {eq}", flush=True)
+        print(
+            f"rows={rows} core_box=True vs False: out and prefix bitwise {eq}",
+            flush=True,
+        )
         if not eq:
             fails.append(f"rows={rows} core_box vs plain")
     assert runs[False][0][0].dtype == BF

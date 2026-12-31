@@ -127,15 +127,26 @@ def build(h, norm, eps, launches, max_rows=MAX_ROWS, blocks=BLOCKS):
 
     @flyc.kernel(name=name, known_block_size=[nt, 1, 1])
     def ar_norm_kernel(
-        x: Int64, w: Int64, out: Int64, m: Int32, peers: Int64, rank: Int32, epoch: Int64, slot: Int32
+        x: Int64,
+        w: Int64,
+        out: Int64,
+        m: Int32,
+        peers: Int64,
+        rank: Int32,
+        epoch: Int64,
+        slot: Int32,
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         own = load_ptr64(peers, rank)
         with guard.scope(
-            guard.Guard(epoch, own=own, peers=peers, rank=rank, npes=TP, flags_offset=fo)
+            guard.Guard(
+                epoch, own=own, peers=peers, rank=rank, npes=TP, flags_offset=fo
+            )
         ):
             red = fx.SharedAllocator().allocate(Red).peek().v.ptr
-            c = coll.region_context(peers, rank, epoch, slot, offs, half, tid, bid, launches)
+            c = coll.region_context(
+                peers, rank, epoch, slot, offs, half, tid, bid, launches
+            )
             a = {"x": x, "w": w, "out": out}
             for t in range(bid, m, blocks):
                 ar_norm_row(c, t, a, red, h, nw, max_rows, norm, eps)
@@ -166,7 +177,9 @@ def build(h, norm, eps, launches, max_rows=MAX_ROWS, blocks=BLOCKS):
 # owns row t of both halves (a latent row of LATENT columns and a shared row of SHARED columns): one
 # two-shot exchange each, in one chain, and the latent's RMSNorm in the same launch.
 LATENT, SHARED = 3584, 7168
-MOE_NT = SHARED // 8  # threads: a shared unit each, the first LATENT / 8 a latent unit too
+MOE_NT = (
+    SHARED // 8
+)  # threads: a shared unit each, the first LATENT / 8 a latent unit too
 # the halves' reduces run on different waves: wave 0 the latent slice's units, waves 1-2 the shared's
 SHARED_REDUCE0 = 64
 
@@ -208,7 +221,9 @@ def _push(c, rs, x, t, h, unit, max_rows):
 def _reduce(c, own, ag, t, h, q, max_rows):
     """Unit q of this rank's slice of row t: the 8 ranks' partials in rank order, to every rank."""
     sl = h // TP
-    got = poll_sent4(own, [(src * max_rows + t) * (sl // 2) + 4 * q for src in range(TP)])
+    got = poll_sent4(
+        own, [(src * max_rows + t) * (sl // 2) + 4 * q for src in range(TP)]
+    )
     acc = f8(got[0])
     for src in range_constexpr(1, TP):
         nxt = f8(got[src])
@@ -236,9 +251,17 @@ def moe_row(c, t, a, red, max_rows, eps):
     q = tid - SHARED_REDUCE0
     if (q >= 0) & (q < SHARED // TP // 8):
         _reduce(c, c["rs_s_own"].value, ag_s, t, SHARED, q, max_rows)
-    wv = fx.Vector(bo.buffer_load(rsrc(a["wl"]), 4 * fx.min(tid, LATENT // 8 - 1), vec_width=4, dtype=T.i32))
+    wv = fx.Vector(
+        bo.buffer_load(
+            rsrc(a["wl"]), 4 * fx.min(tid, LATENT // 8 - 1), vec_width=4, dtype=T.i32
+        )
+    )
     lrow, srow = t * (LATENT // 2), t * (SHARED // 2)
-    _st4(poll_sent4(c["ag_s_own"].value, [srow + 4 * tid])[0], a["out_s"] + fx.Int64(srow) * 4, 4 * tid)
+    _st4(
+        poll_sent4(c["ag_s_own"].value, [srow + 4 * tid])[0],
+        a["out_s"] + fx.Int64(srow) * 4,
+        4 * tid,
+    )
     zero = fx.Float32(0.0)
     if lat:
         lv = poll_sent4(c["ag_l_own"].value, [lrow + 4 * tid])[0]
@@ -260,7 +283,11 @@ def moe_row(c, t, a, red, max_rows, eps):
     scale = hw_rsq(ss * (1.0 / LATENT) + eps)
     if lat:
         ws = f8(wv)
-        _st4(words8([s8[e] * scale * ws[e] for e in range(8)]), a["out_n"] + fx.Int64(lrow) * 4, 4 * tid)
+        _st4(
+            words8([s8[e] * scale * ws[e] for e in range(8)]),
+            a["out_n"] + fx.Int64(lrow) * 4,
+            4 * tid,
+        )
     gpu.barrier()
 
 
@@ -303,11 +330,22 @@ def build_moe(eps, launches, max_rows=MAX_ROWS, blocks=BLOCKS, emulate=False):
             rank = rank_arg
         own = load_ptr64(peers, rank)
         with guard.scope(
-            guard.Guard(epoch, own=own, peers=peers, rank=rank, npes=TP, flags_offset=fo)
+            guard.Guard(
+                epoch, own=own, peers=peers, rank=rank, npes=TP, flags_offset=fo
+            )
         ):
             red = fx.SharedAllocator().allocate(Red).peek().v.ptr
-            c = coll.region_context(peers, rank, epoch, slot, offs, half, tid, bid, launches)
-            a = {"xl": xl, "xs": xs, "wl": wl, "out_l": out_l, "out_s": out_s, "out_n": out_n}
+            c = coll.region_context(
+                peers, rank, epoch, slot, offs, half, tid, bid, launches
+            )
+            a = {
+                "xl": xl,
+                "xs": xs,
+                "wl": wl,
+                "out_l": out_l,
+                "out_s": out_s,
+                "out_n": out_n,
+            }
             for t in range(bid, m, blocks):
                 moe_row(c, t, a, red, max_rows, eps)
 
@@ -317,9 +355,9 @@ def build_moe(eps, launches, max_rows=MAX_ROWS, blocks=BLOCKS, emulate=False):
         rank: Int32, epoch: Int64, slot: Int32, stream: fx.Stream = fx.Stream(None),
     ):  # noqa: B008  # fmt: skip
         _ = keyed
-        moe_ar_kernel(xl, xs, wl, out_l, out_s, out_n, m, peers, rank, epoch, slot).launch(
-            grid=(grid,), block=(MOE_NT,), stream=stream
-        )
+        moe_ar_kernel(
+            xl, xs, wl, out_l, out_s, out_n, m, peers, rank, epoch, slot
+        ).launch(grid=(grid,), block=(MOE_NT,), stream=stream)
 
     _MOE_BUILDS[key] = launch
     return launch

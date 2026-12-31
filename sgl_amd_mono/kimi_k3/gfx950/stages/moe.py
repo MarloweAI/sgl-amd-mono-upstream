@@ -594,7 +594,9 @@ def early_lq_wide(c, i, q, ops):
                     v = own[2 * ti + h]
                     for qq in range_constexpr(LQ_PARTS - 1):
                         v = v + f32_of(got[h * (LQ_PARTS - 1) + qq][0])
-                    fx.ptr_store(bf16_round(v), c["av"] + (tl * 2 * ROWS + h * ROWS + r))
+                    fx.ptr_store(
+                        bf16_round(v), c["av"] + (tl * 2 * ROWS + h * ROWS + r)
+                    )
             lds_barrier()
             if tid < sj:
                 t = t0 + tid
@@ -614,7 +616,9 @@ def early_lq_wide(c, i, q, ops):
                             t * LQ_WORDS + blk * 8 + 2 * qw,
                             pks[2 * qw : 2 * qw + 2],
                         )
-                    c["put_words"](c["peer"]["latq"][p], t * LQ_WORDS + LAT // 4 + blk, [code])
+                    c["put_words"](
+                        c["peer"]["latq"][p], t * LQ_WORDS + LAT // 4 + blk, [code]
+                    )
             lds_barrier()
     gpu.barrier()
     stamp(c["tl_on"], c["tls"], c["tid"], 34)  # latent: parts summed, LATQ pushed
@@ -652,7 +656,9 @@ def early_loads(c, kind, i, q):
         w, row0 = a["w_ld"], c["rank"] * (LAT // TP) + i * ROWS
     else:
         w, row0 = a["w_sgu"], i * ROWS
-    return gemv.loads(c["lane"], c["wave"], w, row0, klen, ldk=HIDDEN, k0=q * klen, cm=EARLY_CM)
+    return gemv.loads(
+        c["lane"], c["wave"], w, row0, klen, ldk=HIDDEN, k0=q * klen, cm=EARLY_CM
+    )
 
 
 def early_compute(c, kind, i, q, ops):
@@ -712,7 +718,9 @@ def _early_wide_gemv(c, kind, i, q, ops):
             if const_expr(kind == 0 and t0 == 0):
                 stamp(c["tl_on"], c["tls"], c["tid"], 20)  # router: x published
         if const_expr(kind != 2):
-            acc = gemv.mfmas(lane, wave, c["xl"], xrow, klen, sj, ops, t0 if at_once else 0)
+            acc = gemv.mfmas(
+                lane, wave, c["xl"], xrow, klen, sj, ops, t0 if at_once else 0
+            )
         fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
         gpu.barrier()
         early_out(c, kind, i, q, red, t0, sj)
@@ -1690,7 +1698,6 @@ def stage_down(c, rgd, nu, ops0):
     fold_latr(c, rgd, sent_latr)
 
 
-
 # ---------------------------------------------------------------- wide steps
 # Past one MFMA token tile (S > 16) the latent, INTER and the route table do
 # not fit a CTA's LDS: the latent is copied once into a compact scratch copy
@@ -1814,7 +1821,9 @@ def load_route_w(c):
     gpu.barrier()
     # two slots a thread: their list and unit offsets
     sls = [2 * tid, 2 * tid + 1]
-    cs = [(sl < tot).select(fx.ptr_load(rt["cnt"] + fx.min(sl, mu - 1)), 0) for sl in sls]
+    cs = [
+        (sl < tot).select(fx.ptr_load(rt["cnt"] + fx.min(sl, mu - 1)), 0) for sl in sls
+    ]
     us = [(cn + ROWS - 1) // ROWS for cn in cs]
     es = [fx.ptr_load(rt["sexp"] + fx.min(sl, mu - 1)) for sl in sls]
     off, _ = block_excl_scan(cs[0] + cs[1], lane, wave, c["scan"])
@@ -2041,7 +2050,11 @@ def latq_all(c):
         if q < n:
             v = fx.Vector(
                 bo.buffer_load(
-                    r, fx.min(q, n - 1) * 4, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
+                    r,
+                    fx.min(q, n - 1) * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
                 )
             )
             fx.ptr_store(v, c["latq"] + q * 4)
@@ -2099,7 +2112,10 @@ def stage_ug_wv(c, task, depth=UGW_RING):
             if key not in sw:
                 sw[key] = fx.Int32(
                     bo.buffer_load(
-                        r_s, w13_scale_word(e, rg, 2 * k1, lane), vec_width=1, dtype=T.i32
+                        r_s,
+                        w13_scale_word(e, rg, 2 * k1, lane),
+                        vec_width=1,
+                        dtype=T.i32,
                     )
                 )
     ring = [wload(i) for i in range(depth)]
@@ -2151,7 +2167,10 @@ def stage_ug_wv(c, task, depth=UGW_RING):
                 c["put"](c["isc"], pick * UG_GROUPS + g, code)
             else:
                 bo.buffer_store(
-                    code, rsrc(c["isc"].value), pick * UG_GROUPS + g, cache_modifier=CM_DEV
+                    code,
+                    rsrc(c["isc"].value),
+                    pick * UG_GROUPS + g,
+                    cache_modifier=CM_DEV,
                 )
 
 
@@ -2265,7 +2284,9 @@ def downw_inter(c, d):
             )
             for h in range(2)
         ]  # fmt: skip
-        bws.append(fx.Vector.from_elements([x[q] for x in hs for q in range(4)], fx.Int32))
+        bws.append(
+            fx.Vector.from_elements([x[q] for x in hs for q in range(4)], fx.Int32)
+        )
         sbs.append(
             fx.Int32(
                 bo.buffer_load(
@@ -2427,7 +2448,6 @@ def fold_wide(c, rgd):
     stamp(c["tl_on"] and c.get("tl_k2", False), c["tls"], tid, 30)  # TL_FOLD
 
 
-
 # ---------------------------------------------------------------- shared down
 @flyc.jit
 def stage_h(c, t):
@@ -2565,12 +2585,20 @@ def run_sdown_late(c, bid, w_sd):
     n = len(SD_LATE)
     lo = c["rank"] * UP_TASKS
     # this CTA's place in SD_LATE (the CTAs past the down tasks come first)
-    pos = (bid >= DOWN_TASKS).select(bid - DOWN_TASKS, bid - (LN0 + LN_TASKS) + (BLOCKS - DOWN_TASKS))
+    pos = (bid >= DOWN_TASKS).select(
+        bid - DOWN_TASKS, bid - (LN0 + LN_TASKS) + (BLOCKS - DOWN_TASKS)
+    )
     if bid >= LN0 + LN_TASKS:
         rounds = (SD_TASKS + n - 1) // n
         ks = [pos + n * r for r in range(rounds)]
         ops = [
-            gemv.loads(c["lane"], c["wave"], w_sd, ((fx.min(k, SD_TASKS - 1) + lo) % SD_TASKS) * ROWS, SI)
+            gemv.loads(
+                c["lane"],
+                c["wave"],
+                w_sd,
+                ((fx.min(k, SD_TASKS - 1) + lo) % SD_TASKS) * ROWS,
+                SI,
+            )
             for k in ks
         ]
         load_h(c)

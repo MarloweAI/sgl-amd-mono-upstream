@@ -36,10 +36,10 @@ from flydsl.expr.typing import Int32, Int64, T
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     ballot,
-    lane_gather,
     fresh,
     global_load,
     hw_exp2,
+    lane_gather,
     mfma_bf16,
     popcount,
     rsrc,
@@ -74,7 +74,9 @@ def cdiv(a, b):
 
 
 def _ld(ptr, i, cm=0):
-    return fx.Int32(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.i32, cache_modifier=cm))
+    return fx.Int32(
+        bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.i32, cache_modifier=cm)
+    )
 
 
 # ---------------------------------------------------------------- union
@@ -121,12 +123,20 @@ def union_build(width: int, stride: int, limit: int):
         tot: fx.Array[fx.Int32, 136, 16]
 
     @flyc.kernel(name=f"ds41_union_wide_w{width}", known_block_size=[THREADS, 1, 1])
-    def union_kernel(lists: Int64, lens: Int64, slots: Int64, masks: Int64, counts: Int64):
+    def union_kernel(
+        lists: Int64, lens: Int64, slots: Int64, masks: Int64, counts: Int64
+    ):
         tid = fx.thread_idx.x
         lane, wave = tid % 64, tid // 64
         req = fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        keys, msk, fst, cnt, tot = sm.keys.ptr, sm.masks.ptr, sm.first.ptr, sm.cnt.ptr, sm.tot.ptr
+        keys, msk, fst, cnt, tot = (
+            sm.keys.ptr,
+            sm.masks.ptr,
+            sm.first.ptr,
+            sm.cnt.ptr,
+            sm.tot.ptr,
+        )
         for i in range_constexpr(ht // THREADS):
             fx.ptr_store(fx.Int32(-1), keys + (tid + THREADS * i))
             fx.ptr_store(fx.Int32(0), msk + (tid + THREADS * i))
@@ -149,10 +159,14 @@ def union_build(width: int, stride: int, limit: int):
             idx, row, slot, ok = ents[e]
             pos = ((slot * HASH) >> hshift) & (ht - 1)
             if ok:
-                old = fx.llvm.atomic_cas(keys + pos, fx.Int32(-1), slot, syncscope="workgroup")[0]
+                old = fx.llvm.atomic_cas(
+                    keys + pos, fx.Int32(-1), slot, syncscope="workgroup"
+                )[0]
                 while (old != fx.Int32(-1)) & (old != slot):
                     pos = (pos + 1) & (ht - 1)
-                    old = fx.llvm.atomic_cas(keys + pos, fx.Int32(-1), slot, syncscope="workgroup")[0]
+                    old = fx.llvm.atomic_cas(
+                        keys + pos, fx.Int32(-1), slot, syncscope="workgroup"
+                    )[0]
                 fx.llvm.atomic_or(msk + pos, fx.Int32(1) << row, syncscope="workgroup")
                 fx.llvm.atomic_min(fst + pos, idx, syncscope="workgroup")
             found.append(pos)
@@ -212,7 +226,11 @@ def union_build(width: int, stride: int, limit: int):
         base = fx.ptr_load(tot + 128)
         for e in range_constexpr(rounds):
             mk = rmasks[e]
-            at = fx.ptr_load(tot + 64 + mk) + fx.ptr_load(cnt + ((e * WAVES + wave) * 64 + mk)) + ranks[e]
+            at = (
+                fx.ptr_load(tot + 64 + mk)
+                + fx.ptr_load(cnt + ((e * WAVES + wave) * 64 + mk))
+                + ranks[e]
+            )
             if incs[e]:
                 bo.buffer_store(ents[e][2], rsrc(slots), req * n + at)
                 bo.buffer_store(mk, rsrc(masks), req * n + at)
@@ -245,15 +263,17 @@ def union_build(width: int, stride: int, limit: int):
     return launch
 
 
-
-
 # ---------------------------------------------------------------- core
 
 WB = cdiv(128 + 8, BK)  # a request's window blocks: 128 + 5 keys (5 of 32)
 TOPB = G * 512 // BK  # a request's top-k blocks at most
-ROUNDS = cdiv(CHUNKS, THREADS)  # a thread's data pieces a block (the last round's tail: none)
+ROUNDS = cdiv(
+    CHUNKS, THREADS
+)  # a thread's data pieces a block (the last round's tail: none)
 QLOADS = D // 32  # a thread's q loads (a 16-byte piece a QK step)
-VM_BLOCK = 2 * ROUNDS + ROUNDS + 1  # a thread's vector-memory ops a block: pieces, scale words, slots, mask
+VM_BLOCK = (
+    2 * ROUNDS + ROUNDS + 1
+)  # a thread's vector-memory ops a block: pieces, scale words, slots, mask
 
 
 class Cache(msgspec.Struct, frozen=True):
@@ -347,7 +367,11 @@ def _loads(tid, sg, slots):
         page, off = slot >> sg.shift, slot & (sg.page - 1)
         row = sg.base + fx.Int64(page) * sg.stride
         data = global_load(row + fx.Int64(off * DATA + piece * 16), 4, nt=True)
-        sw = global_load(row + fx.Int64(sg.page * DATA + off * 8 + (fx.min(piece, 27) >> 4) * 4), 1, nt=True)
+        sw = global_load(
+            row + fx.Int64(sg.page * DATA + off * 8 + (fx.min(piece, 27) >> 4) * 4),
+            1,
+            nt=True,
+        )
         out.append((data, fx.Int32(sw)))
     return out
 
@@ -398,7 +422,10 @@ def _qk(lane, kv, qf):
     acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
 
     def step(s):
-        return [fx.ptr_load(kv + ((16 * kt + r16) * RW + 16 * s + 4 * g), result_type=v4) for kt in range(2)]
+        return [
+            fx.ptr_load(kv + ((16 * kt + r16) * RW + 16 * s + 4 * g), result_type=v4)
+            for kt in range(2)
+        ]
 
     # step s + QK_AHEAD's reads go out before step s's MFMAs
     ahead = [step(s) for s in range(QK_AHEAD)]
@@ -417,12 +444,19 @@ def _v_operands(lane, wave, kv):
     8 (lane / 16) .. + 8 at dim 64 wave + 4 (lane % 16) + dt."""
     g, r16 = lane // 16, lane % 16
     v2 = fx.Vector.make_type(2, fx.Int32)
-    w = [fx.ptr_load(kv + ((8 * g + k) * RW + 32 * wave + 2 * r16), result_type=v2) for k in range(8)]
+    w = [
+        fx.ptr_load(kv + ((8 * g + k) * RW + 32 * wave + 2 * r16), result_type=v2)
+        for k in range(8)
+    ]
     ops = []
     for dt in range_constexpr(4):
         e, sh = dt // 2, 16 * (dt % 2)
         half = [(w[k][e] >> sh) & 0xFFFF for k in range(8)]
-        ops.append(fx.Vector.from_elements([half[2 * i] | (half[2 * i + 1] << 16) for i in range(4)], fx.Int32).bitcast(fx.BFloat16))
+        ops.append(
+            fx.Vector.from_elements(
+                [half[2 * i] | (half[2 * i + 1] << 16) for i in range(4)], fx.Int32
+            ).bitcast(fx.BFloat16)
+        )
     return ops
 
 
@@ -430,9 +464,17 @@ def _softmax(lane, r, sacc, kmask, m, l, qk_scale, prow):
     """Row r's online softmax over the block: the new (max, sum, factor of the earlier
     sums), its P (bf16; keys outside the row's mask 0) to the row's LDS."""
     g = lane // 16
-    kms = [fx.ptr_load(kmask + (16 * kt + 4 * g), result_type=fx.Vector.make_type(4, fx.Int32)) for kt in range(2)]
+    kms = [
+        fx.ptr_load(
+            kmask + (16 * kt + 4 * g), result_type=fx.Vector.make_type(4, fx.Int32)
+        )
+        for kt in range(2)
+    ]
     valid = [[((kms[kt][i] >> r) & 1) != 0 for i in range(4)] for kt in range(2)]
-    sv = [[valid[kt][i].select(sacc[kt][i] * qk_scale, fx.Float32(NEG)) for i in range(4)] for kt in range(2)]
+    sv = [
+        [valid[kt][i].select(sacc[kt][i] * qk_scale, fx.Float32(NEG)) for i in range(4)]
+        for kt in range(2)
+    ]
     mb = sv[0][0]
     for kt in range_constexpr(2):
         for i in range_constexpr(4):
@@ -441,12 +483,22 @@ def _softmax(lane, r, sacc, kmask, m, l, qk_scale, prow):
     mb = xred(xred(mb, 16, fx.max), 32, fx.max)
     mn = fx.max(m, mb)
     a = hw_exp2(m - mn)
-    ps = [[valid[kt][i].select(hw_exp2(sv[kt][i] - mn), fx.Float32(0.0)) for i in range(4)] for kt in range(2)]
+    ps = [
+        [
+            valid[kt][i].select(hw_exp2(sv[kt][i] - mn), fx.Float32(0.0))
+            for i in range(4)
+        ]
+        for kt in range(2)
+    ]
     ls = (ps[0][0] + ps[0][1]) + (ps[0][2] + ps[0][3])
     ls = ls + ((ps[1][0] + ps[1][1]) + (ps[1][2] + ps[1][3]))
     ls = xred(xred(ls, 16, lambda x, y: x + y), 32, lambda x, y: x + y)
     for kt in range_constexpr(2):
-        pw = fx.Vector.from_elements(ps[kt], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
+        pw = (
+            fx.Vector.from_elements(ps[kt], fx.Float32)
+            .to(fx.BFloat16)
+            .bitcast(fx.Int32)
+        )
         fx.ptr_store(pw, prow + (8 * kt + 2 * g))
     return mn, l * a + ls, a
 
@@ -483,12 +535,31 @@ def _merge(lane, wave, b, req, hg, sp, first, sink, freqs, positions, out, part,
         w, r, ip = it // (G * 2), (it // 2) % G, it % 2
         t = req * G + r
         mlw = [
-            fx.Vector(bo.buffer_load(rsrc(pml), (grp * pairs + r * HT + hl) * nml + 4 * e, vec_width=min(4, nml), dtype=T.f32, cache_modifier=CM_L2))
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(pml),
+                    (grp * pairs + r * HT + hl) * nml + 4 * e,
+                    vec_width=min(4, nml),
+                    dtype=T.f32,
+                    cache_modifier=CM_L2,
+                )
+            )
             for e in range(cdiv(nml, 4))
         ]
-        mls = [(mlw[(2 * u) // 4][(2 * u) % 4], mlw[(2 * u + 1) // 4][(2 * u + 1) % 4]) for u in range(S)]
+        mls = [
+            (mlw[(2 * u) // 4][(2 * u) % 4], mlw[(2 * u + 1) // 4][(2 * u + 1) % 4])
+            for u in range(S)
+        ]
         vs = [
-            fx.Vector(bo.buffer_load(rsrc(part), (((((first + u) * WAVES + w) * G + r) * 2 + ip) * 64 + lane) * 4, vec_width=4, dtype=T.i32, cache_modifier=CM_L2))
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(part),
+                    (((((first + u) * WAVES + w) * G + r) * 2 + ip) * 64 + lane) * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_L2,
+                )
+            )
             for u in range(S)
         ]
         d0 = 64 * w + 16 * g + 8 * ip
@@ -499,7 +570,9 @@ def _merge(lane, wave, b, req, hg, sp, first, sink, freqs, positions, out, part,
         f1 = fx.Vector.filled(4, 0.0, fx.Float32)
         if w == WAVES - 1:
             f0 = fx.Vector(bo.buffer_load(rsrc(freqs), fw, vec_width=4, dtype=T.f32))
-            f1 = fx.Vector(bo.buffer_load(rsrc(freqs), fw + 4, vec_width=4, dtype=T.f32))
+            f1 = fx.Vector(
+                bo.buffer_load(rsrc(freqs), fw + 4, vec_width=4, dtype=T.f32)
+            )
         got.append((w, t, d0, mls, vs, [f0, f1]))
     for k in range_constexpr(nk):
         w, t, d0, mls, vs, frs = got[k]
@@ -599,7 +672,10 @@ def core_build(b: CoreBuild):
             kb = fx.min(w.select(blk, blk - WB), TOPB - 1)
             return _Seg(
                 base=w.select(fx.Int64(wcache), fx.Int64(ecache)),
-                shift=w.select(fx.Int32(b.window.page.bit_length() - 1), fx.Int32(b.extra.page.bit_length() - 1)),
+                shift=w.select(
+                    fx.Int32(b.window.page.bit_length() - 1),
+                    fx.Int32(b.extra.page.bit_length() - 1),
+                ),
                 page=w.select(fx.Int32(b.window.page), fx.Int32(b.extra.page)),
                 stride=w.select(fx.Int64(b.window.stride), fx.Int64(b.extra.stride)),
                 slots=w.select(fx.Int64(wslots), fx.Int64(eslots)),
@@ -620,7 +696,11 @@ def core_build(b: CoreBuild):
 
         def q_loads():
             return [
-                fx.Vector(bo.buffer_load(rsrc(q), (qbase + 32 * s + 8 * g) // 2, vec_width=4, dtype=T.i32)).bitcast(fx.BFloat16)
+                fx.Vector(
+                    bo.buffer_load(
+                        rsrc(q), (qbase + 32 * s + 8 * g) // 2, vec_width=4, dtype=T.i32
+                    )
+                ).bitcast(fx.BFloat16)
                 for s in range(QLOADS)
             ]
 
@@ -652,7 +732,16 @@ def core_build(b: CoreBuild):
             if wave < G:
                 if ((act >> wave) & 1) != 0:
                     sacc = _qk(lane, kx, qf)
-                    m, l, a = _softmax(lane, wave, sacc, kmask + x * BK, m, l, qk_scale, pl + (wave * HT + r16) * PW)
+                    m, l, a = _softmax(
+                        lane,
+                        wave,
+                        sacc,
+                        kmask + x * BK,
+                        m,
+                        l,
+                        qk_scale,
+                        pl + (wave * HT + r16) * PW,
+                    )
                     if g == 0:
                         fx.ptr_store(a.bitcast(fx.Int32), al + (wave * HT + r16))
             gpu.barrier()
@@ -668,7 +757,10 @@ def core_build(b: CoreBuild):
                 # row r's factor and P, read a row ahead of its MFMAs
                 return (
                     fx.ptr_load(al + (r * HT + r16)),
-                    fx.ptr_load(pl + ((r * HT + r16) * PW + 4 * g), result_type=fx.Vector.make_type(4, fx.Int32)),
+                    fx.ptr_load(
+                        pl + ((r * HT + r16) * PW + 4 * g),
+                        result_type=fx.Vector.make_type(4, fx.Int32),
+                    ),
                 )
 
             pn = p_of(0)
@@ -681,7 +773,10 @@ def core_build(b: CoreBuild):
                 if ((act >> r) & 1) != 0:
                     alpha = pc[0].bitcast(fx.Float32)
                     pb = fx.Vector(pc[1]).bitcast(fx.BFloat16)
-                    mine = [mfma_bf16(av[dt], pb, _scaled(mine[dt], alpha)) for dt in range(4)]
+                    mine = [
+                        mfma_bf16(av[dt], pb, _scaled(mine[dt], alpha))
+                        for dt in range(4)
+                    ]
                 acc = acc[: r * 4] + mine + acc[r * 4 + 4 :]
                 if const_expr(r % 2 == 1):
                     _dequant_round(dq, r // 2, pend, ky)
@@ -699,15 +794,26 @@ def core_build(b: CoreBuild):
         if live:
             for r in range_constexpr(G):
                 ll = fx.ptr_load(mll + 2 * (r * HT + r16) + 1).bitcast(fx.Float32)
-                inv = (ll > fx.Float32(0.0)).select(fx.Float32(1.0) / ll, fx.Float32(0.0))
+                inv = (ll > fx.Float32(0.0)).select(
+                    fx.Float32(1.0) / ll, fx.Float32(0.0)
+                )
                 for ip in range_constexpr(2):
                     v = fx.Vector.from_elements(
-                        [acc[r * 4 + dt][2 * ip + e] * inv for e in range(2) for dt in range(4)], fx.Float32
+                        [
+                            acc[r * 4 + dt][2 * ip + e] * inv
+                            for e in range(2)
+                            for dt in range(4)
+                        ],
+                        fx.Float32,
                     )
                     o0 = ((((task * WAVES + wave) * G + r) * 2 + ip) * 64 + lane) * 4
                     bo.buffer_store(v.to(fx.Float16).bitcast(fx.Int32), rsrc(part), o0)
         if (wave < G) & (g == 0) & live:
-            bo.buffer_store(fx.Vector.from_elements([m, l], fx.Float32), rsrc(pml), ((grp * pairs + wave * HT + r16) * S + sp) * 2)
+            bo.buffer_store(
+                fx.Vector.from_elements([m, l], fx.Float32),
+                rsrc(pml),
+                ((grp * pairs + wave * HT + r16) * S + sp) * 2,
+            )
         # the group's splits stored (a flag a split, flipped a launch, device scope);
         # their partials stay in the XCD's L2, read past the CU's cache
         old = _ld(flags, task * FLAG, CM_DEV)
@@ -725,7 +831,21 @@ def core_build(b: CoreBuild):
             _spin(load_all, lambda v: v != phase, guarded=False)
         gpu.barrier()
         if live:
-            _merge(lane, wave, b, req, hg, sp, first, sink, freqs, positions, out, part, pml)
+            _merge(
+                lane,
+                wave,
+                b,
+                req,
+                hg,
+                sp,
+                first,
+                sink,
+                freqs,
+                positions,
+                out,
+                part,
+                pml,
+            )
 
     @flyc.jit
     def launch(

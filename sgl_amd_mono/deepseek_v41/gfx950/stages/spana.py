@@ -47,8 +47,9 @@ import flydsl.expr as fx
 import msgspec
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.math import fma
 from flydsl.expr.typing import Int64, T
 
@@ -56,8 +57,8 @@ from sgl_amd_mono.common.mx import clamp_fp8, code_ceil, rcp_pow2
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_SYS,
-    bf16_pair,
     bf2_f32,
+    bf16_pair,
     bf_hi,
     bf_lo,
     butterfly,
@@ -82,7 +83,15 @@ MAXROWS = 384  # the widest step: the peer buffer's row slots
 MODES = (None, "oneshot", "rs", "rsag")
 # stage marks of a CTA's row (``stamp``), by the stage's tag: base + 0 its start, + 1 its
 # inputs ready, + 2 its work done, + 3 its outputs published
-MARKS = {"ar": 0, "seama": 4, "seama_row": 8, "qkv": 12, "row": 16, "wqb": 20, "rec": 24}
+MARKS = {
+    "ar": 0,
+    "seama": 4,
+    "seama_row": 8,
+    "qkv": 12,
+    "row": 16,
+    "wqb": 20,
+    "rec": 24,
+}
 LINE = 256  # bytes: scratch regions start on their own lines
 
 
@@ -203,13 +212,21 @@ class Plan(msgspec.Struct, frozen=True):
 
     def __post_init__(self):
         assert self.seam.stage == "seama"
-        assert self.mode in MODES and (self.peer is None or self.mode is not None or self.gather)
-        assert (self.mode == "rs") <= self.tpar and self.mode in ((None, "rs") if self.tpar else MODES)
+        assert self.mode in MODES and (
+            self.peer is None or self.mode is not None or self.gather
+        )
+        assert (self.mode == "rs") <= self.tpar and self.mode in (
+            (None, "rs") if self.tpar else MODES
+        )
         assert self.gather <= (self.tpar and self.front is not None)
         assert not self.gather or _cdiv(self.own, ROWS_A_CTA) <= GROW_CTAS
         assert self.mode != "oneshot" or self.tp == 2
         assert self.m <= MAXROWS and self.m % self.tp == 0
-        assert H % self.ac == 0 and self.ac % 64 == 0 and (16 * self.ac // 8) % THREADS == 0
+        assert (
+            H % self.ac == 0
+            and self.ac % 64 == 0
+            and (16 * self.ac // 8) % THREADS == 0
+        )
 
     @property
     def own(self) -> int:
@@ -286,8 +303,13 @@ def scratch_layout(p: Plan) -> dict[str, tuple[int, int]]:
         ("pushed", 4 * max(p.sum_tasks, 1)),
     ]
     if p.front is not None:
-        items += [("xq", ms * H), ("xs", ms * H // 32),
-                  ("qkv", ms * QKV * 2), ("qq", ms * QR), ("qs", ms * QR // 32)]
+        items += [
+            ("xq", ms * H),
+            ("xs", ms * H // 32),
+            ("qkv", ms * QKV * 2),
+            ("qq", ms * QR),
+            ("qs", ms * QR // 32),
+        ]
     items += [
         ("err", 4 * p.grid),
         ("seam", sw.scratch_bytes(ms)),
@@ -413,7 +435,15 @@ def sum_task(tid, p, j, x_in, bases, local, pushed, rank, phase, sphase, c):
             if tid == 0:
 
                 def load_prev():
-                    return fx.Int32(bo.buffer_load(r_p, j - p.window, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+                    return fx.Int32(
+                        bo.buffer_load(
+                            r_p,
+                            j - p.window,
+                            vec_width=1,
+                            dtype=T.i32,
+                            cache_modifier=CM_DEV,
+                        )
+                    )
 
                 _wait(c, load_prev, lambda v: v < phase, 9)
             gpu.barrier()
@@ -425,7 +455,13 @@ def sum_task(tid, p, j, x_in, bases, local, pushed, rank, phase, sphase, c):
                 okd = ok & (rank != dd)
             else:
                 okd = ok & (d == dd) & (rank != dd)
-            bo.buffer_store(vals[i], rsrc(bases[dd], lay.size), word("slot", rank, grow, pc), mask=okd, cache_modifier=CM_SYS)
+            bo.buffer_store(
+                vals[i],
+                rsrc(bases[dd], lay.size),
+                word("slot", rank, grow, pc),
+                mask=okd,
+                cache_modifier=CM_SYS,
+            )
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     if tid == 0:
@@ -434,15 +470,34 @@ def sum_task(tid, p, j, x_in, bases, local, pushed, rank, phase, sphase, c):
         for dd in range_constexpr(p.tp):
             if const_expr(oneshot):
                 if rank != dd:
-                    bo.buffer_store(sphase, rsrc(bases[dd]), lay.rsf // 4 + rank * p.sum_flags + j, cache_modifier=CM_SYS)
+                    bo.buffer_store(
+                        sphase,
+                        rsrc(bases[dd]),
+                        lay.rsf // 4 + rank * p.sum_flags + j,
+                        cache_modifier=CM_SYS,
+                    )
             else:
                 if (rank != dd) & (d == dd):
-                    bo.buffer_store(sphase, rsrc(bases[dd]), lay.rsf // 4 + rank * p.sum_flags + j, cache_modifier=CM_SYS)
+                    bo.buffer_store(
+                        sphase,
+                        rsrc(bases[dd]),
+                        lay.rsf // 4 + rank * p.sum_flags + j,
+                        cache_modifier=CM_SYS,
+                    )
     mine = True if oneshot else d == rank
     if mine:
         # every other rank's rows of this task here, then the sums
         if tid < 64:
-            _await_ranks(c, lane, p, rsrc(local + fx.Int64(lay.rsf)), j, lambda s: s != rank, sphase, 1)
+            _await_ranks(
+                c,
+                lane,
+                p,
+                rsrc(local + fx.Int64(lay.rsf)),
+                j,
+                lambda s: s != rank,
+                sphase,
+                1,
+            )
         gpu.barrier()
         for i in range_constexpr(per):
             grow, pc, ok = pcs[i]
@@ -452,28 +507,62 @@ def sum_task(tid, p, j, x_in, bases, local, pushed, rank, phase, sphase, c):
                 acc += [lo, hi]
             for k in range_constexpr(1, p.tp):
                 src = (rank + k) % p.tp
-                pv = fx.Vector(bo.buffer_load(r_l, word("slot", src, grow, pc), vec_width=4, dtype=T.i32, cache_modifier=CM_SYS))
+                pv = fx.Vector(
+                    bo.buffer_load(
+                        r_l,
+                        word("slot", src, grow, pc),
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_SYS,
+                    )
+                )
                 for w in range_constexpr(4):
                     lo, hi = bf2_f32(fx.Int32(pv[w]))
                     acc[2 * w] = acc[2 * w] + lo
                     acc[2 * w + 1] = acc[2 * w + 1] + hi
-            sv = fx.Vector.from_elements(acc, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-            bo.buffer_store(sv, r_l, word("x", None, grow, pc), mask=ok, cache_modifier=CM_DEV)
+            sv = (
+                fx.Vector.from_elements(acc, fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)
+            )
+            bo.buffer_store(
+                sv, r_l, word("x", None, grow, pc), mask=ok, cache_modifier=CM_DEV
+            )
             if const_expr(p.mode == "rsag"):
                 for dd in range_constexpr(p.tp):
-                    bo.buffer_store(sv, rsrc(bases[dd], lay.size), word("x", None, grow, pc), mask=ok & (rank != dd), cache_modifier=CM_SYS)
+                    bo.buffer_store(
+                        sv,
+                        rsrc(bases[dd], lay.size),
+                        word("x", None, grow, pc),
+                        mask=ok & (rank != dd),
+                        cache_modifier=CM_SYS,
+                    )
         if const_expr(p.mode == "rsag"):
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
             if tid == 0:
                 for dd in range_constexpr(p.tp):
                     if rank != dd:
-                        bo.buffer_store(sphase, rsrc(bases[dd]), lay.agf // 4 + rank * p.sum_flags + j, cache_modifier=CM_SYS)
+                        bo.buffer_store(
+                            sphase,
+                            rsrc(bases[dd]),
+                            lay.agf // 4 + rank * p.sum_flags + j,
+                            cache_modifier=CM_SYS,
+                        )
     else:
         if const_expr(p.mode == "rsag"):
             # the owner's sums of these rows here
             if tid < 64:
-                _await_ranks(c, lane, p, rsrc(local + fx.Int64(lay.agf)), j, lambda s: s == d, sphase, 2)
+                _await_ranks(
+                    c,
+                    lane,
+                    p,
+                    rsrc(local + fx.Int64(lay.agf)),
+                    j,
+                    lambda s: s == d,
+                    sphase,
+                    2,
+                )
             gpu.barrier()
 
 
@@ -487,7 +576,9 @@ def _await_sums(c, lane, p, own, row0, rows, col, phase, last):
     r_o = rsrc(own)
 
     def load_all():
-        return fx.Int32(bo.buffer_load(r_o, cta, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+        return fx.Int32(
+            bo.buffer_load(r_o, cta, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV)
+        )
 
     _wait(c, load_all, lambda v: v < phase, 3)
 
@@ -501,7 +592,15 @@ def _await_slices(c, a, lane, grp, phase):
     def load_all():
         return fx.Vector.from_elements(
             [
-                fx.Int32(bo.buffer_load(r_f, (grp * sw.SLICES + sl) * sw.FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+                fx.Int32(
+                    bo.buffer_load(
+                        r_f,
+                        (grp * sw.SLICES + sl) * sw.FLAG,
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
                 for sl in (lane, s2)
             ],
             fx.Int32,
@@ -528,7 +627,9 @@ def seam_cta(tid, k, p, wl, own, phase, rank, c, a):
         stamp(c, MARKS["seama"])
         s, grp = k % sw.SLICES, k // sw.SLICES
         old = fx.Int32(
-            bo.buffer_load(r_f, k * sw.FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV)
+            bo.buffer_load(
+                r_f, k * sw.FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+            )
         )
         if const_expr(split == 1):
             blk, nts, main = grp * sw.WAVES + wave, (0, 1), True
@@ -538,7 +639,9 @@ def seam_cta(tid, k, p, wl, own, phase, rank, c, a):
         fnl = sw._fn_loads(tid, a, s)
         if const_expr(p.mode is not None):
             if wave == 0:
-                _await_sums(c, lane, p, own, row0 + grp * gr, gr, s * sw.BK, phase, row0 + m - 1)
+                _await_sums(
+                    c, lane, p, own, row0 + grp * gr, gr, s * sw.BK, phase, row0 + m - 1
+                )
             gpu.barrier()
         stamp(c, MARKS["seama"] + 1)
         ops = sw._block_loads(form, lane, a, s, blk, m)
@@ -560,7 +663,9 @@ def seam_cta(tid, k, p, wl, own, phase, rank, c, a):
         row = k - p1
         slot = p1 + row * sw.WAVES + wave
         old = fx.Int32(
-            bo.buffer_load(r_f, slot * sw.FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV)
+            bo.buffer_load(
+                r_f, slot * sw.FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+            )
         )
         ph = 1 - old
         if tid < 8:
@@ -592,7 +697,14 @@ def _await_ctas(c, lane, own, ctas, phase, site=5):
 
     def load_all():
         return fx.Vector.from_elements(
-            [fx.Int32(bo.buffer_load(r_o, c, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV)) for c in ctas],
+            [
+                fx.Int32(
+                    bo.buffer_load(
+                        r_o, c, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+                    )
+                )
+                for c in ctas
+            ],
             fx.Int32,
         )
 
@@ -642,15 +754,33 @@ def qkv_cta(tid, j, p, a, lds, own, phase, c):
     stamp(c, MARKS["qkv"])
     if wave == 0:
         first = b["seama"] + p.seam_tasks[0] + m0
-        _await_ctas(c, lane, own, _lanes(lane, first, fx.min(ms - m0, tl.bm), tl.bm), phase, 5)
+        _await_ctas(
+            c, lane, own, _lanes(lane, first, fx.min(ms - m0, tl.bm), tl.bm), phase, 5
+        )
     gpu.barrier()
     stamp(c, MARKS["qkv"] + 1)
-    acc = f8.gemm_task(tid, tl, QKV, H, ms, m0, n0, split, a["xq"], a["xs"], a["wqkv"], a["wqkv_s"], lds)
+    acc = f8.gemm_task(
+        tid,
+        tl,
+        QKV,
+        H,
+        ms,
+        m0,
+        n0,
+        split,
+        a["xq"],
+        a["xs"],
+        a["wqkv"],
+        a["wqkv_s"],
+        lds,
+    )
     stamp(c, MARKS["qkv"] + 2)
     if const_expr(tl.ks == 1):
         f8.store_out(tid, tl, acc, QKV, ms, m0, n0, a["qkv"], lds)
     else:
-        f8.split_reduce(tid, tl, acc, QKV, ms, m0, n0, a["qkv"], a["part"], a["pflags"], tile, split)
+        f8.split_reduce(
+            tid, tl, acc, QKV, ms, m0, n0, a["qkv"], a["part"], a["pflags"], tile, split
+        )
     stamp(c, MARKS["qkv"] + 3)
 
 
@@ -676,9 +806,13 @@ def qnorm_row(f, lane, a, row, valid, dests):
         col = 8 * (lane + 64 * w)
         live = col < QR
         cc = fx.min(col, QR - 8)
-        xv = fx.Vector(bo.buffer_load(r_x, (row * QKV + cc) // 2, vec_width=4, dtype=T.i32))
+        xv = fx.Vector(
+            bo.buffer_load(r_x, (row * QKV + cc) // 2, vec_width=4, dtype=T.i32)
+        )
         wv = fx.Vector(bo.buffer_load(r_w, cc // 2, vec_width=4, dtype=T.i32))
-        xs = [live.select(v, fx.Float32(0.0)) for v in _f32x8([xv[q] for q in range(4)])]
+        xs = [
+            live.select(v, fx.Float32(0.0)) for v in _f32x8([xv[q] for q in range(4)])
+        ]
         parts.append((col, live, xs, _f32x8([wv[q] for q in range(4)])))
     sums = []
     for col, live, xs, _ in parts:
@@ -690,21 +824,37 @@ def qnorm_row(f, lane, a, row, valid, dests):
     rstd = fx.Float32(1.0) / fmath.sqrt(var)
     for col, live, xs, ws in parts:
         ys = [(xs[i] * rstd) * ws[i] for i in range(8)]
-        words = fx.Vector.from_elements([bf16_pair(ys[2 * q], ys[2 * q + 1]) for q in range(4)], fx.Float32).bitcast(fx.Int32)
-        yb = [bf_lo(words[q]) if h == 0 else bf_hi(words[q]) for q in range(4) for h in range(2)]
+        words = fx.Vector.from_elements(
+            [bf16_pair(ys[2 * q], ys[2 * q + 1]) for q in range(4)], fx.Float32
+        ).bitcast(fx.Int32)
+        yb = [
+            bf_lo(words[q]) if h == 0 else bf_hi(words[q])
+            for q in range(4)
+            for h in range(2)
+        ]
         amax = fx.Float32(0.0)
         for v in yb:
             amax = fx.max(amax, abs(v))
         amax = butterfly(amax, (1, 2), lambda u, v: fx.max(u, v))
         code = code_ceil(fx.max(amax, fx.Float32(1e-10)) * fx.Float32(1.0 / 448.0))
         mul = rcp_pow2(code)
-        q8 = [fp8_pack4(*[clamp_fp8(v * mul) for v in yb[4 * h : 4 * h + 4]]) for h in range(2)]
+        q8 = [
+            fp8_pack4(*[clamp_fp8(v * mul) for v in yb[4 * h : 4 * h + 4]])
+            for h in range(2)
+        ]
         ok = valid & live
         for r_q, r_s, drow, cm in dests:
             if ok:
-                bo.buffer_store(fx.Vector.from_elements(q8, fx.Int32), r_q, (drow * QR + col) // 4, cache_modifier=cm)
+                bo.buffer_store(
+                    fx.Vector.from_elements(q8, fx.Int32),
+                    r_q,
+                    (drow * QR + col) // 4,
+                    cache_modifier=cm,
+                )
             if ok & (lane % 4 == 0):
-                bo.buffer_store(fx.Int8(code), r_s, drow * (QR // 32) + col // 32, cache_modifier=cm)
+                bo.buffer_store(
+                    fx.Int8(code), r_s, drow * (QR // 32) + col // 32, cache_modifier=cm
+                )
 
 
 def _rsqrt(f, v):
@@ -740,7 +890,9 @@ def krope_row(f, lane, a, row, grow, valid, dests):
     xs, ws = [], []
     for k in range_constexpr(4):
         t = lane + 64 * k
-        xv = fx.Int32(bo.buffer_load(r_x, (row * QKV + QR) // 2 + t, vec_width=1, dtype=T.i32))
+        xv = fx.Int32(
+            bo.buffer_load(r_x, (row * QKV + QR) // 2 + t, vec_width=1, dtype=T.i32)
+        )
         wv = fx.Int32(bo.buffer_load(r_w, t, vec_width=1, dtype=T.i32))
         xs.append((bf_lo(xv), bf_hi(xv)))
         ws.append((bf_lo(wv), bf_hi(wv)))
@@ -750,7 +902,9 @@ def krope_row(f, lane, a, row, grow, valid, dests):
     for k in range_constexpr(4):
         x0, x1 = xs[k]
         sq = fma(x1, x1, x0 * x0)
-        warp.append(butterfly(sq, (16, 8, 4, 2, 1), add))  # lanes < 32: warp 2k, else 2k + 1
+        warp.append(
+            butterfly(sq, (16, 8, 4, 2, 1), add)
+        )  # lanes < 32: warp 2k, else 2k + 1
     # every lane the 8 warp sums
     ps = []
     for k in range_constexpr(4):
@@ -770,7 +924,9 @@ def krope_row(f, lane, a, row, grow, valid, dests):
         ok = valid
     # warp 7: lanes 32 .. 63 of k = 3, pair lane - 32 of the rotated dims
     pr = fx.min(fx.max(lane - 32, fx.Int32(0)), fx.Int32(31))
-    fr = fx.Vector(bo.buffer_load(rsrc(a["freqs"]), pos * ROPE + 2 * pr, vec_width=2, dtype=T.f32))
+    fr = fx.Vector(
+        bo.buffer_load(rsrc(a["freqs"]), pos * ROPE + 2 * pr, vec_width=2, dtype=T.f32)
+    )
     xr, xi = data[3]
     if const_expr(f.variant & 2):
         d0 = fma(-xi, fr[1], xr * fr[0])
@@ -787,16 +943,24 @@ def krope_row(f, lane, a, row, grow, valid, dests):
         amax = butterfly(fx.max(abs(x), abs(y)), (16, 8, 4, 2, 1), mx)
         scale_raw = fx.max(fx.Float32(1e-4), amax) / fx.Float32(448.0)
         bits = scale_raw.bitcast(fx.Int32)
-        e8 = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).select(fx.Int32(1), fx.Int32(0))
+        e8 = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).select(
+            fx.Int32(1), fx.Int32(0)
+        )
         inv = ((254 - e8) << 23).bitcast(fx.Float32)
-        w8 = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, clamp_fp8(x * inv), clamp_fp8(y * inv), fx.Int32(0), False))
+        w8 = fx.Int32(
+            rocdl.cvt_pk_fp8_f32(
+                T.i32, clamp_fp8(x * inv), clamp_fp8(y * inv), fx.Int32(0), False
+            )
+        )
         live = ok if k < 3 else ok & (lane < 32)
         t = lane + 64 * k
         for r_d, r_sc, cm in dests:
             if live:
                 bo.buffer_store(fx.Int16(w8), r_d, t, cache_modifier=cm)
             if live & ((lane % 32) == 0):
-                bo.buffer_store(fx.Int8(e8), r_sc, 2 * k + lane // 32, cache_modifier=cm)
+                bo.buffer_store(
+                    fx.Int8(e8), r_sc, 2 * k + lane // 32, cache_modifier=cm
+                )
 
 
 @flyc.jit
@@ -823,7 +987,15 @@ def row_cta(tid, j, p, a, own, phase, c, bases, rank):
     valid = row < ms
     if const_expr(p.gather):
         g = p.peer
-        qd = [(rsrc(bases[d] + fx.Int64(g.gq)), rsrc(bases[d] + fx.Int64(g.gqs)), grow, CM_SYS) for d in range(p.tp)]
+        qd = [
+            (
+                rsrc(bases[d] + fx.Int64(g.gq)),
+                rsrc(bases[d] + fx.Int64(g.gqs)),
+                grow,
+                CM_SYS,
+            )
+            for d in range(p.tp)
+        ]
         kd = []
         for d in range_constexpr(p.tp):
             rec = bases[d] + fx.Int64(g.gkv) + fx.Int64(grow) * fx.Int64(REC)
@@ -839,7 +1011,12 @@ def row_cta(tid, j, p, a, own, phase, c, bases, rank):
         gpu.barrier()
         if tid == 0:
             for d in range_constexpr(p.tp):
-                bo.buffer_store(phase, rsrc(bases[d]), p.peer.gflag // 4 + rank * GROW_CTAS + j, cache_modifier=CM_SYS)
+                bo.buffer_store(
+                    phase,
+                    rsrc(bases[d]),
+                    p.peer.gflag // 4 + rank * GROW_CTAS + j,
+                    cache_modifier=CM_SYS,
+                )
     stamp(c, MARKS["row"] + 3)
 
 
@@ -850,7 +1027,9 @@ def _await_rows(c, lane, p, own, local, lo, count, most, phase):
     per = _cdiv(most, 64)
     rows = [lo + fx.min(lane * per + i, count - 1) for i in range(per)]
     if const_expr(not p.gather):
-        _await_ctas(c, lane, own, [p.bases["row"] + r // ROWS_A_CTA for r in rows], phase, 7)
+        _await_ctas(
+            c, lane, own, [p.bases["row"] + r // ROWS_A_CTA for r in rows], phase, 7
+        )
         return
     n = p.seam_rows
     r_g = rsrc(local + fx.Int64(p.peer.gflag))
@@ -858,7 +1037,14 @@ def _await_rows(c, lane, p, own, local, lo, count, most, phase):
 
     def load_all():
         return fx.Vector.from_elements(
-            [fx.Int32(bo.buffer_load(r_g, i, vec_width=1, dtype=T.i32, cache_modifier=CM_SYS)) for i in idx],
+            [
+                fx.Int32(
+                    bo.buffer_load(
+                        r_g, i, vec_width=1, dtype=T.i32, cache_modifier=CM_SYS
+                    )
+                )
+                for i in idx
+            ],
             fx.Int32,
         )
 
@@ -884,8 +1070,14 @@ def rec_cta(tid, j, p, a, own, local, phase, c):
     ok = ok & (j * ROWS_A_CTA + wave < p.m)
     rec = rsrc(local + fx.Int64(p.peer.gkv) + fx.Int64(row) * fx.Int64(REC))
     pc = fx.min(lane, KV_DATA // 16 - 1)
-    v = fx.Vector(bo.buffer_load(rec, 4 * pc, vec_width=4, dtype=T.i32, cache_modifier=CM_SYS))
-    sv = fx.Vector(bo.buffer_load(rec, KV_DATA // 4, vec_width=2, dtype=T.i32, cache_modifier=CM_SYS))
+    v = fx.Vector(
+        bo.buffer_load(rec, 4 * pc, vec_width=4, dtype=T.i32, cache_modifier=CM_SYS)
+    )
+    sv = fx.Vector(
+        bo.buffer_load(
+            rec, KV_DATA // 4, vec_width=2, dtype=T.i32, cache_modifier=CM_SYS
+        )
+    )
     if ok & (lane < KV_DATA // 16):
         bo.buffer_store(v, r_d, 4 * lane)
     if ok & (lane == 0):
@@ -911,9 +1103,14 @@ def store_out_rope(tid, tl, acc, n, m, m0, n0, out, lds, freqs, pos):
             row = wy * tm + 16 * a_ + lane % 16
             col = wx * tn + 16 * b_ + 4 * (lane // 16)
             v = acc[a_][b_]
-            pk = fx.Vector.from_elements([v[0], v[1], v[2], v[3]], fx.Float32).to(fx.BFloat16)
+            pk = fx.Vector.from_elements([v[0], v[1], v[2], v[3]], fx.Float32).to(
+                fx.BFloat16
+            )
             piece = (col // 8) ^ (row % swz)
-            fx.ptr_store(pk.bitcast(fx.Int32), lds + row * (pieces * 4) + piece * 4 + (col % 8) // 2)
+            fx.ptr_store(
+                pk.bitcast(fx.Int32),
+                lds + row * (pieces * 4) + piece * 4 + (col % 8) // 2,
+            )
     f8._step_barrier(0)
     r_o = rsrc(out, m * n * 2)
     r_f, r_p = rsrc(freqs), rsrc(pos)
@@ -924,12 +1121,25 @@ def store_out_rope(tid, tl, acc, n, m, m0, n0, out, lds, freqs, pos):
         if const_expr(tot % tl.cthreads):
             idx = fx.min(idx, tot - 1)
         row, cp = idx // pieces, idx % pieces
-        v = fx.Vector(fx.ptr_load(lds + row * (pieces * 4) + (cp ^ (row % swz)) * 4, result_type=v4))
+        v = fx.Vector(
+            fx.ptr_load(
+                lds + row * (pieces * 4) + (cp ^ (row % swz)) * 4, result_type=v4
+            )
+        )
         hc = (n0 + 8 * cp) % HD
         rot = hc >= NOPE
         pr = fx.max(hc - NOPE, fx.Int32(0)) // 2  # the piece's first pair
-        ps = fx.Int32(bo.buffer_load(r_p, 2 * fx.min(m0 + row, m - 1), vec_width=1, dtype=T.i32))
-        cs = [fx.Vector(bo.buffer_load(r_f, ps * ROPE + 2 * pr + 4 * h, vec_width=4, dtype=T.f32)) for h in range(2)]
+        ps = fx.Int32(
+            bo.buffer_load(r_p, 2 * fx.min(m0 + row, m - 1), vec_width=1, dtype=T.i32)
+        )
+        cs = [
+            fx.Vector(
+                bo.buffer_load(
+                    r_f, ps * ROPE + 2 * pr + 4 * h, vec_width=4, dtype=T.f32
+                )
+            )
+            for h in range(2)
+        ]
         outw = []
         for q in range_constexpr(4):
             qx, qy = bf_lo(v[q]), bf_hi(v[q])
@@ -938,7 +1148,11 @@ def store_out_rope(tid, tl, acc, n, m, m0, n0, out, lds, freqs, pos):
             ri = qx * sin_v
             w = bf16_pair(fma(qx, cos_v, rr), fma(qy, cos_v, ri)).bitcast(fx.Int32)
             outw.append(rot.select(w, fx.Int32(v[q])))
-        bo.buffer_store(fx.Vector.from_elements(outw, fx.Int32), r_o, ((m0 + row) * n + n0 + 8 * cp) // 2)
+        bo.buffer_store(
+            fx.Vector.from_elements(outw, fx.Int32),
+            r_o,
+            ((m0 + row) * n + n0 + 8 * cp) // 2,
+        )
 
 
 @flyc.jit
@@ -960,7 +1174,9 @@ def wqb_cta(tid, j, p, a, lds, own, local, phase, c):
         xq, xs = local + fx.Int64(p.peer.gq), local + fx.Int64(p.peer.gqs)
     else:
         xq, xs = a["qq"], a["qs"]
-    acc = f8.gemm_task(tid, tl, n, QR, ms, m0, n0, split, xq, xs, a["wqb"], a["wqb_s"], lds)
+    acc = f8.gemm_task(
+        tid, tl, n, QR, ms, m0, n0, split, xq, xs, a["wqb"], a["wqb_s"], lds
+    )
     stamp(c, MARKS["wqb"] + 2)
     store_out_rope(tid, tl, acc, n, ms, m0, n0, a["q_out"], lds, a["freqs"], a["pos"])
     stamp(c, MARKS["wqb"] + 3)
@@ -980,7 +1196,10 @@ def stages(p: Plan, name: str) -> dict:
     ranges = []
     if p.sum_tasks:
         ranges.append(("ar", 0, MARKS["ar"]))
-    ranges += [("seama", b["seama"], MARKS["seama"]), ("seama", b["seama"] + s1, MARKS["seama_row"])]
+    ranges += [
+        ("seama", b["seama"], MARKS["seama"]),
+        ("seama", b["seama"] + s1, MARKS["seama_row"]),
+    ]
     if p.front is not None:
         ranges += [("qkv", b["qkv"], MARKS["qkv"]), ("qnorm", b["row"], MARKS["row"])]
         if p.gather:
@@ -1111,8 +1330,24 @@ def build(p: Plan, timeline: bool = False):
                 stamp(c, MARKS["ar"])
                 stamp(c, MARKS["ar"] + 1)
                 r_so = rsrc(local + fx.Int64(p.peer.sown))
-                sphase = 1 + fx.Int32(bo.buffer_load(r_so, bid, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
-                sum_task(tid, p, bid, x_in, peer_bases(peers, p.tp), local, scratch + off("pushed"), rank, phase, sphase, c)
+                sphase = 1 + fx.Int32(
+                    bo.buffer_load(
+                        r_so, bid, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+                    )
+                )
+                sum_task(
+                    tid,
+                    p,
+                    bid,
+                    x_in,
+                    peer_bases(peers, p.tp),
+                    local,
+                    scratch + off("pushed"),
+                    rank,
+                    phase,
+                    sphase,
+                    c,
+                )
                 rocdl.s_waitcnt(vmcnt=0)
                 gpu.barrier()
                 if tid == 0:
@@ -1141,7 +1376,17 @@ def build(p: Plan, timeline: bool = False):
             if (bid >= b["qkv"]) & (bid < b["row"]):
                 qkv_cta(tid, bid - b["qkv"], p, fa, wl, own, phase, c)
             if (bid >= b["row"]) & (bid < b["row"] + _cdiv(p.seam_rows, ROWS_A_CTA)):
-                row_cta(tid, bid - b["row"], p, fa, own, phase, c, peer_bases(peers, p.tp) if p.gather else None, rank)
+                row_cta(
+                    tid,
+                    bid - b["row"],
+                    p,
+                    fa,
+                    own,
+                    phase,
+                    c,
+                    peer_bases(peers, p.tp) if p.gather else None,
+                    rank,
+                )
             if const_expr(p.gather):
                 if (bid >= b["rec"]) & (bid < b["rec"] + _cdiv(p.m, ROWS_A_CTA)):
                     rec_cta(tid, bid - b["rec"], p, fa, own, local, phase, c)
@@ -1164,9 +1409,38 @@ def build(p: Plan, timeline: bool = False):
     ):  # fmt: skip
         _ = keyed
         spana_kernel(
-            x_in, scratch, peers, local, rank, res, post_in, comb_in, pre_in, fn, hc_scale,
-            hc_base, norm_w, res_out, normed, q, qs, pre_out, post_out, comb_out, wqkv,
-            wqkv_s, qn_w, kvn_w, wqb, wqb_s, freqs, pos, out_loc, kvcache, q_out, work,
+            x_in,
+            scratch,
+            peers,
+            local,
+            rank,
+            res,
+            post_in,
+            comb_in,
+            pre_in,
+            fn,
+            hc_scale,
+            hc_base,
+            norm_w,
+            res_out,
+            normed,
+            q,
+            qs,
+            pre_out,
+            post_out,
+            comb_out,
+            wqkv,
+            wqkv_s,
+            qn_w,
+            kvn_w,
+            wqb,
+            wqb_s,
+            freqs,
+            pos,
+            out_loc,
+            kvcache,
+            q_out,
+            work,
         ).launch(grid=(p.grid,), block=(THREADS,), stream=stream)
 
     _BUILDS[key] = launch
@@ -1204,11 +1478,28 @@ def peer_layout(tp: int, plans: dict) -> tuple[int, dict]:
     ats = {}
     for key in sorted(plans):
         n = plans[key].sum_flags
-        ats[key] = (off, off + 4 * tp * n, off + 8 * tp * n, off + 8 * tp * n + 4 * tp * GROW_CTAS)
+        ats[key] = (
+            off,
+            off + 4 * tp * n,
+            off + 8 * tp * n,
+            off + 8 * tp * n + 4 * tp * GROW_CTAS,
+        )
         off = _cdiv(off + 8 * tp * n + 4 * tp * GROW_CTAS + 4 * n, LINE) * LINE
     out = {
         key: msgspec.structs.replace(
-            p, peer=PeerAt(slot, x, ats[key][0], ats[key][1], off, gq, gqs, gkv, ats[key][2], ats[key][3])
+            p,
+            peer=PeerAt(
+                slot,
+                x,
+                ats[key][0],
+                ats[key][1],
+                off,
+                gq,
+                gqs,
+                gkv,
+                ats[key][2],
+                ats[key][3],
+            ),
         )
         if p.mode is not None or p.gather
         else p

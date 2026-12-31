@@ -46,8 +46,9 @@ import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common.ops import (
@@ -70,7 +71,6 @@ from sgl_amd_mono.common.plan import (
     pair_layout,
 )
 from sgl_amd_mono.common.sync import _SCOPE_CM, Mailbox, _spin, sreg
-from sgl_amd_mono.kimi_k3.gfx950.attention import kda as _kda
 from sgl_amd_mono.kimi_k3.gfx950.attention.kda import (
     BETA_0,
     CONV_W,
@@ -79,7 +79,16 @@ from sgl_amd_mono.kimi_k3.gfx950.attention.kda import (
     NPROJ,
     ld_f32,
 )
-from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HD, HIDDEN, LOG2E, NA, NH, PROJ, ROWS
+from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
+    COLS,
+    HD,
+    HIDDEN,
+    LOG2E,
+    NA,
+    NH,
+    PROJ,
+    ROWS,
+)
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     AUX_ROW,
     bf16r,
@@ -254,7 +263,11 @@ def load_words(a, idxs):
         for i in idxs:
             v = fx.Vector(
                 bo.buffer_load(
-                    rsrc(a.value), fx.Int32(i) * 4, vec_width=4, dtype=T.i32, cache_modifier=cm
+                    rsrc(a.value),
+                    fx.Int32(i) * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=cm,
                 )
             )
             ws += [v[e] for e in range(4)]
@@ -392,7 +405,14 @@ def _slot_w(c):
 def gemv_loop(c):
     """This CTA's run of units (set of groups, K step): the waves' partial
     sums of its one or two pieces -> LDS."""
-    tid, lane, wave, nt, d, bid = c["tid"], c["lane"], c["wave"], c["T"], c["D"], c["bid"]
+    tid, lane, wave, nt, d, bid = (
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["T"],
+        c["D"],
+        c["bid"],
+    )
     u0, u1 = uniform(_u0(bid)), uniform(_u0(bid + 1))
     red = c["red"]
     slot_w = _slot_w(c)
@@ -408,7 +428,9 @@ def gemv_loop(c):
             for tt in range_constexpr(nt):
                 fx.ptr_store(
                     acc[gs][tt],
-                    red + slot * slot_w + (((gs * nt + tt) * WAVES + wave) * 64 + lane) * 4,
+                    red
+                    + slot * slot_w
+                    + (((gs * nt + tt) * WAVES + wave) * 64 + lane) * 4,
                 )
 
     # the KDA task's slot and window row: loaded ahead of the stream, read once
@@ -449,12 +471,16 @@ def gemv_loop(c):
                 spill(0)
             for gs in range_constexpr(G):
                 for tt in range_constexpr(nt):
-                    acc[gs][tt] = cross.select(fx.Vector.filled(4, 0.0, fx.Float32), acc[gs][tt])
+                    acc[gs][tt] = cross.select(
+                        fx.Vector.filled(4, 0.0, fx.Float32), acc[gs][tt]
+                    )
         for q in range_constexpr(KSTEP // 32):
             for tt in range_constexpr(nt):
                 xb = xs[tt][q].bitcast(fx.BFloat16)
                 for gs in range_constexpr(G):
-                    acc[gs][tt] = mfma_bf16(ws[gs][q].bitcast(fx.BFloat16), xb, acc[gs][tt])
+                    acc[gs][tt] = mfma_bf16(
+                        ws[gs][q].bitcast(fx.BFloat16), xb, acc[gs][tt]
+                    )
         rocdl.sched_barrier(0)
     spill(1)
     lds_barrier()
@@ -483,7 +509,9 @@ def gemv_emit(c):
         base = slot * (slot_w // 256) + (gs * nt + tok // 16) * WAVES
         tot = fx.Float32(0.0)
         for w in range_constexpr(WAVES):
-            tot = tot + fx.ptr_load(red + (((base + w) * 64 + 16 * (r // 4) + tok % 16) * 4 + r % 4))
+            tot = tot + fx.ptr_load(
+                red + (((base + w) * 64 + 16 * (r // 4) + tok % 16) * 4 + r % 4)
+            )
         return tot
 
     es = [fx.min(tid + THREADS * it, n - 1) for it in range(per)]
@@ -491,7 +519,9 @@ def gemv_emit(c):
 
     def pieces(slot, it):
         gs, r, q = cs[it]
-        return [piece_sum(slot, gs, r, q * L + j) for j in range(L)] + [fx.Float32(0.0)] * (WT - L)
+        return [piece_sum(slot, gs, r, q * L + j) for j in range(L)] + [
+            fx.Float32(0.0)
+        ] * (WT - L)
 
     # the head's first poll of the set's later pieces goes out before the
     # task's inputs (loads return in order)
@@ -572,14 +602,18 @@ def gemm_pass(c, p):
 
     def xres(i):
         live = unit(i)[2]
-        return rsrc(c["args"]["x"], live.select(fx.Int64(nt * 16 * HIDDEN * 2), fx.Int64(0)))
+        return rsrc(
+            c["args"]["x"], live.select(fx.Int64(nt * 16 * HIDDEN * 2), fx.Int64(0))
+        )
 
     zero = fx.Vector.filled(4, 0.0, fx.Float32)
     acc = [[zero for _ in range(npt)] for _ in range(G)]
     la = xla(npt)
     park = npt <= CHUNK_T  # a crossing run's first piece waits in LDS
     wq = {i: _wloads(c, *unit(i)) for i in range(min(d, NMAX))}
-    seq = [(i, q, tt) for i in range(NMAX) for q in range(KSTEP // 32) for tt in range(npt)]
+    seq = [
+        (i, q, tt) for i in range(NMAX) for q in range(KSTEP // 32) for tt in range(npt)
+    ]
     xr = [xres(i) for i in range(NMAX)]
     xq = {}
 
@@ -630,7 +664,8 @@ def gemm_store(c, acc, t0, nt):
     for gs in range_constexpr(G):
         for tl in range_constexpr(nt):
             fx.ptr_store(
-                acc[gs][t0 + tl], red + (((gs * CHUNK_T + tl) * WAVES + wave) * 64 + lane) * 4
+                acc[gs][t0 + tl],
+                red + (((gs * CHUNK_T + tl) * WAVES + wave) * 64 + lane) * 4,
             )
 
 
@@ -693,7 +728,9 @@ def gemm_fold(c, acc, p, last):
                 gs, tl = blk // ntc, blk % ntc
                 for k in range_constexpr(4):
                     fx.ptr_store(
-                        tot[k], red + ((gs * ROWS + 4 * (ln // 16) + k) * SP + 16 * tl + ln % 16)
+                        tot[k],
+                        red
+                        + ((gs * ROWS + 4 * (ln // 16) + k) * SP + 16 * tl + ln % 16),
                     )
         lds_barrier()
         if const_expr(last and t0 + ntc == npt):
@@ -704,7 +741,9 @@ def gemm_fold(c, acc, p, last):
             gs, r, rq = e // (ROWS * rqc), e % ROWS, (e // ROWS) % rqc
             q = p * (PASS_T * 16 // L) + ch * rqc + rq
             ok = (tid + THREADS * it < items) & (q < R)
-            v = [fx.ptr_load(red + ((gs * ROWS + r) * SP + rq * L + j)) for j in range(L)]
+            v = [
+                fx.ptr_load(red + ((gs * ROWS + r) * SP + rq * L + j)) for j in range(L)
+            ]
             v += [fx.Float32(0.0)] * (WT - L)
             ge = gs * (ROWS * rmax) + fx.min(q, R - 1) * ROWS + r
             pub = (ok & ~head) if last else ok
@@ -731,7 +770,9 @@ def gemm_head(c, held, head, crosses, pa, n):
     two = (bid + 2 < BLOCKS) & (_u0(bid + 2) < (ph + 1) * HSTEPS)
     nb2 = two.select(nb2, nb1)
     if head:
-        pidx = [(nb * n + h[2]) * 2 + hh for h in held for nb in (nb1, nb2) for hh in (0, 1)]
+        pidx = [
+            (nb * n + h[2]) * 2 + hh for h in held for nb in (nb1, nb2) for hh in (0, 1)
+        ]
         got = poll_words(c["part"], pidx, tag)
         stamp(c["on"], c["tls"], c["tid"], 12)
         for k in range_constexpr(len(held)):
@@ -788,7 +829,9 @@ def task_pre(c):
         tc = uniform(fx.min(t, ntasks - 1))
         req = tc // NH
         idx = [
-            uniform(fx.Int32(bo.buffer_load(rsrc(a[nm]), req, vec_width=1, dtype=T.i32)))
+            uniform(
+                fx.Int32(bo.buffer_load(rsrc(a[nm]), req, vec_width=1, dtype=T.i32))
+            )
             for nm in ("st_idx", "win_row")
         ]
         k_ = kda_pre(c, req, tc % NH, hf, has, idx[0], idx[1], split)
@@ -828,7 +871,9 @@ def _conv_silu(seq, cw, j):
 
 
 def _dpp_add(v, ctrl):
-    moved = fx.Int32(update_dpp_i32(fx.Int32(0), v.bitcast(fx.Int32), ctrl, 0xF, 0xF, False))
+    moved = fx.Int32(
+        update_dpp_i32(fx.Int32(0), v.bitcast(fx.Int32), ctrl, 0xF, 0xF, False)
+    )
     return v + moved.bitcast(fx.Float32)
 
 
@@ -862,13 +907,18 @@ def kda_pre(c, req, h, hf, has, slot0, w_row, split=True):
         fx.Vector(
             bo.buffer_load(
                 rsrc(a["w_fb"], has.select(fx.Int64(PROJ * HD * 2), fx.Int64(0))),
-                fbw + 4 * q, vec_width=4, dtype=T.i32,
+                fbw + 4 * q,
+                vec_width=4,
+                dtype=T.i32,
             )
         )
         for q in range(4)
     ]
     a_log = ld_f32(a["a_log"], h)
-    dtb = [ld_f32(a["dt_bias"], h * HD + wave * 16 + 4 * (lane // 16) + i) for i in range(4)]
+    dtb = [
+        ld_f32(a["dt_bias"], h * HD + wave * 16 + 4 * (lane // 16) + i)
+        for i in range(4)
+    ]
     lpr = HD // kp  # lanes a state row
     rpt = (HALF if split else HD) * HD // (THREADS * kp)  # state rows a thread
     grp, k0 = tid // lpr, (tid % lpr) * kp
@@ -893,13 +943,16 @@ def kda_pre(c, req, h, hf, has, slot0, w_row, split=True):
     chan = part * PROJ + h * HD + d
     cs = a["conv_st"] + fx.Int64(sl) * fx.Int64(a["cs_seq"]) * 2
     co = chan * a["cs_dim"]
-    cw = fx.Vector(bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32))
+    cw = fx.Vector(
+        bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32)
+    )
     win = [
         bo.buffer_load(rsrc(cs), co + j * a["cs_tok"], vec_width=1, dtype=T.bf16)
         for j in range(CONV_W - 1)
     ]
     on_w = [
-        bo.buffer_load(rsrc(a["on_w"]), lane + 64 * u, vec_width=1, dtype=T.bf16) for u in range(2)
+        bo.buffer_load(rsrc(a["on_w"]), lane + 64 * u, vec_width=1, dtype=T.bf16)
+        for u in range(2)
     ]
     stamp(c["on"], c["tls"], tid, 3)
     return dict(
@@ -945,7 +998,12 @@ def kda_task(c, task, req, h, hf, k):
     jn = fx.min(wave, L - 1)
     got = poll_words(
         c["proj"],
-        [pr + chan, pr + FA_0 + tid % HD, pr + BETA_0 + h, pr + G2_0 + h * HD + tid % HD],
+        [
+            pr + chan,
+            pr + FA_0 + tid % HD,
+            pr + BETA_0 + h,
+            pr + G2_0 + h * HD + tid % HD,
+        ],
         c["tag"],
     )
     xv, fav, bvs, g2v = (bf16_words(g) for g in got)
@@ -963,7 +1021,9 @@ def kda_task(c, task, req, h, hf, k):
     if live & (tid < 3 * HD) & mine:
         if w_row >= 0:
             # token j's window: the CONV_W - 1 inputs after its first
-            wb = rsrc(a["conv_win"] + fx.Int64(fx.max(w_row, 0)) * fx.Int64(a["cw_seq"]) * 2)
+            wb = rsrc(
+                a["conv_win"] + fx.Int64(fx.max(w_row, 0)) * fx.Int64(a["cw_seq"]) * 2
+            )
             for j in range_constexpr(L):
                 for q in range_constexpr(CONV_W - 1):
                     bo.buffer_store(
@@ -975,7 +1035,9 @@ def kda_task(c, task, req, h, hf, k):
             if part == u:
                 rres = rsrc(a[rk] + fx.Int64(sl) * fx.Int64(a[seq_]) * 2)
                 for j in range_constexpr(L):
-                    bo.buffer_store(outs[j].to(fx.BFloat16), rres, (h * ring_len + j) * HD + d)
+                    bo.buffer_store(
+                        outs[j].to(fx.BFloat16), rres, (h * ring_len + j) * HD + d
+                    )
     if tid < 3 * HD:
         for j in range_constexpr(L):
             if part < 2:
@@ -991,7 +1053,9 @@ def kda_task(c, task, req, h, hf, k):
         fx.ptr_store(b, beta + tid)
         if live & first:
             bo.buffer_store(
-                b, rsrc(a["ring_b"] + fx.Int64(sl) * fx.Int64(a["rb_seq"]) * 4), h * ring_len + tid
+                b,
+                rsrc(a["ring_b"] + fx.Int64(sl) * fx.Int64(a["rb_seq"]) * 4),
+                h * ring_len + tid,
             )
     lds_barrier()
     stamp(c["on"], c["tls"], tid, 5)
@@ -1036,7 +1100,9 @@ def kda_task(c, task, req, h, hf, k):
     def lds_pairs(at):
         out = []
         for q in range_constexpr(kp // 4):
-            v = fx.Vector(fx.ptr_load(at + 4 * q, result_type=fx.Vector.make_type(4, fx.Float32)))
+            v = fx.Vector(
+                fx.ptr_load(at + 4 * q, result_type=fx.Vector.make_type(4, fx.Float32))
+            )
             out += [v2(v[0], v[1]), v2(v[2], v[3])]
         return out
 
@@ -1061,7 +1127,9 @@ def kda_task(c, task, req, h, hf, k):
             vn = (vs[i] - u) * bj
             vn2 = v2(vn, vn)
             s_ = [fmath.fma(kv[e], vn2, s_[e]) for e in range(kp // 2)]
-            os_.append(live.select(bf16r(group_sum(dot2(s_, qv), lpr)), fx.Float32(0.0)))
+            os_.append(
+                live.select(bf16r(group_sum(dot2(s_, qv), lpr)), fx.Float32(0.0))
+            )
             sp[i] = s_
     if tid % lpr == 0:
         for j in range_constexpr(L):
@@ -1075,10 +1143,14 @@ def kda_task(c, task, req, h, hf, k):
         if tid < OXW:
             fs = [3 * tid + e for e in range(3)]
             mine_o = [
-                fx.ptr_load(ol + (fx.min(f // HALF, L - 1) * HD + hf * HALF + f % HALF)) for f in fs
+                fx.ptr_load(ol + (fx.min(f // HALF, L - 1) * HD + hf * HALF + f % HALF))
+                for f in fs
             ]
             put_word(
-                c["ox"], (task * 2 + hf) * OXW + tid, [v.bitcast(fx.Int32) for v in mine_o], c["tag"]
+                c["ox"],
+                (task * 2 + hf) * OXW + tid,
+                [v.bitcast(fx.Int32) for v in mine_o],
+                c["tag"],
             )
             gox = poll_words(c["ox"], [(task * 2 + 1 - hf) * OXW + tid], c["tag"])[0]
             for e in range_constexpr(3):
@@ -1086,7 +1158,8 @@ def kda_task(c, task, req, h, hf, k):
                 if f // HALF < L:
                     fx.ptr_store(
                         gox[e].bitcast(fx.Float32),
-                        ol + (fx.min(f // HALF, L - 1) * HD + (1 - hf) * HALF + f % HALF),
+                        ol
+                        + (fx.min(f // HALF, L - 1) * HD + (1 - hf) * HALF + f % HALF),
                     )
     lds_barrier()
     if const_expr(c["debug"]):
@@ -1139,7 +1212,6 @@ def kda_task(c, task, req, h, hf, k):
 _BUILDS: dict = {}
 
 
-
 class KdaLdsTypes(NamedTuple):
     smem: Any
     role: Any
@@ -1155,7 +1227,9 @@ def lds_types(key: KdaWideBuild) -> KdaLdsTypes:
 
     @fx.struct
     class GemvLds:
-        red: fx.Array[fx.Float32, (G * CHUNK_T if gemm else 2 * G * nt) * WAVES * 64 * 4, 16]
+        red: fx.Array[
+            fx.Float32, (G * CHUNK_T if gemm else 2 * G * nt) * WAVES * 64 * 4, 16
+        ]
 
     # the seam's sources as packed bf16 pairs (exact: every source is bf16)
     @fx.struct
@@ -1188,12 +1262,49 @@ def lds_types(key: KdaWideBuild) -> KdaLdsTypes:
 
 
 KDA_ARGS = (
-    "x", "w_in", "w_fb", "conv_w", "conv_st", "a_log", "dt_bias", "on_w", "rstate",
-    "st_idx", "win_row", "conv_win", "ring_k", "ring_v", "ring_g", "ring_b",
-    "core_out", "proj_dbg", "o_dbg", "cs_seq", "cs_dim", "cs_tok", "rs_seq",
-    "cw_seq", "cw_tok", "cw_q", "rk_seq", "rv_seq", "rg_seq", "rb_seq", "ring_len",
-    "layer", "epoch", "tl", "prefix", "blocks", "blk_sm", "blk_sr", "ares_nw",
-    "ares_qk", "in_nw", "reqs", "aux",
+    "x",
+    "w_in",
+    "w_fb",
+    "conv_w",
+    "conv_st",
+    "a_log",
+    "dt_bias",
+    "on_w",
+    "rstate",
+    "st_idx",
+    "win_row",
+    "conv_win",
+    "ring_k",
+    "ring_v",
+    "ring_g",
+    "ring_b",
+    "core_out",
+    "proj_dbg",
+    "o_dbg",
+    "cs_seq",
+    "cs_dim",
+    "cs_tok",
+    "rs_seq",
+    "cw_seq",
+    "cw_tok",
+    "cw_q",
+    "rk_seq",
+    "rv_seq",
+    "rg_seq",
+    "rb_seq",
+    "ring_len",
+    "layer",
+    "epoch",
+    "tl",
+    "prefix",
+    "blocks",
+    "blk_sm",
+    "blk_sr",
+    "ares_nw",
+    "ares_qk",
+    "in_nw",
+    "reqs",
+    "aux",
 )  # kda_body's ``args``: the kernel's parameters but its scratch
 
 
@@ -1211,25 +1322,60 @@ def kda_body(key: KdaWideBuild, smem, role, scratch, args: dict) -> None:
     gemm = is_gemm(key)
     nt = tiles(key)
     if gemm:
-        assert not key.front and (16 * CHUNK_T) % L == 0, "the GEMM form: no front, whole requests a fold"
+        assert not key.front and (16 * CHUNK_T) % L == 0, (
+            "the GEMM form: no front, whole requests a fold"
+        )
     else:
         assert 2 * 8 * ((ntasks + 7) // 8) <= BLOCKS - TASK0, "a KDA task half a CTA"
     lay = scratch_layout(key)
     ns = key.nblocks + 1
-    assert not key.front or (key.nblocks >= 1 and s <= NA), "the front's gate runs token t on CTA t"
+    assert not key.front or (key.nblocks >= 1 and s <= NA), (
+        "the front's gate runs token t on CTA t"
+    )
 
     a_ = args
-    x, w_in, w_fb, conv_w, conv_st = a_["x"], a_["w_in"], a_["w_fb"], a_["conv_w"], a_["conv_st"]
+    x, w_in, w_fb, conv_w, conv_st = (
+        a_["x"],
+        a_["w_in"],
+        a_["w_fb"],
+        a_["conv_w"],
+        a_["conv_st"],
+    )
     a_log, dt_bias, on_w, rstate = a_["a_log"], a_["dt_bias"], a_["on_w"], a_["rstate"]
     st_idx, win_row, conv_win = a_["st_idx"], a_["win_row"], a_["conv_win"]
-    ring_k, ring_v, ring_g, ring_b = a_["ring_k"], a_["ring_v"], a_["ring_g"], a_["ring_b"]
+    ring_k, ring_v, ring_g, ring_b = (
+        a_["ring_k"],
+        a_["ring_v"],
+        a_["ring_g"],
+        a_["ring_b"],
+    )
     core_out, proj_dbg, o_dbg = a_["core_out"], a_["proj_dbg"], a_["o_dbg"]
-    cs_seq, cs_dim, cs_tok, rs_seq = a_["cs_seq"], a_["cs_dim"], a_["cs_tok"], a_["rs_seq"]
+    cs_seq, cs_dim, cs_tok, rs_seq = (
+        a_["cs_seq"],
+        a_["cs_dim"],
+        a_["cs_tok"],
+        a_["rs_seq"],
+    )
     cw_seq, cw_tok, cw_q = a_["cw_seq"], a_["cw_tok"], a_["cw_q"]
-    rk_seq, rv_seq, rg_seq, rb_seq = a_["rk_seq"], a_["rv_seq"], a_["rg_seq"], a_["rb_seq"]
+    rk_seq, rv_seq, rg_seq, rb_seq = (
+        a_["rk_seq"],
+        a_["rv_seq"],
+        a_["rg_seq"],
+        a_["rb_seq"],
+    )
     ring_len, layer, epoch, tl = a_["ring_len"], a_["layer"], a_["epoch"], a_["tl"]
-    prefix, blocks, blk_sm, blk_sr = a_["prefix"], a_["blocks"], a_["blk_sm"], a_["blk_sr"]
-    ares_nw, ares_qk, in_nw, reqs = a_["ares_nw"], a_["ares_qk"], a_["in_nw"], a_["reqs"]
+    prefix, blocks, blk_sm, blk_sr = (
+        a_["prefix"],
+        a_["blocks"],
+        a_["blk_sm"],
+        a_["blk_sr"],
+    )
+    ares_nw, ares_qk, in_nw, reqs = (
+        a_["ares_nw"],
+        a_["ares_qk"],
+        a_["in_nw"],
+        a_["reqs"],
+    )
     aux = a_["aux"]
     core_box = args.get("core_box")
     assert core_box is None or not is_gemm(key), "a core box: the first form"
@@ -1365,12 +1511,13 @@ def kda_body(key: KdaWideBuild, smem, role, scratch, args: dict) -> None:
         tc = uniform(fx.min(t, ntasks - 1))
         c["req"] = tc // NH
         gemv_loop(c)
-        c["pre"] = lambda: kda_pre(c, tc // NH, tc % NH, hf, has, c["slot0"], c["w_row"])
+        c["pre"] = lambda: kda_pre(
+            c, tc // NH, tc % NH, hf, has, c["slot0"], c["w_row"]
+        )
         gemv_emit(c)
         if has:
             kda_task(c, tc, tc // NH, tc % NH, hf, c["k"])
     stamp_flush(key.timeline, smem.tls.ptr, tl, tid, bid, TL_POINTS)
-
 
 
 def build(key: KdaWideBuild):
@@ -1568,7 +1715,11 @@ def launch_values(
     s, L = key.tokens, key.qlen
     R = st_idx.numel()
     assert R <= gemm_reqs(key) and (is_gemm(key) or R == s // L)
-    assert x.shape == (16 * tiles(key), HIDDEN) and x.dtype == torch.bfloat16 and x.is_contiguous()
+    assert (
+        x.shape == (16 * tiles(key), HIDDEN)
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    )
     assert w_in.shape == (NPROJ, HIDDEN) and w_in.is_contiguous()
     assert rstate.dtype == torch.float32 and rstate[0].numel() == NH * HD * HD
     assert rstate[0].is_contiguous()
@@ -1580,7 +1731,9 @@ def launch_values(
     rk, rv, rg, rb = ring
     ring_len = rk.shape[2]
     assert ring_len >= L
-    assert rk.dtype == rv.dtype == torch.bfloat16 and rg.dtype == rb.dtype == torch.float32
+    assert (
+        rk.dtype == rv.dtype == torch.bfloat16 and rg.dtype == rb.dtype == torch.float32
+    )
     for t in (rk, rv, rg):
         assert t.shape[1:] == (NH, ring_len, HD) and t[0].is_contiguous()
     assert rb.shape[1:] == (NH, ring_len) and rb[0].is_contiguous()

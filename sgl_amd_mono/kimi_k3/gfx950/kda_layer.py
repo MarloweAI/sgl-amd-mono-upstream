@@ -23,8 +23,8 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import flydsl.compiler as flyc
-import msgspec
 import flydsl.expr as fx
+import msgspec
 import torch
 from flydsl.expr import gpu
 from flydsl.expr.typing import Int32, Int64
@@ -128,7 +128,8 @@ def build(key: KdaLayerBuild):
 
     keyed = key_tuple(key, SOURCES)
     name = (
-        f"k3_mono_kda_layer_s{s}_" + (f"f{akey.nblocks}" if akey.front else "x")
+        f"k3_mono_kda_layer_s{s}_"
+        + (f"f{akey.nblocks}" if akey.front else "x")
         + (f"a{akey.aux_slot}" if akey.aux_slot >= 0 else "")
         + f"_k{kkey.nblocks}"
         f"_t{int(akey.timeline)}{int(kkey.timeline)}_o{kkey.opt}"
@@ -166,7 +167,10 @@ def build(key: KdaLayerBuild):
         )  # fmt: skip
         args = dict(zip(kw.KDA_ARGS, params))
         # each task's box holds K2's tag once its core rows are stored
-        args["core_box"] = (sreg(k_scratch, cbox_off, "cbox"), step_tag(k_epoch, k_layer))
+        args["core_box"] = (
+            sreg(k_scratch, cbox_off, "cbox"),
+            step_tag(k_epoch, k_layer),
+        )
         kw.kda_body(akey, lds.attn.smem.peek(), lds.attn.role, scratch, args)
         # the CTA's attention LDS is done with before its K2 role reuses it
         gpu.barrier()
@@ -175,13 +179,19 @@ def build(key: KdaLayerBuild):
         a = ka(*_K2_PARAMS.values(), "k_scratch")
         k2.k2_body(
             kkey,
-            k2.K2Lds(smem=lds.k2.smem.peek(), route=lds.k2.route.peek(), stage=lds.k2.stage),
+            k2.K2Lds(
+                smem=lds.k2.smem.peek(), route=lds.k2.route.peek(), stage=lds.k2.stage
+            ),
             a.k_scratch,
             {n: getattr(a, p) for n, p in _K2_PARAMS.items()},
         )
 
     ka = KernArgs(
-        [(n, 8 if t is Int64 else 4) for n, t in layer_body.__annotations__.items() if n != "return"]
+        [
+            (n, 8 if t is Int64 else 4)
+            for n, t in layer_body.__annotations__.items()
+            if n != "return"
+        ]
     )
     kda_layer = flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])(layer_body)
 

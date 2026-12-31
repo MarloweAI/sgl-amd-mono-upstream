@@ -62,16 +62,25 @@ def one_request(copy, j, layer, device, gen, attn_res_hip):
     )  # fmt: skip
     w_in = kw.pack_w_in(w["w_in"])
     # K1's own conv buffer, which the launch rolls: a fresh copy a run
-    conv = (torch.randn(1, 3 * kda.PROJ, S + kda.CONV_W - 1, generator=g, device=device) * 0.5).to(kc.BF)
+    conv = (
+        torch.randn(1, 3 * kda.PROJ, S + kda.CONV_W - 1, generator=g, device=device)
+        * 0.5
+    ).to(kc.BF)
     rstate = torch.randn(2, kda.NH, kda.HD, kda.HD, generator=g, device=device) * 0.05
     outs = {}
     for slot in (-1, j):
         k = dataclasses.replace(key, aux_slot=slot)
-        aux = torch.full((S, 5 * kc.H), 7.0, dtype=kc.BF, device=device) if slot >= 0 else None
+        aux = (
+            torch.full((S, 5 * kc.H), 7.0, dtype=kc.BF, device=device)
+            if slot >= 0
+            else None
+        )
         ring = (
             torch.zeros(2, kda.NH, kc.RING_LEN, kda.HD, dtype=kc.BF, device=device),
             torch.zeros(2, kda.NH, kc.RING_LEN, kda.HD, dtype=kc.BF, device=device),
-            torch.zeros(2, kda.NH, kc.RING_LEN, kda.HD, dtype=torch.float32, device=device),
+            torch.zeros(
+                2, kda.NH, kc.RING_LEN, kda.HD, dtype=torch.float32, device=device
+            ),
             torch.zeros(2, kda.NH, kc.RING_LEN, dtype=torch.float32, device=device),
         )
         scratch = torch.zeros(kda.scratch_bytes(k), dtype=torch.uint8, device=device)
@@ -87,7 +96,11 @@ def one_request(copy, j, layer, device, gen, attn_res_hip):
         )  # fmt: skip
         torch.cuda.synchronize()
         off, n = kda.scratch_layout(k)["x"]
-        outs[slot] = (scratch[off : off + n].view(kc.BF).view(S, kc.H).clone(), core.clone(), aux)
+        outs[slot] = (
+            scratch[off : off + n].view(kc.BF).view(S, kc.H).clone(),
+            core.clone(),
+            aux,
+        )
     aux = outs[j][2]
     got = aux[:, j * kc.H : (j + 1) * kc.H]
     others = torch.cat([aux[:, : j * kc.H], aux[:, (j + 1) * kc.H :]], dim=1)
@@ -123,14 +136,20 @@ def main():
             S = R * kc.L
             g = torch.Generator(device=device).manual_seed(900 + 10 * layer + R)
             stream = (torch.randn(S, kc.H, generator=g, device=device) * 0.3).to(kc.BF)
-            blocks = (torch.randn(S, nb + 1, kc.H, generator=g, device=device) * 0.3).to(kc.BF)
+            blocks = (
+                torch.randn(S, nb + 1, kc.H, generator=g, device=device) * 0.3
+            ).to(kc.BF)
             ref = torch.empty_like(stream)
             attn_res_hip(stream, blocks, cw, None, ref, nb, kc.EPS, 0.0)
             outs = {}
             for slot in (-1, j):
                 front = Front(w, sw, S, nb, -1, device, layer=layer)
                 front.key = dataclasses.replace(front.key, aux_slot=slot)
-                aux = torch.full((S, 5 * kc.H), 7.0, dtype=kc.BF, device=device) if slot >= 0 else None
+                aux = (
+                    torch.full((S, 5 * kc.H), 7.0, dtype=kc.BF, device=device)
+                    if slot >= 0
+                    else None
+                )
                 pools = kc.Pools(R, g, device)
                 core = torch.empty(S, kc.PROJ, dtype=kc.BF, device=device)
                 kw.kda_wide(
@@ -159,7 +178,9 @@ def main():
             d = (got.float() - ref.float()).abs()
             r["max_bf16_steps"] = int(steps.max())
             r["max_row_steps"] = float((d / row_step).max())
-            r["ok"] = r["max_row_steps"] <= 1 and r["others_untouched"] and r["x_unchanged"]
+            r["ok"] = (
+                r["max_row_steps"] <= 1 and r["others_untouched"] and r["x_unchanged"]
+            )
             bad += not r["ok"]
             print("KDA_AUX", json.dumps(r), flush=True)
     for j, layer in enumerate(LAYERS):

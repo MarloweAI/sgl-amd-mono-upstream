@@ -49,6 +49,9 @@ from sgl_amd_mono.common.epoch import kernel_symbol, spin_until
 from sgl_amd_mono.common.ops import (
     ballot,
     bpermute_i32,
+)
+from sgl_amd_mono.common.ops import clock as _clock
+from sgl_amd_mono.common.ops import (
     div_rn,
     fp8_pack4,
 )
@@ -61,7 +64,6 @@ from sgl_amd_mono.common.ops import (
     popcount,
     read_lane_i32,
 )
-from sgl_amd_mono.common.ops import clock as _clock
 from sgl_amd_mono.common.ops import rsrc as _rsrc
 from sgl_amd_mono.common.ops import uniform as _uniform
 from sgl_amd_mono.common.ops import uniform_f32 as _uniform_f32
@@ -394,9 +396,7 @@ def build_flash_kernel(key: FlashBuild):
     expert_inter = key.inter
     SHARED = SHARED_EXPERT
     G = BLOCKS
-    SC, SY = layout(
-        S, W, expert_inter, kda, dsa, max_pools, dense, tokens, GROUPED
-    )
+    SC, SY = layout(S, W, expert_inter, kda, dsa, max_pools, dense, tokens, GROUPED)
     PROF = key.prof
     PROF_MARKS = 48
     # the stamps' stages in the order the launch leaves them (a cached build traces
@@ -472,8 +472,14 @@ def build_flash_kernel(key: FlashBuild):
         return n
 
     O_PASSES = (
-        (HG if S * MH * V_DIM // 2 > 32768 else 1) if not WIDE else k_parts(MH * V_DIM)
-    ) if dsa else 1
+        (
+            (HG if S * MH * V_DIM // 2 > 32768 else 1)
+            if not WIDE
+            else k_parts(MH * V_DIM)
+        )
+        if dsa
+        else 1
+    )
     # and the dense MLP's down its rows' mid a K part at a time (whole 128-blocks of
     # every wave in each part)
     DN_PASSES = 1
@@ -518,9 +524,7 @@ def build_flash_kernel(key: FlashBuild):
     # the routed up/gate tiles' sums go past the rows' MXFP8 input in X when they fit
     UG_RED_IN_X = X_WORDS - XQ_ROWS * HIDDEN // 4 >= UG_RED_WORDS
     # (a launch without the routed MoE needs no up/gate sums past 16 rows)
-    RED_WORDS = (
-        WAVES * 64 * 4 if UG_RED_IN_X or (WIDE and not MOE) else UG_RED_WORDS
-    )
+    RED_WORDS = WAVES * 64 * 4 if UG_RED_IN_X or (WIDE and not MOE) else UG_RED_WORDS
     MISC_OFF = X_WORDS
     if GROUPED:
         # a unit's activation or mid exponents (from word 8), the seam's mix sums
@@ -2431,7 +2435,9 @@ def build_flash_kernel(key: FlashBuild):
             w = fx.Vector(
                 bo.buffer_load(_rsrc(inter_rec), i * 2, vec_width=2, dtype=T.i32)
             )
-            return (fx.Int64(_uniform(w[1])) << 32) | fx.Int64(fx.Uint32(_uniform(w[0])))
+            return (fx.Int64(_uniform(w[1])) << 32) | fx.Int64(
+                fx.Uint32(_uniform(w[0]))
+            )
 
         def fv_exp(x):
             # HIP's __expf: the hardware exp2 of x * log2(e)
@@ -2610,7 +2616,11 @@ def build_flash_kernel(key: FlashBuild):
                         rg = fx.Vector(
                             bo.buffer_load(
                                 r_rx,
-                                (fx.min(fx.max(pos - 3, 0), fx.Int32(VL - 1)) * (3 * P) + ch)
+                                (
+                                    fx.min(fx.max(pos - 3, 0), fx.Int32(VL - 1))
+                                    * (3 * P)
+                                    + ch
+                                )
                                 // 2,
                                 vec_width=4,
                                 dtype=T.i32,
@@ -2624,9 +2634,7 @@ def build_flash_kernel(key: FlashBuild):
                             a_, b_ = bf2_f32(cw_[e // 2]), bf2_f32(rg[e // 2])
                             xv = lds_ld(xs, FV_XR + xr * (3 * KD) + lc + e)
                             out.append(
-                                in_conv.select(
-                                    a_[e % 2], in_ring.select(b_[e % 2], xv)
-                                )
+                                in_conv.select(a_[e % 2], in_ring.select(b_[e % 2], xv))
                             )
                         return out
 
@@ -2652,7 +2660,9 @@ def build_flash_kernel(key: FlashBuild):
                     hist = [seq8(fx.max(w0, 0) + i, qk_ch, qk_lc) for i in range(4)]
                     y = []
                     for e in range_constexpr(8):
-                        wt = [ld_f32(r_cw, (qk_ch + e) * CONV_TAPS + i) for i in range(4)]
+                        wt = [
+                            ld_f32(r_cw, (qk_ch + e) * CONV_TAPS + i) for i in range(4)
+                        ]
                         y.append(
                             bf16_round(fv_conv_silu([hist[i][e] for i in range(4)], wt))
                         )
@@ -2667,7 +2677,9 @@ def build_flash_kernel(key: FlashBuild):
                                 lds_st(xs, FV_K + conv_s * KD + c8 + e, y[e] * rn)
                         if (qrow < 8) & (conv_s >= VL):
                             for e in range_constexpr(8):
-                                lds_st(xs, FV_Q + (conv_s - VL) * KD + c8 + e, y[e] * rn)
+                                lds_st(
+                                    xs, FV_Q + (conv_s - VL) * KD + c8 + e, y[e] * rn
+                                )
                     # v: a (slot, column) a thread and iteration
                     v_new = []
                     for it in range_constexpr(2):
@@ -2677,7 +2689,9 @@ def build_flash_kernel(key: FlashBuild):
                         vw0 = fx.max(vs - VL + n, 0)
                         hv_ = [seq1(vw0 + i, vch, 2 * KD + col) for i in range(4)]
                         wt = [ld_f32(r_cw, vch * CONV_TAPS + i) for i in range(4)]
-                        lds_st(xs, FV_V + vs * KD + col, bf16_round(fv_conv_silu(hv_, wt)))
+                        lds_st(
+                            xs, FV_V + vs * KD + col, bf16_round(fv_conv_silu(hv_, wt))
+                        )
                         v_new.append(hv_[1:])
                     # decay: slot (tid // 64), K rows 2 (tid % 64) ..
                     exp_a_log = fv_exp(ld_f32(r_alog, h))
@@ -2688,12 +2702,16 @@ def build_flash_kernel(key: FlashBuild):
                         av = (gf < n).select(
                             ld_bf16(
                                 r_ra,
-                                fx.min(fx.max(gf, 0), fx.Int32(VL - 1)) * P + h * KD + k,
+                                fx.min(fx.max(gf, 0), fx.Int32(VL - 1)) * P
+                                + h * KD
+                                + k,
                             ),
                             lds_ld(xs, FV_GR + fx.max(gf - n, 0) * 2 * KD + k),
                         )
                         x_ = av + ld_f32(r_dtb, h * KD + k)
-                        sg = fx.Float32(1.0) / (fx.Float32(1.0) + fv_exp(-(exp_a_log * x_)))
+                        sg = fx.Float32(1.0) / (
+                            fx.Float32(1.0) + fv_exp(-(exp_a_log * x_))
+                        )
                         if gf >= 0:
                             lds_st(xs, FV_D + gs * KD + k, fv_exp(KDA_LOWER_BOUND * sg))
                     # beta of every slot
@@ -2752,9 +2770,7 @@ def build_flash_kernel(key: FlashBuild):
                                 tid * H + h,
                             )
                         if tid == 0:
-                            bo.buffer_store(
-                                fx.Int32(1 if FV_HALF else 0), r_rh, h
-                            )
+                            bo.buffer_store(fx.Int32(1 if FV_HALF else 0), r_rh, h)
                     # ---- phase 2: fold the kept tokens, store the state, verify
                     for fs in range_constexpr(VL):
                         act = fs >= VL - n
@@ -2810,7 +2826,8 @@ def build_flash_kernel(key: FlashBuild):
                                 y0, y1 = o0, o1
                             else:
                                 rstd = _rsq(
-                                    wave_sum(o0 * o0 + o1 * o1) * (1.0 / KD) + O_NORM_EPS
+                                    wave_sum(o0 * o0 + o1 * o1) * (1.0 / KD)
+                                    + O_NORM_EPS
                                 )
                                 y0 = o0 * rstd * won[0] * sigmoid(g0)
                                 y1 = o1 * rstd * won[1] * sigmoid(g1)
@@ -3465,6 +3482,7 @@ def build_flash_kernel(key: FlashBuild):
                 return tv["kv_cache"] + (
                     fx.Int64(blk) * KVE + fx.Int64(off * KVR)
                 ) * fx.Int64(KV_BYTES)
+
             IPB = t32["idx_block_pools"]
             IBB = t32["idx_block_bytes"]
             TBE = t32["tail_block_elems"]
@@ -3916,7 +3934,9 @@ def build_flash_kernel(key: FlashBuild):
             for t in range(start("iq_quant"), n_heads, G):
                 head = fx.Int32(t)
                 # an instance no index_q task has: the last slice releases the wait
-                for qi in range_constexpr((S * INDEX_DIM // 4 + THREADS - 1) // THREADS):
+                for qi in range_constexpr(
+                    (S * INDEX_DIM // 4 + THREADS - 1) // THREADS
+                ):
                     qq = tid + qi * THREADS
                     if qq < S * INDEX_DIM // 4:
                         n = qq // (INDEX_DIM // 4)
@@ -3955,7 +3975,9 @@ def build_flash_kernel(key: FlashBuild):
                                 w_h * qscale * IQW_SCALE,
                             )
                 gpu.barrier()
-                for qi in range_constexpr((S * INDEX_DIM // 4 + THREADS - 1) // THREADS):
+                for qi in range_constexpr(
+                    (S * INDEX_DIM // 4 + THREADS - 1) // THREADS
+                ):
                     qq = tid + qi * THREADS
                     if qq < S * INDEX_DIM // 4:
                         s = qq // (INDEX_DIM // 4)
@@ -4934,6 +4956,7 @@ def build_flash_kernel(key: FlashBuild):
                 return tv["kv_cache"] + (
                     fx.Int64(blk) * KVE + fx.Int64(off * KVR)
                 ) * fx.Int64(KV_BYTES)
+
             KPW = SPLIT_KEYS // WAVES
             HPW = HT // WAVES
             N_TAIL = S * HG
@@ -5202,10 +5225,7 @@ def build_flash_kernel(key: FlashBuild):
                 [
                     (
                         mb("sp_acc"),
-                        (
-                            (s * N_SPLIT + fx.min(hf * SPH + q, n_used - 1)) * MH
-                            + head
-                        )
+                        ((s * N_SPLIT + fx.min(hf * SPH + q, n_used - 1)) * MH + head)
                         * (KV_LORA // 2)
                         + dp,
                         1,
@@ -5227,8 +5247,7 @@ def build_flash_kernel(key: FlashBuild):
                     [
                         (
                             mb("sp_acc"),
-                            ((s * N_SPLIT + BASE_SPLITS) * MH + head)
-                            * (KV_LORA // 2)
+                            ((s * N_SPLIT + BASE_SPLITS) * MH + head) * (KV_LORA // 2)
                             + dp,
                             1,
                         )
@@ -5264,6 +5283,7 @@ def build_flash_kernel(key: FlashBuild):
                 return tv["kv_cache"] + (
                     fx.Int64(blk) * KVE + fx.Int64(off * KVR)
                 ) * fx.Int64(KV_BYTES)
+
             KPW = SPLIT_KEYS // WAVES
             HPW = HTW // WAVES
             N_TAIL = S
@@ -5371,8 +5391,7 @@ def build_flash_kernel(key: FlashBuild):
                         [
                             (
                                 mb("q_lat"),
-                                ((s * MH) * KV_LORA + (tid + i * THREADS) * 4)
-                                // 2,
+                                ((s * MH) * KV_LORA + (tid + i * THREADS) * 4) // 2,
                                 2,
                             )
                             for i in range(NQ)
@@ -5457,7 +5476,9 @@ def build_flash_kernel(key: FlashBuild):
                     for gq in range_constexpr(KV_LORA // 32 // WAVES * NHG):
                         g = gq % NHG
                         hn = lane % 16 + 16 * g
-                        dw = (wave * (KV_LORA // 32 // WAVES) + gq // NHG) * 16 + lane % 16
+                        dw = (
+                            wave * (KV_LORA // 32 // WAVES) + gq // NHG
+                        ) * 16 + lane % 16
                         c0 = fx.Vector.filled(4, 0.0, fx.Float32)
                         c1 = fx.Vector.filled(4, 0.0, fx.Float32)
                         for js in range_constexpr(SPLIT_KEYS // 32):
@@ -5541,10 +5562,7 @@ def build_flash_kernel(key: FlashBuild):
                 [
                     (
                         mb("sp_acc"),
-                        (
-                            (s * N_SPLIT + fx.min(hf * SPH + q, n_used - 1)) * MH
-                            + head
-                        )
+                        ((s * N_SPLIT + fx.min(hf * SPH + q, n_used - 1)) * MH + head)
                         * (KV_LORA // 2)
                         + dp,
                         1,
@@ -5566,8 +5584,7 @@ def build_flash_kernel(key: FlashBuild):
                     [
                         (
                             mb("sp_acc"),
-                            ((s * N_SPLIT + BASE_SPLITS) * MH + head)
-                            * (KV_LORA // 2)
+                            ((s * N_SPLIT + BASE_SPLITS) * MH + head) * (KV_LORA // 2)
                             + dp,
                             1,
                         )
@@ -5643,7 +5660,9 @@ def build_flash_kernel(key: FlashBuild):
                 for i in range_constexpr(NQ // THREADS):
                     for j in range_constexpr(2):
                         lds_st(
-                            xs, (tid + i * THREADS) * 2 + j, got[i][j].bitcast(fx.Float32)
+                            xs,
+                            (tid + i * THREADS) * 2 + j,
+                            got[i][j].bitcast(fx.Float32),
                         )
                 gpu.barrier()
                 accs = run_units_rg(None, UV_CPW, UV_CPW, LW, pre=pre)
@@ -5846,9 +5865,7 @@ def build_flash_kernel(key: FlashBuild):
                             n_sel() * (KPP // 2) + (kc - p * (KPP // 64)) * 32,
                         )
 
-                    run_oproj(
-                        ko_unit, P, O_CPW, min(4, O_CPW), done, passes=KO_PASSES
-                    )
+                    run_oproj(ko_unit, P, O_CPW, min(4, O_CPW), done, passes=KO_PASSES)
                     return
                 run_oproj(
                     lambda row0, kc: unit_rm(
@@ -6060,9 +6077,7 @@ def build_flash_kernel(key: FlashBuild):
                                 accs=accs,
                             )
                         else:
-                            part = run_units(
-                                lambda c, p=p: u_dnp(c, p), CPP, CPP, pre
-                            )
+                            part = run_units(lambda c, p=p: u_dnp(c, p), CPP, CPP, pre)
                             acc = [acc[e] + part[e] for e in range(4)]
                         if const_expr(p + 1 < DN_PASSES):
                             pre = [u_dnp(c, p + 1) for c in range(CPP)]

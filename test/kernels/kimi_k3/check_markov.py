@@ -43,10 +43,14 @@ def stock_step(head_w2, w1, prev, base_step, temps, offset, step, start, logits_
 
 def stock_shard_walk(w1, w2s, base, anchor, temps, offset, start):
     bs = base.shape[0]
-    logits = torch.empty(bs, GAMMA, base.shape[-1], dtype=torch.bfloat16, device=base.device)
+    logits = torch.empty(
+        bs, GAMMA, base.shape[-1], dtype=torch.bfloat16, device=base.device
+    )
     prev, toks = anchor, []
     for step in range(GAMMA):
-        prev = stock_step(w2s, w1, prev, base[:, step], temps, offset, step, start, logits[:, step])
+        prev = stock_step(
+            w2s, w1, prev, base[:, step], temps, offset, step, start, logits[:, step]
+        )
         toks.append(prev)
     offset.add_(1)
     return torch.stack(toks, 1), logits
@@ -68,7 +72,9 @@ def check_shard(args) -> int:
         x = markov.Loopback(8, dev, GAMMA, PART)
         for trial in range(args.trials):
             for bs in range(1, markov.MAX_SEQUENCES + 1):
-                base = (torch.randn(bs, GAMMA, PART, generator=g, device=dev) * 3).bfloat16()
+                base = (
+                    torch.randn(bs, GAMMA, PART, generator=g, device=dev) * 3
+                ).bfloat16()
                 anchor = torch.randint(0, VOCAB, (bs,), generator=g, device=dev)
                 temps = torch.tensor(TEMPS[:bs], device=dev)
                 if trial % 2:
@@ -80,19 +86,29 @@ def check_shard(args) -> int:
                 bias_diff += int((full != F.linear(lat, w2s)).sum())
                 n_bias += full.numel()
                 served_off = off0.clone()
-                served, served_logits = stock_shard_walk(w1, (w2, start, PART), base, anchor, temps, served_off, start)
+                served, served_logits = stock_shard_walk(
+                    w1, (w2, start, PART), base, anchor, temps, served_off, start
+                )
                 want_off = off0.clone()
-                want, want_logits = stock_shard_walk(w1, w2s, base, anchor, temps, want_off, start)
+                want, want_logits = stock_shard_walk(
+                    w1, w2s, base, anchor, temps, want_off, start
+                )
                 got = torch.empty(bs * GAMMA, dtype=torch.int64, device=dev)
-                got_logits = torch.zeros(bs, GAMMA, PART, dtype=torch.bfloat16, device=dev)
+                got_logits = torch.zeros(
+                    bs, GAMMA, PART, dtype=torch.bfloat16, device=dev
+                )
                 off = off0.clone()
                 ops.markov_block(base, w1, w2s, anchor, temps, off, KEY, start, got, GAMMA, x.tok, x.control,
                                  x.peers, 0, got_logits, PART, 10.0, None)  # fmt: skip
                 torch.cuda.synchronize()
                 slab = got_logits
-                if trial == 0:  # whole rows: the walk keeps its shard in the slab, the gather copies it (loopback: to
+                if (
+                    trial == 0
+                ):  # whole rows: the walk keeps its shard in the slab, the gather copies it (loopback: to
                     # every rank's columns)
-                    whole = torch.zeros(bs, GAMMA, VOCAB, dtype=torch.bfloat16, device=dev)
+                    whole = torch.zeros(
+                        bs, GAMMA, VOCAB, dtype=torch.bfloat16, device=dev
+                    )
                     off = off0.clone()
                     ops.markov_block(base, w1, w2s, anchor, temps, off, KEY, start, got, GAMMA, x.tok, x.control,
                                      x.peers, 0, whole, PART, 10.0, None)  # fmt: skip
@@ -102,8 +118,10 @@ def check_shard(args) -> int:
                         cols = whole[..., r * PART : (r + 1) * PART]
                         if not torch.equal(cols, got_logits):
                             where = (cols != got_logits).sum(-1).nonzero().tolist()
-                            fails.append(f"rank {rank} bs {bs}: whole rows' columns of rank {r} differ from the "
-                                         f"shard launch's at (seq, step) {where[:6]}")
+                            fails.append(
+                                f"rank {rank} bs {bs}: whole rows' columns of rank {r} differ from the "
+                                f"shard launch's at (seq, step) {where[:6]}"
+                            )
                     if not torch.equal(got.view(bs, GAMMA), want):
                         fails.append(f"rank {rank} bs {bs}: tokens with whole rows")
                 served_n += 1
@@ -111,12 +129,16 @@ def check_shard(args) -> int:
                 served_lg += int(torch.equal(slab, served_logits))
                 served_vals += int((slab != served_logits).sum())
                 tok_ok = torch.equal(got.view(bs, GAMMA), want)
-                lg_ok = torch.equal(slab.view(torch.int16), want_logits.view(torch.int16))
+                lg_ok = torch.equal(
+                    slab.view(torch.int16), want_logits.view(torch.int16)
+                )
                 off_ok = torch.equal(off, want_off)
                 if not (tok_ok and lg_ok and off_ok):
                     nd = int((slab != want_logits).sum())
-                    fails.append(f"rank {rank} trial {trial} bs {bs}: tokens {tok_ok} logits {lg_ok} ({nd} differ) "
-                                 f"offset {off_ok}")
+                    fails.append(
+                        f"rank {rank} trial {trial} bs {bs}: tokens {tok_ok} logits {lg_ok} ({nd} differ) "
+                        f"offset {off_ok}"
+                    )
         # graph replay: two replays, the counter advancing, each against SGLang
         bs = 4
         base = (torch.randn(bs, GAMMA, PART, generator=g, device=dev) * 3).bfloat16()
@@ -136,19 +158,27 @@ def check_shard(args) -> int:
                              logits, PART, 10.0, None)  # fmt: skip
         for rep in range(3):
             ref_off = off.clone()
-            want, want_logits = stock_shard_walk(w1, w2s, base, anchor, temps, ref_off, start)
+            want, want_logits = stock_shard_walk(
+                w1, w2s, base, anchor, temps, ref_off, start
+            )
             graph.replay()
             torch.cuda.synchronize()
             if not (torch.equal(got.view(bs, GAMMA), want) and torch.equal(off, ref_off)
                     and torch.equal(logits, want_logits)):  # fmt: skip
                 fails.append(f"rank {rank} graph replay {rep}")
         x.close()
-    print(f"SHARD bias: SGLang's shard GEMV differs from its whole-vocab GEMV at {bias_diff} of {n_bias} values")
-    print(f"SHARD against the served whole-vocab GEMV: tokens bitwise in {served_tok} of {served_n} launches, step logits "
-          f"bitwise in {served_lg} ({served_vals} values differ in all)")
+    print(
+        f"SHARD bias: SGLang's shard GEMV differs from its whole-vocab GEMV at {bias_diff} of {n_bias} values"
+    )
+    print(
+        f"SHARD against the served whole-vocab GEMV: tokens bitwise in {served_tok} of {served_n} launches, step logits "
+        f"bitwise in {served_lg} ({served_vals} values differ in all)"
+    )
     for f in fails:
         print("FAIL", f)
-    print(f"SHARD {'PASS' if not fails else 'FAIL'} ({3 * args.trials * 8} launches + 9 graph replays)")
+    print(
+        f"SHARD {'PASS' if not fails else 'FAIL'} ({3 * args.trials * 8} launches + 9 graph replays)"
+    )
     return 1 if fails else 0
 
 
@@ -164,8 +194,11 @@ def _rank_main(rank, args, port, q):
     group = dist.new_group(backend="gloo")
     dev = torch.device("cuda", 0)
     torch.cuda.set_device(dev)
-    from sglang.srt.speculative.dspark_components.dspark_draft import DraftNoise, draft_markov_block
     from sglang.srt.models.dspark import VanillaMarkov
+    from sglang.srt.speculative.dspark_components.dspark_draft import (
+        DraftNoise,
+        draft_markov_block,
+    )
 
     class _NoSync:
         def sync(self, site, value):
@@ -174,8 +207,12 @@ def _rank_main(rank, args, port, q):
     g = torch.Generator(device=dev).manual_seed(11)  # alike on every rank
     head = VanillaMarkov(vocab_size=vocab, markov_rank=DIM).to(dev, torch.bfloat16)
     with torch.no_grad():
-        head.markov_w1.weight.copy_(torch.randn(vocab, DIM, generator=g, device=dev) * 0.05)
-        head.markov_w2.weight.copy_(torch.randn(vocab, DIM, generator=g, device=dev) * 0.05)
+        head.markov_w1.weight.copy_(
+            torch.randn(vocab, DIM, generator=g, device=dev) * 0.05
+        )
+        head.markov_w2.weight.copy_(
+            torch.randn(vocab, DIM, generator=g, device=dev) * 0.05
+        )
     w1, w2 = head.markov_w1.weight.detach(), head.markov_w2.weight.detach()
     start = rank * part
     w2s = w2[start : start + part].contiguous()
@@ -184,12 +221,20 @@ def _rank_main(rank, args, port, q):
     fails = []
     for trial in range(args.trials):
         for bs in range(1, markov.MAX_SEQUENCES + 1):
-            base = (torch.randn(bs, GAMMA, vocab, generator=g, device=dev) * 3).bfloat16()
+            base = (
+                torch.randn(bs, GAMMA, vocab, generator=g, device=dev) * 3
+            ).bfloat16()
             anchor = torch.randint(0, vocab, (bs,), generator=g, device=dev)
-            temps = torch.tensor(TEMPS[:bs], device=dev) if trial % 2 == 0 else torch.ones(bs, device=dev)
+            temps = (
+                torch.tensor(TEMPS[:bs], device=dev)
+                if trial % 2 == 0
+                else torch.ones(bs, device=dev)
+            )
             off0 = torch.randint(0, 1 << 30, (1,), generator=g, device=dev)
             noise = DraftNoise(key=KEY, offset=off0.clone())
-            want_logits = torch.empty(bs, GAMMA, vocab, dtype=torch.bfloat16, device=dev)
+            want_logits = torch.empty(
+                bs, GAMMA, vocab, dtype=torch.bfloat16, device=dev
+            )
             with torch.no_grad():
                 want, _ = draft_markov_block(
                     markov_head=head, base_logits=base, anchor_tokens=anchor, draft_hidden=None,
@@ -199,7 +244,9 @@ def _rank_main(rank, args, port, q):
             whole = torch.zeros(bs, GAMMA, vocab, dtype=torch.bfloat16, device=dev)
             off = off0.clone()
             torch.cuda.synchronize()
-            dist.barrier(group)  # every rank's previous gather read before this launch writes
+            dist.barrier(
+                group
+            )  # every rank's previous gather read before this launch writes
             ops.markov_block(base[..., start : start + part].contiguous(), w1, w2s, anchor, temps, off, KEY, start,
                              got, GAMMA, x.tok, x.control, x.peers, rank, whole, part, 20.0, None)  # fmt: skip
             torch.cuda.synchronize()
@@ -223,7 +270,9 @@ def check_ranks(args) -> int:
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     port = 29500 + os.getpid() % 1000
-    procs = [ctx.Process(target=_rank_main, args=(r, args, port, q)) for r in range(args.tp)]
+    procs = [
+        ctx.Process(target=_rank_main, args=(r, args, port, q)) for r in range(args.tp)
+    ]
     for p in procs:
         p.start()
     res = []
@@ -241,8 +290,10 @@ def check_ranks(args) -> int:
     for f in fails[:40]:
         print("FAIL", f)
     n = args.trials * 8
-    print(f"RANKS TP{args.tp} part {args.part} {'PASS' if not fails else 'FAIL'} ({n} blocks a rank, "
-          f"vocab {args.tp * args.part})")
+    print(
+        f"RANKS TP{args.tp} part {args.part} {'PASS' if not fails else 'FAIL'} ({n} blocks a rank, "
+        f"vocab {args.tp * args.part})"
+    )
     return 1 if fails else 0
 
 

@@ -45,17 +45,26 @@ class Pool:
 
 def records(n, gen):
     rec = torch.zeros(n, REC, dtype=torch.uint8, device="cuda")
-    rec[:, :NOPE] = (torch.randn(n, NOPE, generator=gen, device="cuda") * 2).to(FP8).view(torch.uint8)
+    rec[:, :NOPE] = (
+        (torch.randn(n, NOPE, generator=gen, device="cuda") * 2)
+        .to(FP8)
+        .view(torch.uint8)
+    )
     rope = (torch.randn(n, ROPE, generator=gen, device="cuda") * 0.5).to(torch.bfloat16)
     rec[:, NOPE:DATA] = rope.view(torch.uint8).view(n, 2 * ROPE)
-    rec[:, DATA : DATA + 7] = torch.randint(118, 124, (n, 7), generator=gen, device="cuda").to(torch.uint8)
+    rec[:, DATA : DATA + 7] = torch.randint(
+        118, 124, (n, 7), generator=gen, device="cuda"
+    ).to(torch.uint8)
     return rec
 
 
 def dequant(rec):
     x = rec[:, :NOPE].view(FP8).float().view(-1, 7, 64)
     x = x * torch.pow(2.0, rec[:, DATA : DATA + 7].float() - 127)[:, :, None]
-    return torch.cat([x.view(-1, NOPE), rec[:, NOPE:DATA].contiguous().view(torch.bfloat16).float()], 1)
+    return torch.cat(
+        [x.view(-1, NOPE), rec[:, NOPE:DATA].contiguous().view(torch.bfloat16).float()],
+        1,
+    )
 
 
 def inputs(reqs, heads, seed, ctx=8192, share=0.85, page=256):
@@ -67,26 +76,42 @@ def inputs(reqs, heads, seed, ctx=8192, share=0.85, page=256):
     top = torch.full((T, 512), -1, dtype=torch.int32, device="cuda")
     pos = torch.zeros(T, dtype=torch.int64, device="cuda")
     for r in range(reqs):
-        wperm = torch.randperm(wpool.pages * page - 1, generator=gen, device="cuda")[:256] + 1
-        eperm = torch.randperm(epool.pages * page - 1, generator=gen, device="cuda")[:ctx] + 1
+        wperm = (
+            torch.randperm(wpool.pages * page - 1, generator=gen, device="cuda")[:256]
+            + 1
+        )
+        eperm = (
+            torch.randperm(epool.pages * page - 1, generator=gen, device="cuda")[:ctx]
+            + 1
+        )
         base = torch.randperm(ctx, generator=gen, device="cuda")[:512]
         for j in range(G):
             t, p = r * G + j, ctx + j
             pos[t] = p
             win[t] = wperm[(p - torch.arange(128, device="cuda")) % 256].int()
             keep = torch.rand(512, generator=gen, device="cuda") < share
-            sel = torch.unique(torch.where(keep, base, torch.randperm(ctx, generator=gen, device="cuda")[:512]))
+            sel = torch.unique(
+                torch.where(
+                    keep, base, torch.randperm(ctx, generator=gen, device="cuda")[:512]
+                )
+            )
             rest = torch.randperm(ctx, generator=gen, device="cuda")
             sel = torch.cat([sel, rest[~torch.isin(rest, sel)][: 512 - sel.numel()]])
             top[t] = eperm[sel[torch.randperm(512, generator=gen, device="cuda")]].int()
     for pool, lst in ((wpool, win), (epool, top)):
         used = lst[lst >= 0].unique()
         pool.put(used, records(used.numel(), gen))
-    q = (torch.randn(T, heads, D, generator=gen, device="cuda") * 0.4).to(torch.bfloat16)
+    q = (torch.randn(T, heads, D, generator=gen, device="cuda") * 0.4).to(
+        torch.bfloat16
+    )
     sink = torch.randn(heads, generator=gen, device="cuda") * 0.5
     inv = 1.0 / (160000 ** (torch.arange(0, ROPE, 2, device="cuda").float() / ROPE))
     ang = torch.arange(ctx + 64, device="cuda").float()[:, None] * inv[None, :]
-    freqs = torch.view_as_real(torch.polar(torch.ones_like(ang), ang)).flatten(-2).contiguous()
+    freqs = (
+        torch.view_as_real(torch.polar(torch.ones_like(ang), ang))
+        .flatten(-2)
+        .contiguous()
+    )
     n = lambda w: torch.full((T,), w, dtype=torch.int32, device="cuda")  # noqa: E731
     return q, win, n(128), top, n(512), wpool, epool, sink, freqs, pos
 
@@ -113,7 +138,9 @@ def reference(q, win, win_n, top, top_n, wpool, epool, sink, freqs, pos):
 def run(reqs, heads, seed):
     from sgl_amd_mono.deepseek_v41.gfx950.attention import wide_core as wc
 
-    q, win, win_n, top, top_n, wpool, epool, sink, freqs, pos = args = inputs(reqs, heads, seed)
+    q, win, win_n, top, top_n, wpool, epool, sink, freqs, pos = args = inputs(
+        reqs, heads, seed
+    )
     i32 = dict(dtype=torch.int32, device="cuda")
     b = wc.CoreBuild(
         reqs=reqs, heads=heads, splits=wc.splits_for(reqs, heads),
@@ -131,10 +158,20 @@ def run(reqs, heads, seed):
 
     def launch():
         wc.union_build(128, win.stride(0), wpool.pages * wpool.page)(
-            win.data_ptr(), win_n.data_ptr(), bufs[0].data_ptr(), bufs[1].data_ptr(), counts[0].data_ptr(), reqs
+            win.data_ptr(),
+            win_n.data_ptr(),
+            bufs[0].data_ptr(),
+            bufs[1].data_ptr(),
+            counts[0].data_ptr(),
+            reqs,
         )
         wc.union_build(512, top.stride(0), epool.pages * epool.page)(
-            top.data_ptr(), top_n.data_ptr(), bufs[2].data_ptr(), bufs[3].data_ptr(), counts[1].data_ptr(), reqs
+            top.data_ptr(),
+            top_n.data_ptr(),
+            bufs[2].data_ptr(),
+            bufs[3].data_ptr(),
+            counts[1].data_ptr(),
+            reqs,
         )
         wc.core_build(b)(
             q.data_ptr(), wpool.buf.data_ptr(), epool.buf.data_ptr(), bufs[0].data_ptr(),

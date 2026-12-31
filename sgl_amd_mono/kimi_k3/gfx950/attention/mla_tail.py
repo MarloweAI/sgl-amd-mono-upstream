@@ -46,13 +46,21 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.ops import CM_DEV, load_ptr64, read_lane_i32, rsrc, uniform
-from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple, pair_layout
+from sgl_amd_mono.common.plan import (
+    BLOCKS,
+    THREADS,
+    WAVES,
+    kernel_sources,
+    key_tuple,
+    pair_layout,
+)
 from sgl_amd_mono.common.sync import Mailbox, publish, sreg
 from sgl_amd_mono.kimi_k3.gfx950.attention import mla_combine as mc
 from sgl_amd_mono.kimi_k3.gfx950.attention import mla_front as mf
@@ -121,11 +129,15 @@ def scratch_bytes(key: MlaTailBuild = None) -> int:
 
 
 def _ld(ptr, i, cm=0):
-    return fx.Int32(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.i32, cache_modifier=cm))
+    return fx.Int32(
+        bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.i32, cache_modifier=cm)
+    )
 
 
 def _ldf(ptr, i, cm=0):
-    return fx.Float32(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.f32, cache_modifier=cm))
+    return fx.Float32(
+        bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.f32, cache_modifier=cm)
+    )
 
 
 def _ld4f(base, i):
@@ -165,11 +177,18 @@ def _lse_bad(sm):
 
 def _store_row(c, seq, h, lane, acc):
     ob = fx.Vector.from_elements(acc, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-    bo.buffer_store(ob, rsrc(c["args"]["o"]), ((seq * NHA + h) * KV + RV * lane) // 2, cache_modifier=CM_DEV)
+    bo.buffer_store(
+        ob,
+        rsrc(c["args"]["o"]),
+        ((seq * NHA + h) * KV + RV * lane) // 2,
+        cache_modifier=CM_DEV,
+    )
 
 
 def _store_lse(c, seq, h, v):
-    bo.buffer_store(fx.Float32(v), rsrc(c["args"]["lse"]), seq * NHA + h, cache_modifier=CM_DEV)
+    bo.buffer_store(
+        fx.Float32(v), rsrc(c["args"]["lse"]), seq * NHA + h, cache_modifier=CM_DEV
+    )
 
 
 def _lane_f32(v, i):
@@ -180,7 +199,9 @@ def _row_vals(c, pm, ls, h, lane):
     """A split partial row's 8 values of this lane (values 8 lane ..): two
     aiter threads' four each."""
     base = _row_base(c, pm, ls)
-    return _ld4f(base, h * KV + RV * (2 * lane)) + _ld4f(base, h * KV + RV * (2 * lane + 1))
+    return _ld4f(base, h * KV + RV * (2 * lane)) + _ld4f(
+        base, h * KV + RV * (2 * lane + 1)
+    )
 
 
 def _quad(e):
@@ -289,7 +310,9 @@ def stage_reduce(c, bid):
         pm_l = _ld(a["pmap"], t0 + fx.min(lane, fx.max(n - 1, 0)))
         for rr in range(rows):
             seq = q0 + rr
-            lse_l = (lane < n).select(_ldf(a["plse"], (pm_l + rr) * NHA + h), fx.Float32(NEG_INF))
+            lse_l = (lane < n).select(
+                _ldf(a["plse"], (pm_l + rr) * NHA + h), fx.Float32(NEG_INF)
+            )
             if n >= MASSIVE:
                 _massive(c, h, t0, t1, n, rr, seq, pm_l, lse_l)
             else:
@@ -319,9 +342,14 @@ def _round_loads(c, h, t0):
         e = tid + THREADS * i
         t = fx.min(t0 + e // (KV // 8), s - 1)
         v = mf._ld4(a["o"], ((t * NHA + h) * KV + 8 * (e % (KV // 8))) // 2, CM_DEV)
-        out += [v[q] for q in range(4)] + [_empty(c, t).select(fx.Int32(1), fx.Int32(0))]
+        out += [v[q] for q in range(4)] + [
+            _empty(c, t).select(fx.Int32(1), fx.Int32(0))
+        ]
     t = fx.min(t0 + (wave // 2 % 2) * gemv.ROWS + lane % 16, s - 1)
-    out += [_ld(a["lse"], t * NHA + h, CM_DEV), _empty(c, t).select(fx.Int32(1), fx.Int32(0))]
+    out += [
+        _ld(a["lse"], t * NHA + h, CM_DEV),
+        _empty(c, t).select(fx.Int32(1), fx.Int32(0)),
+    ]
     return out
 
 
@@ -347,15 +375,21 @@ def stage_wuv(c, task):
     # the push: waves 0, 1 the round's first tile, waves 2, 3 its second
     pt, pw = wave // 2, wave % 2
     first = _round_loads(c, h, fx.Int32(0))
-    for ri, cur in range(fx.Int32(0), (s + UV_ROWS - 1) // UV_ROWS, fx.Int32(1), init=first):
+    for ri, cur in range(
+        fx.Int32(0), (s + UV_ROWS - 1) // UV_ROWS, fx.Int32(1), init=first
+    ):
         r0 = fx.Int32(ri) * UV_ROWS
         cur = [fx.Int32(x) for x in cur]
         nxt = _round_loads(c, h, r0 + UV_ROWS)
         for i in range_constexpr(PIECES):
             e = tid + THREADS * i
             em = cur[5 * i + 4] != 0
-            v = fx.Vector.from_elements([em.select(fx.Int32(0), cur[5 * i + q]) for q in range(4)], fx.Int32)
-            fx.ptr_store(v, xl + ((e // (KV // 8)) * mf.OL_ROW + 8 * (e % (KV // 8))) // 2)
+            v = fx.Vector.from_elements(
+                [em.select(fx.Int32(0), cur[5 * i + q]) for q in range(4)], fx.Int32
+            )
+            fx.ptr_store(
+                v, xl + ((e // (KV // 8)) * mf.OL_ROW + 8 * (e % (KV // 8))) // 2
+            )
         mf._bar()
         for b in range_constexpr(2):
             sj = fx.min(fx.Int32(gemv.ROWS), s - r0 - b * gemv.ROWS)
@@ -374,24 +408,54 @@ def stage_wuv(c, task):
                 for i in range_constexpr(4):
                     tot = fx.Float32(0.0)
                     for q in range_constexpr(4):
-                        tot = tot + fx.ptr_load(red + (((pt * WAVES + 2 * q + pw) * 64 + lane) * 8 + 4 * dt + i))
+                        tot = tot + fx.ptr_load(
+                            red
+                            + (((pt * WAVES + 2 * q + pw) * 64 + lane) * 8 + 4 * dt + i)
+                        )
                     vals[2 * i + dt] = tot
             col = half * mf.UV_HALF + 32 * pw + 8 * g
             mc.push_values(c, owner, hl, t, col, vals)
             if (pw == 0) & (g == 0) & (half == 0):
                 lse_w = cur[5 * PIECES]
                 em_w = cur[5 * PIECES + 1]
-                lse = (em_w != 0).select(fx.Float32(EMPTY_LSE), lse_w.bitcast(fx.Float32))
+                lse = (em_w != 0).select(
+                    fx.Float32(EMPTY_LSE), lse_w.bitcast(fx.Float32)
+                )
                 mc.push_lse(c, owner, hl, t, lse)
                 if const_expr(c["records"]):
-                    bo.buffer_store(lse, rsrc(a["send"]), ((owner * s + t) * NHL + hl) * (mf.REC // 2) + VD // 2)
+                    bo.buffer_store(
+                        lse,
+                        rsrc(a["send"]),
+                        ((owner * s + t) * NHL + hl) * (mf.REC // 2) + VD // 2,
+                    )
             if const_expr(c["records"]):
-                ob = fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-                bo.buffer_store(ob, rsrc(a["send"]), (((owner * s + t) * NHL + hl) * mf.REC + col) // 2)
+                ob = (
+                    fx.Vector.from_elements(vals, fx.Float32)
+                    .to(fx.BFloat16)
+                    .bitcast(fx.Int32)
+                )
+                bo.buffer_store(
+                    ob,
+                    rsrc(a["send"]),
+                    (((owner * s + t) * NHL + hl) * mf.REC + col) // 2,
+                )
         _ = yield nxt
 
 
-ARGS = ("logits", "plse", "indptr", "fmap", "pmap", "o", "lse", "empty", "w_vc", "gate", "core", "send")
+ARGS = (
+    "logits",
+    "plse",
+    "indptr",
+    "fmap",
+    "pmap",
+    "o",
+    "lse",
+    "empty",
+    "w_vc",
+    "gate",
+    "core",
+    "send",
+)
 
 
 def build(key: MlaTailBuild):
@@ -492,15 +556,35 @@ def mla_tail_launch(
     step's verify rows."""
     assert s % G_ROWS == 0 and MIN_ROWS <= s <= MAX_ROWS, s
     f32, i32, bf = torch.float32, torch.int32, torch.bfloat16
-    assert logits.dtype == f32 and logits.is_contiguous() and logits.shape[-2:] == (NHA, KV)
-    assert plse.dtype == f32 and plse.is_contiguous() and plse.numel() * KV == logits.numel()
+    assert (
+        logits.dtype == f32
+        and logits.is_contiguous()
+        and logits.shape[-2:] == (NHA, KV)
+    )
+    assert (
+        plse.dtype == f32
+        and plse.is_contiguous()
+        and plse.numel() * KV == logits.numel()
+    )
     nt = indptr.numel() - 1
-    assert indptr.dtype == i32 and fmap.dtype == i32 and fmap.numel() >= 2 * nt and pmap.dtype == i32
+    assert (
+        indptr.dtype == i32
+        and fmap.dtype == i32
+        and fmap.numel() >= 2 * nt
+        and pmap.dtype == i32
+    )
     assert o.dtype == bf and o.is_contiguous() and tuple(o.shape) == (s, NHA, KV)
     assert lse.dtype == f32 and lse.is_contiguous() and lse.numel() == s * NHA
     assert empty.dtype == torch.bool and empty.is_contiguous() and empty.numel() >= s
-    assert tuple(w_vc.shape) == (NHA, KV, VD) and w_vc.dtype == bf and w_vc.is_contiguous()
-    assert tuple(gate.shape) == (s, GATE) and gate.dtype == bf and gate.stride(1) == 1 and gate.stride(0) % 8 == 0
+    assert (
+        tuple(w_vc.shape) == (NHA, KV, VD) and w_vc.dtype == bf and w_vc.is_contiguous()
+    )
+    assert (
+        tuple(gate.shape) == (s, GATE)
+        and gate.dtype == bf
+        and gate.stride(1) == 1
+        and gate.stride(0) % 8 == 0
+    )
     assert tuple(core.shape) == (s, GATE) and core.dtype == bf and core.is_contiguous()
     assert peers.dtype == torch.int64 and peers.numel() == DCP and key.par in (0, 1)
     assert (send is not None) == key.records

@@ -140,7 +140,11 @@ class Preshuffled:
 
     def apply(self, layer, x, bias=None):
         w = layer.weight
-        assert bias is None and getattr(w, "is_shuffled", False) and x.dtype == torch.bfloat16
+        assert (
+            bias is None
+            and getattr(w, "is_shuffled", False)
+            and x.dtype == torch.bfloat16
+        )
         x2 = x.reshape(-1, x.shape[-1]).contiguous()
         m, (n, k) = x2.shape[0], w.shape
         out = torch.empty(m, n, dtype=x.dtype, device=x.device)
@@ -179,24 +183,29 @@ class InProj:
     """The process's packed KDA layers and SGLang's path on them."""
 
     def __init__(self, device) -> None:
-        from sgl_amd_mono.kimi_k3.gfx950.attention import kda, kda_wide as kw
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
 
         self.device = device
         self.layers: dict[int, Any] = {}  # id(attn) -> the layer's packed in_proj
         self.first: Optional[int] = None  # the lowest packed layer id
         # the verify launches: one scratch and epoch word, x in pack_x's layout
         self.scratch = torch.zeros(
-            kw.scratch_bytes(kw.gemm_key(MAX_REQS, kw.WT)), dtype=torch.uint8, device=device
+            kw.scratch_bytes(kw.gemm_key(MAX_REQS, kw.WT)),
+            dtype=torch.uint8,
+            device=device,
         )
         self.epochs = torch.zeros(1, 8, dtype=torch.int32, device=device)
-        self.xp = torch.zeros(1, MAX_REQS * kw.WT, HIDDEN, dtype=torch.bfloat16, device=device)
+        self.xp = torch.zeros(
+            1, MAX_REQS * kw.WT, HIDDEN, dtype=torch.bfloat16, device=device
+        )
         self.step: dict = {}
 
     def pack(self, layer, i: int) -> torch.Tensor:
         """This layer's in_proj packed in place (once); SGLang's q, k, v, g GEMM
         pointed at the packed rows, its f_a | b views at a plain copy of the
         tail; SGLang's attention routed through ``pre_o_proj``."""
-        from sgl_amd_mono.kimi_k3.gfx950.attention import kda, kda_wide as kw
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
 
         attn = layer.self_attn
         if id(attn) in self.layers:
@@ -267,7 +276,9 @@ class InProj:
         return attn.fused_qkvg_proj.weight, tail
 
     # ------------------------------------------------------------ SGLang's path
-    def pre_o_proj(self, entry, *, hidden_states, positions, forward_batch, zero_allocator):
+    def pre_o_proj(
+        self, entry, *, hidden_states, positions, forward_batch, zero_allocator
+    ):
         if forward_batch.forward_mode.is_target_verify():
             return self.verify(entry, hidden_states, forward_batch)
         attn = entry.attn
@@ -289,9 +300,13 @@ class InProj:
         backend = get_attn_backend().linear_attn_backend
         pool = backend.req_to_token_pool
         cache = pool.mamba_pool.mamba_cache
-        assert getattr(cache, "replayssm_rawv", None) is not None, "needs the ReplaySSM ring"
+        assert getattr(cache, "replayssm_rawv", None) is not None, (
+            "needs the ReplaySSM ring"
+        )
         r = forward_batch.req_pool_indices.shape[0]
-        assert r <= MAX_REQS, f"{r} requests, SGLang's path on a packed layer takes {MAX_REQS}"
+        assert r <= MAX_REQS, (
+            f"{r} requests, SGLang's path on a packed layer takes {MAX_REQS}"
+        )
         slots = backend.forward_metadata.mamba_cache_indices[:r]
         rows = select_verify_intermediate_state_indices(
             backend.verify_intermediate_state_indices,
@@ -316,9 +331,9 @@ class InProj:
             self.epochs[:, 0].add_(1)
         st = self.step
         if entry.mamba_idx is None:
-            entry.mamba_idx = st["backend"].state_layer(
-                entry.attn.attn.layer_id
-            ).view_layer_id
+            entry.mamba_idx = (
+                st["backend"].state_layer(entry.attn.attn.layer_id).view_layer_id
+            )
         mi, cache = entry.mamba_idx, st["cache"]
         pools = SimpleNamespace(
             conv_state=cache.conv[0][mi].mT,
@@ -341,7 +356,8 @@ class InProj:
     def launch(self, entry, x, reqs: int, pools) -> torch.Tensor:
         """kda_wide on requests 0 .. reqs - 1 of x [reqs L, HIDDEN]: the gated
         core output [reqs L, PROJ]."""
-        from sgl_amd_mono.kimi_k3.gfx950.attention import kda, kda_wide as kw
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
 
         rows = x.shape[0]
         qlen = rows // reqs
@@ -370,7 +386,8 @@ class InProj:
     def warmup(self, qlen: int) -> None:
         """Compile every width's launch and the x layout kernel, on a packed
         layer's weights and throwaway state, before any capture."""
-        from sgl_amd_mono.kimi_k3.gfx950.attention import kda, kda_wide as kw
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
 
         if not self.layers or qlen < 1 or qlen > kw.WT:
             return

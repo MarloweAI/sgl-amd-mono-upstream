@@ -238,7 +238,10 @@ SGLANG_READS = {
         '"attn_dp_size"',
     ),
     "srt/distributed/parallel_state.py": ("ca_comm", "world_size", "rank_in_group"),
-    "srt/layers/linear.py": ("RowParallelLinear.forward(skip_all_reduce)", "use_decode_attn_tp"),
+    "srt/layers/linear.py": (
+        "RowParallelLinear.forward(skip_all_reduce)",
+        "use_decode_attn_tp",
+    ),
     # the operand the next projection takes, rebuilt from the gathered norm
     "kernels/ops/quantization/mxfp8_amd_gfx95.py": (
         "mxfp8_operand",
@@ -419,8 +422,12 @@ class Front(NamedTuple):
     """The attention front's outputs ``attn_core`` and ``wo_a`` read
     (``MQALayer.forward``'s locals)."""
 
-    q: torch.Tensor  # the query the core reads (padded heads where the kernel needs them)
-    k: torch.Tensor  # the KV the core stores (the query itself where the front stored it)
+    q: (
+        torch.Tensor
+    )  # the query the core reads (padded heads where the kernel needs them)
+    k: (
+        torch.Tensor
+    )  # the KV the core stores (the query itself where the front stored it)
     save_kv_cache: bool
     sink: torch.Tensor
     tp_slice: slice  # this rank's heads of the core's output
@@ -562,7 +569,9 @@ class Stages:
             dtype=x.dtype,
         )
 
-    def prepare_low_ratio(self, attn, x, positions, forward_batch, backend, q_out, x_quant):
+    def prepare_low_ratio(
+        self, attn, x, positions, forward_batch, backend, q_out, x_quant
+    ):
         """``MQALayer._forward_prepare_low_ratio_multi_stream``: the compressor and the indexer
         on a side stream beside the Q chain and the KV write; the indexer through
         ``index_sources``."""
@@ -742,7 +751,9 @@ class Stages:
 
         if precomputed is not None:
             return precomputed
-        kwargs = {"input_ids": input_ids_global} if getattr(moe, "is_hash", False) else {}
+        kwargs = (
+            {"input_ids": input_ids_global} if getattr(moe, "is_hash", False) else {}
+        )
         if partials is not None:
             kwargs["router_logits_partials"] = partials
         if use_vision_topk:
@@ -776,7 +787,11 @@ class Stages:
         )
         if moe.reduce_results:
             out = dv2.post_experts_all_reduce(out)
-        if shared is not None and moe._shared_expert_tp1 and moe._adds_replicated_output():
+        if (
+            shared is not None
+            and moe._shared_expert_tp1
+            and moe._adds_replicated_output()
+        ):
             out += shared
         return out
 
@@ -808,19 +823,27 @@ class Stages:
 
         layer = wide.model.layers[i]
         attn = layer.self_attn
-        residual, x, x_quant, co = self.seam_attn(layer, state, positions, forward_batch)
+        residual, x, x_quant, co = self.seam_attn(
+            layer, state, positions, forward_batch
+        )
         with attn.maybe_use_decode_attn_tp(forward_batch):
             fusion = attention_mhc_fusion(layer, residual, co, forward_batch)
             front = self.attn_front(attn, x, positions, forward_batch, x_quant)
             o = self.attn_core(attn, front, forward_batch)
             o = self.wo_a(attn, o, positions, forward_batch, front)
             x = self.wo_b(attn, o, fusion is not None)
-        residual, x, ffn_co = self.seam_ffn(layer, x, residual, co, fusion, forward_batch)
+        residual, x, ffn_co = self.seam_ffn(
+            layer, x, residual, co, fusion, forward_batch
+        )
         fusion = moe_mhc_fusion(layer, residual, ffn_co, forward_batch)
-        x = self.ffn(layer, x, forward_batch, input_ids, input_ids_global, fusion is not None)
+        x = self.ffn(
+            layer, x, forward_batch, input_ids, input_ids_global, fusion is not None
+        )
         return self.post(layer, x, residual, ffn_co, fusion, defer_post)
 
-    def ffn(self, layer, x, forward_batch, input_ids, input_ids_global, return_moe_output):
+    def ffn(
+        self, layer, x, forward_batch, input_ids, input_ids_global, return_moe_output
+    ):
         """``_run_moe_ffn_dp_sync``: the rows' transport around the MoE."""
         from sglang.srt.models.deepseek_common.moe_transport import MoeRowTransport
 
@@ -853,7 +876,9 @@ class Stages:
         import sglang.srt.models.deepseek_v2 as dv2
         from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
-        use_vision_topk = moe.gate.e_score_correction_bias_vl is not None and not moe.is_hash
+        use_vision_topk = (
+            moe.gate.e_score_correction_bias_vl is not None and not moe.is_hash
+        )
         if use_vision_topk and dv2._is_hip:
             use_vision_topk = dv2._hip_moe.batch_has_images(forward_batch)
         if self.whole_moe(moe, x):
@@ -933,7 +958,11 @@ class Exchange:
     bit the all-reduce's. The all-gather copies each owner's rows to every rank."""
 
     def __init__(self, group):
-        self.ca, self.world, self.rank = group.ca_comm, group.world_size, group.rank_in_group
+        self.ca, self.world, self.rank = (
+            group.ca_comm,
+            group.world_size,
+            group.rank_in_group,
+        )
 
     def own(self, rows: int) -> slice:
         n = rows // self.world
@@ -1002,7 +1031,9 @@ class TokenParallelStages(Stages):
               defer_post):  # fmt: skip
         layer = wide.model.layers[i]
         attn = layer.self_attn
-        residual, x, x_quant, co = self.seam_attn(layer, state, positions, forward_batch)
+        residual, x, x_quant, co = self.seam_attn(
+            layer, state, positions, forward_batch
+        )
         x, x_quant = self.gather_norm(x, x_quant)
         with attn.maybe_use_decode_attn_tp(forward_batch):
             front = self.attn_front(attn, x, positions, forward_batch, x_quant)
@@ -1026,7 +1057,9 @@ class TokenParallelStages(Stages):
         )
         return self.x.reduce_scatter(partial)
 
-    def ffn(self, layer, x, forward_batch, input_ids, input_ids_global, return_moe_output):
+    def ffn(
+        self, layer, x, forward_batch, input_ids, input_ids_global, return_moe_output
+    ):
         """Every row of the MoE input to the MoE; this rank's rows of its output."""
         from sglang.srt.models.deepseek_common.moe_transport import MoeRowTransport
 
@@ -1064,7 +1097,9 @@ class TokenParallelStages(Stages):
         """The routed scale and the shared add; the sum over the ranks is ``ffn``'s."""
         import sglang.srt.models.deepseek_v2 as dv2
 
-        assert not return_moe_output and moe.reduce_results and not moe._shared_expert_tp1
+        assert (
+            not return_moe_output and moe.reduce_results and not moe._shared_expert_tp1
+        )
         return dv2.maybe_fuse_routed_scale_and_shared_add(
             moe.experts, routed, shared, moe.routed_scaling_factor
         )
@@ -1158,9 +1193,16 @@ def _front_why(layer, pool) -> Optional[str]:
         return "the real head count in the attention core"
     if attn.compress_ratio not in (0, 1, 2) or attn.head_dim != spana.HD:
         return "a V4.1 layer (ratio 0, 1 or 2; 512-wide heads)"
-    if is_unified_kv_triton() or pool.uniform_fp8 or dv4.envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get():
+    if (
+        is_unified_kv_triton()
+        or pool.uniform_fp8
+        or dv4.envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
+    ):
         return "the plain V4 SWA store"
-    if str(pool.kv_layout).split(".")[-1] not in ("V4", "0") or pool.swa_page_size != 1 << spana.PAGE_BITS:
+    if (
+        str(pool.kv_layout).split(".")[-1] not in ("V4", "0")
+        or pool.swa_page_size != 1 << spana.PAGE_BITS
+    ):
         return "the V4 layout on 256-token pages"
     return None
 
@@ -1203,11 +1245,14 @@ class SpanA:
         assert self.tp in SPAN_A_TPS, self.tp
         token_parallel = TOKEN_PARALLEL.get(self.tp, ())
         self.modes = {
-            m: "rs" if width_class(m) in token_parallel else ("oneshot" if self.tp == 2 else "rsag")
+            m: "rs"
+            if width_class(m) in token_parallel
+            else ("oneshot" if self.tp == 2 else "rsag")
             for m in WIDTHS
         }
         self.gathers = {
-            m: self.modes[m] == "rs" and width_class(m) in SPAN_A_GATHER.get(self.tp, ())
+            m: self.modes[m] == "rs"
+            and width_class(m) in SPAN_A_GATHER.get(self.tp, ())
             for m in WIDTHS
         }
         self.sums = {m: width_class(m) in SPAN_A_SUM.get(self.tp, ()) for m in WIDTHS}
@@ -1238,14 +1283,20 @@ class SpanA:
         if not self.gathers[m]:
             return [(m, True, True, True)] if self.sums[m] else []
         # a settled sublayer output's post (no sum) as well: a stage check feeds SGLang's state
-        posts = [(m, True, True, True), (m, False, True, True)] if self.sums[m] else [(m, False, True, True)]
+        posts = (
+            [(m, True, True, True), (m, False, True, True)]
+            if self.sums[m]
+            else [(m, False, True, True)]
+        )
         return [*posts, (m, False, False, True), (m, False, False, False)]
 
     def _stand_in_front(self, m):
         """A front of the width's shape (the peer layout reads only its presence)."""
         from sgl_amd_mono.deepseek_v41.gfx950.stages import spana
 
-        tq, tb = spana.front_tiles(m // self.tp if self.modes[m] == "rs" else m, self.tp)
+        tq, tb = spana.front_tiles(
+            m // self.tp if self.modes[m] == "rs" else m, self.tp
+        )
         return spana.Front(qkv=tq, wqb=tb, heads=64 // self.tp, q_eps=0.0, kv_eps=0.0)
 
     def _layer(self, layer):
@@ -1274,7 +1325,10 @@ class SpanA:
             ws = []
             for lin in (attn.wqkv_a, attn.wq_b):
                 n, k = lin.weight.shape
-                assert lin.weight.dtype == torch.float8_e4m3fn and lin.weight.is_contiguous()
+                assert (
+                    lin.weight.dtype == torch.float8_e4m3fn
+                    and lin.weight.is_contiguous()
+                )
                 ws += [lin.weight, fp8_wide.pack_scales(lin.weight_scale_mx_e8m0, n, k)]
             assert ws[0].shape == (spana.QKV, spana.H) and ws[2].shape[1] == spana.QR
             freqs = torch.view_as_real(attn.freqs_cis).flatten(-2).float().contiguous()
@@ -1291,8 +1345,8 @@ class SpanA:
         """The launch's plan for layer ``layer`` at m rows: the seam's form (an owed post or
         none, a previous pre or none; the norm's quant as SGLang's route picks it), the sum
         (with an owed partial) and the front (``front``: its constants)."""
-        import sglang.srt.models.deepseek_common.amd.deepseek_v4_gfx95_dense as dense
         import msgspec
+        import sglang.srt.models.deepseek_common.amd.deepseek_v4_gfx95_dense as dense
 
         from sgl_amd_mono.deepseek_v41.gfx950.stages import seam_wide, spana
 
@@ -1318,14 +1372,25 @@ class SpanA:
         if front is not None:
             q_eps, kv_eps, heads = front[-1]
             tq, tb = spana.front_tiles(m // self.tp if tpar else m, self.tp)
-            fr = spana.Front(qkv=tq, wqb=tb, heads=heads, q_eps=q_eps, kv_eps=kv_eps, variant=FRONT_VARIANT)
+            fr = spana.Front(
+                qkv=tq,
+                wqb=tb,
+                heads=heads,
+                q_eps=q_eps,
+                kv_eps=kv_eps,
+                variant=FRONT_VARIANT,
+            )
         gather = fr is not None and self.gathers[m]
         p = spana.Plan(
             m=m, seam=form, tp=self.tp, mode=mode, front=fr, tpar=tpar, gather=gather,
             window=SPAN_A_WINDOW[self.tp] if mode is not None else 0,
         )  # fmt: skip
         if mode is not None or gather:
-            key = (m, mode is not None, form.post, form.combine) if gather else (m, True, True, True)
+            key = (
+                (m, mode is not None, form.post, form.combine)
+                if gather
+                else (m, True, True, True)
+            )
             p = msgspec.structs.replace(p, peer=self.peers[key])
             # a gather's flags in the peer buffer flip once a launch of their one plan, a region a
             # plan shape (the sum's carry the width's own phase, ``Plan.peer.sown``)
@@ -1367,19 +1432,29 @@ class SpanA:
             scr = PeerBuffer(spana.scratch_bytes(p), None, self.rank, 1, dev)
             lo, nb = spana.flag_bytes(p)
             scr.bytes[lo : lo + nb].zero_()
-            got = self.scratch[p] = (scr, torch.zeros(spana.work_bytes(p), dtype=torch.uint8, device=dev))
+            got = self.scratch[p] = (
+                scr,
+                torch.zeros(spana.work_bytes(p), dtype=torch.uint8, device=dev),
+            )
         scr, work = got
         lay = spana.scratch_layout(p)
 
         def view(name, dtype, shape):
             o, nb = lay[name]
-            return scr.bytes[o : o + nb].view(dtype)[: torch.Size(shape).numel()].view(shape)
+            return (
+                scr.bytes[o : o + nb]
+                .view(dtype)[: torch.Size(shape).numel()]
+                .view(shape)
+            )
 
         res_out = torch.empty_like(residual) if x is not None else residual
         normed = torch.empty((n, seam_wide.H), dtype=residual.dtype, device=dev)
         q = qs = None
         if front is not None:
-            q, qs = view("xq", torch.float8_e4m3fn, (n, seam_wide.H)), view("xs", torch.uint8, (n, seam_wide.H // 32))
+            q, qs = (
+                view("xq", torch.float8_e4m3fn, (n, seam_wide.H)),
+                view("xs", torch.uint8, (n, seam_wide.H // 32)),
+            )
         elif p.seam.quant == "mxfp8":
             q = torch.empty((n, seam_wide.H), dtype=torch.float8_e4m3fn, device=dev)
             qs = torch.empty((n, seam_wide.H // 32), dtype=torch.uint8, device=dev)
@@ -1388,12 +1463,17 @@ class SpanA:
         mixes = Mixes(
             torch.empty((n, seam_wide.HC), dtype=torch.float32, device=dev),
             torch.empty((n, seam_wide.HC), dtype=torch.float32, device=dev),
-            torch.empty((n, seam_wide.HC, seam_wide.HC), dtype=torch.float32, device=dev),
+            torch.empty(
+                (n, seam_wide.HC, seam_wide.HC), dtype=torch.float32, device=dev
+            ),
         )
         x_in = x.x if isinstance(x, _Owed) else x
         if x_in is not None:
             x_in = x_in.contiguous()
-            assert x_in.shape == (m if p.mode is not None else n, seam_wide.H), (x_in.shape, p)
+            assert x_in.shape == (m if p.mode is not None else n, seam_wide.H), (
+                x_in.shape,
+                p,
+            )
 
         def ptr(t):
             return 0 if t is None else t.data_ptr()
@@ -1405,9 +1485,17 @@ class SpanA:
             backend = get_attn_backend()
             loc = backend.get_swa_out_cache_loc(forward_batch)
             cache = pool.get_swa_raw_buffer(attn.layer_id)
-            assert loc.dtype == torch.int32 and positions.dtype == torch.int64, (loc.dtype, positions.dtype)
-            assert cache.dtype == torch.uint8 and cache.stride(0) == spana.KV_PAGE, (cache.shape, cache.stride())
-            q_out = torch.empty((p.q_rows, p.front.heads, spana.HD), dtype=residual.dtype, device=dev)
+            assert loc.dtype == torch.int32 and positions.dtype == torch.int64, (
+                loc.dtype,
+                positions.dtype,
+            )
+            assert cache.dtype == torch.uint8 and cache.stride(0) == spana.KV_PAGE, (
+                cache.shape,
+                cache.stride(),
+            )
+            q_out = torch.empty(
+                (p.q_rows, p.front.heads, spana.HD), dtype=residual.dtype, device=dev
+            )
             fargs = (
                 wqkv.data_ptr(), wqkv_s.data_ptr(), qn_w.data_ptr(), kvn_w.data_ptr(),
                 wqb.data_ptr(), wqb_s.data_ptr(), freqs.data_ptr(), positions.contiguous().data_ptr(),
@@ -1415,7 +1503,11 @@ class SpanA:
             )  # fmt: skip
             if p.gather:
                 g, pb = p.peer, self.peer.bytes
-                qq = pb[g.gq : g.gq + m * spana.QR].view(torch.float8_e4m3fn).view(m, spana.QR)
+                qq = (
+                    pb[g.gq : g.gq + m * spana.QR]
+                    .view(torch.float8_e4m3fn)
+                    .view(m, spana.QR)
+                )
                 qqs = pb[g.gqs : g.gqs + m * spana.QR // 32].view(m, spana.QR // 32)
             else:
                 qq = view("qq", torch.float8_e4m3fn, (n, spana.QR))
@@ -1480,7 +1572,9 @@ class SpanAStages(Stages):
                         forward_batch=forward_batch, run_indexer=False,
                     )  # fmt: skip
                 if attn.indexer is not None:
-                    self.index_sources(attn, backend, x, out.q_quant, positions, forward_batch)
+                    self.index_sources(
+                        attn, backend, x, out.q_quant, positions, forward_batch
+                    )
         inv_rope = hip.attention_inv_rope(
             attn,
             positions,
@@ -1505,18 +1599,26 @@ class SpanAStages(Stages):
         if not self._owe:
             return super().moe_out(moe, routed, shared, return_moe_output)
         # the routed scale and the shared add; the sum over the ranks is the next launch's
-        assert not return_moe_output and moe.reduce_results and not moe._shared_expert_tp1
+        assert (
+            not return_moe_output and moe.reduce_results and not moe._shared_expert_tp1
+        )
         return dv2.maybe_fuse_routed_scale_and_shared_add(
             moe.experts, routed, shared, moe.routed_scaling_factor
         )
 
-    def ffn(self, layer, x, forward_batch, input_ids, input_ids_global, return_moe_output):
-        out = super().ffn(layer, x, forward_batch, input_ids, input_ids_global, return_moe_output)
+    def ffn(
+        self, layer, x, forward_batch, input_ids, input_ids_global, return_moe_output
+    ):
+        out = super().ffn(
+            layer, x, forward_batch, input_ids, input_ids_global, return_moe_output
+        )
         return _Owed(out) if self._owe else out
 
     def whole_moe(self, moe, x) -> bool:
         # SGLang's whole routes sum over the ranks themselves
-        assert not (self._owe and super().whole_moe(moe, x)), "an owed MoE runs in stages"
+        assert not (self._owe and super().whole_moe(moe, x)), (
+            "an owed MoE runs in stages"
+        )
         return super().whole_moe(moe, x)
 
     _owe = False
@@ -1568,7 +1670,9 @@ class TokenParallelSpanA(SpanAStages, TokenParallelStages):
         finally:
             self._owe = False
 
-    def ffn(self, layer, x, forward_batch, input_ids, input_ids_global, return_moe_output):
+    def ffn(
+        self, layer, x, forward_batch, input_ids, input_ids_global, return_moe_output
+    ):
         """Every row of the MoE input to the MoE; this rank's rows of its output, or with a
         deferred post every row of its partial, owed (the next launch reduce-scatters it)."""
         from sglang.srt.models.deepseek_common.moe_transport import MoeRowTransport
@@ -1680,7 +1784,11 @@ class SeamStages(Stages):
         residual, x, (q, qs), mixes = self._seam(
             layer, "attn", x, residual, post, comb, state.pre, quant
         )
-        x_quant = dense.Mxfp8Activation(q, qs) if quant == "mxfp8" else dense.Fp8GridActivation(q)
+        x_quant = (
+            dense.Mxfp8Activation(q, qs)
+            if quant == "mxfp8"
+            else dense.Fp8GridActivation(q)
+        )
         return residual, x, x_quant, mixes
 
     def seam_ffn(self, layer, x, residual, co, fusion, forward_batch):
@@ -1706,11 +1814,18 @@ class _SeamResources:
         from sgl_amd_mono.deepseek_v41.gfx950.stages import seam_wide as sw
 
         token_parallel = TOKEN_PARALLEL.get(shared.tp, ())
-        rows = set(WIDTHS) | {m // shared.tp for m in WIDTHS if width_class(m) in token_parallel}
+        rows = set(WIDTHS) | {
+            m // shared.tp for m in WIDTHS if width_class(m) in token_parallel
+        }
         dev = shared.device
         self.sw = sw
-        self.scratch = torch.zeros(sw.scratch_bytes(max(rows)), dtype=torch.uint8, device=dev)
-        self.flags = {m: torch.zeros(sw.flag_words(m), dtype=torch.int32, device=dev) for m in sorted(rows)}
+        self.scratch = torch.zeros(
+            sw.scratch_bytes(max(rows)), dtype=torch.uint8, device=dev
+        )
+        self.flags = {
+            m: torch.zeros(sw.flag_words(m), dtype=torch.int32, device=dev)
+            for m in sorted(rows)
+        }
         self._consts: dict = {}
 
     def consts(self, layer, kind):
@@ -1724,7 +1839,11 @@ class _SeamResources:
                 if kind == "attn"
                 else (layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base)
             )
-            norm = layer.input_layernorm if kind == "attn" else layer.post_attention_layernorm
+            norm = (
+                layer.input_layernorm
+                if kind == "attn"
+                else layer.post_attention_layernorm
+            )
             got = self._consts[key] = (
                 fn.data.float().contiguous(),
                 scale.data.float().contiguous(),
@@ -1746,7 +1865,9 @@ class WideWoa(Stages):
     def __init__(self, shared: Shared, c: int):
         super().__init__(shared, c)
         self._woa = shared.once("woa", lambda: _woa_weights(shared))
-        self._ws = shared.once("woa workspace", lambda: _woa_workspaces(shared, self._woa))
+        self._ws = shared.once(
+            "woa workspace", lambda: _woa_workspaces(shared, self._woa)
+        )
 
     def wo_a(self, attn, o, positions, forward_batch, front: Front):
         import sglang.srt.models.deepseek_v4 as dv4
@@ -1785,11 +1906,17 @@ def _woa_weights(shared: Shared) -> dict:
     each such layer on SGLang's bf16 wo_a route with wo_b on an MXFP8 input."""
     import sglang.srt.models.deepseek_v4 as dv4
 
-    woa = {i: (L.woa_wide, L.k2.woa_s) for i, L in shared.layers.items() if L.woa_wide is not None}
+    woa = {
+        i: (L.woa_wide, L.k2.woa_s)
+        for i, L in shared.layers.items()
+        if L.woa_wide is not None
+    }
     for i in woa:
         a = shared.model.layers[i].self_attn
         if a.wo_a_fp8 or a.use_fused_wo_a or a.use_flashinfer_mxfp8_wo_b:
-            raise RuntimeError(f"layer {i}: the wide wo_a needs SGLang's bf16 wo_a route")
+            raise RuntimeError(
+                f"layer {i}: the wide wo_a needs SGLang's bf16 wo_a route"
+            )
         if not dv4._hip.wo_b_emits_mxfp8(a, CLASSES[0]):
             raise RuntimeError(f"layer {i}: the wide wo_a needs wo_b on an MXFP8 input")
     return woa
@@ -1855,8 +1982,9 @@ class UnionStages(Stages):
         return self._bufs
 
     def attn_core(self, attn, front, forward_batch):
-        from sgl_amd_mono.deepseek_v41.gfx950.attention import wide_core as wc
         from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        from sgl_amd_mono.deepseek_v41.gfx950.attention import wide_core as wc
 
         backend = get_attn_backend()
         md = backend.forward_metadata.core_attn_metadata
@@ -1866,14 +1994,22 @@ class UnionStages(Stages):
         q = front.q
         T, H = q.shape[0], q.shape[1]
         reqs = T // 6
-        assert T % 6 == 0 and T <= self.rows and front.inv_rope is not None, (T, self.rows)
+        assert T % 6 == 0 and T <= self.rows and front.inv_rope is not None, (
+            T,
+            self.rows,
+        )
         assert q.dtype == torch.bfloat16 and H % 16 == 0, (q.dtype, H)
         freqs, positions = front.inv_rope
         swa = pool.get_swa_key_buffer_radix(layer)
-        wcache = wc.Cache(page=pool.swa_page_size, stride=swa.stride(0) * swa.element_size())
+        wcache = wc.Cache(
+            page=pool.swa_page_size, stride=swa.stride(0) * swa.element_size()
+        )
         ext = pool.get_extra_key_buffer(layer) if ratio else swa
         ecache = (
-            wc.Cache(page=pool.get_extra_key_page_size(layer), stride=ext.stride(0) * ext.element_size())
+            wc.Cache(
+                page=pool.get_extra_key_page_size(layer),
+                stride=ext.stride(0) * ext.element_size(),
+            )
             if ratio
             else wcache
         )
@@ -1924,7 +2060,9 @@ class WideFp8(Stages):
 
     def __init__(self, shared: Shared, c: int):
         super().__init__(shared, c)
-        self._gemm = shared.once("fp8 projections", lambda: _fp8_projections(shared.model))
+        self._gemm = shared.once(
+            "fp8 projections", lambda: _fp8_projections(shared.model)
+        )
 
     @contextmanager
     def _ours(self, rows, *linears):
@@ -1988,7 +2126,9 @@ def _fp8_projections(model) -> dict:
             lin = getattr(a, name)
             why = _fp8_route_why(lin)
             if why is not None:
-                raise RuntimeError(f"layer {i} {name}: the wide FP8 projections need {why}")
+                raise RuntimeError(
+                    f"layer {i} {name}: the wide FP8 projections need {why}"
+                )
             if any(fp8_dense.served(*lin.weight.shape, c) for c in CLASSES):
                 gemm[lin] = _Fp8Linear(
                     fp8_dense.Projection(lin.weight, lin.weight_scale_mx_e8m0)
@@ -2027,9 +2167,14 @@ class ReindexBuffers:
         allocated at the first step, which runs eagerly before any graph captures."""
         blocks = -(-width // 8)
         if self.scores is None:
-            assert not torch.cuda.is_current_stream_capturing(), "no eager wide step first"
+            assert not torch.cuda.is_current_stream_capturing(), (
+                "no eager wide step first"
+            )
             self.scores = torch.empty(
-                CLASSES[-1], -(-blocks // 4) * 4, dtype=torch.float32, device=self.ids.device
+                CLASSES[-1],
+                -(-blocks // 4) * 4,
+                dtype=torch.float32,
+                device=self.ids.device,
             )
         assert self.scores.shape[1] >= blocks, (self.scores.shape, width)
         return self.scores[:, :blocks]
@@ -2053,7 +2198,9 @@ class WideReindex(Stages):
         consumers = [
             i
             for i, layer in enumerate(shared.model.layers)
-            if getattr(getattr(layer.self_attn, "indexer", None), "uses_candidates", False)
+            if getattr(
+                getattr(layer.self_attn, "indexer", None), "uses_candidates", False
+            )
         ]
         # the step's first REINDEX layer lays out the candidate table for all of them
         self._first = min(consumers) if consumers else None
@@ -2261,7 +2408,9 @@ class WideForward:
         )
         stages = self.stages[width_class(plan.key.rows)]
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
-            out = self._backbone(stages, input_ids, positions, forward_batch, input_embeds)
+            out = self._backbone(
+                stages, input_ids, positions, forward_batch, input_embeds
+            )
         aux = None
         if lm.capture_aux_hidden_states:
             out, aux = out
@@ -2339,15 +2488,22 @@ class WideForward:
         self.prepare_step(forward_batch)
         hash_ids = None
         if m.engram_hasher is not None:
-            if forward_batch.forward_mode.is_extend() and dv4.is_in_breakable_cuda_graph():
+            if (
+                forward_batch.forward_mode.is_extend()
+                and dv4.is_in_breakable_cuda_graph()
+            ):
                 hash_ids = m.engram_hasher.new_hash_ids(input_ids)
-                dv4.bcg_deepseek_v4_engram_hash_ids(m.engram_hasher, input_ids, hash_ids)
+                dv4.bcg_deepseek_v4_engram_hash_ids(
+                    m.engram_hasher, input_ids, hash_ids
+                )
             else:
                 hash_ids = m.engram_hasher(input_ids, forward_batch)
         assert not dv4.get_forward().sp_active
         state = dv4.mhc.HcState(hidden)
         del hidden
-        piecewise = dv4.check_cuda_graph_backend(dv4.Phase.PREFILL, dv4.Backend.TC_PIECEWISE)
+        piecewise = dv4.check_cuda_graph_backend(
+            dv4.Phase.PREFILL, dv4.Backend.TC_PIECEWISE
+        )
         for i in range(m.start_layer, m.end_layer):
             engram = m.layers[i].engram
             if engram is not None:
@@ -2410,9 +2566,13 @@ def reasons(model, layers) -> list[str]:
     if TOKEN_PARALLEL.get(parallel.tp_size):
         ca = parallel.tp_group.ca_comm
         if parallel.attn_tp_size != parallel.tp_size:
-            out.append("token-parallel wide steps need the attention TP group to be the TP group")
+            out.append(
+                "token-parallel wide steps need the attention TP group to be the TP group"
+            )
         if ca is None or ca.disabled or not hasattr(ca, "custom_reduce_scatter"):
-            out.append("token-parallel wide steps need aiter's custom all-reduce on the TP group")
+            out.append(
+                "token-parallel wide steps need aiter's custom all-reduce on the TP group"
+            )
         for i in layers:
             moe = m.layers[i].mlp
             if not moe.reduce_results or moe._shared_expert_tp1 or moe._enable_a2a_moe:
@@ -2429,16 +2589,22 @@ def reasons(model, layers) -> list[str]:
                     "all-reduce (no TP1 shared expert, no all-to-all)"
                 )
             if not getattr(m.layers[i], "fused_rmsnorm_fake_quant", False):
-                out.append(f"layer {i}: the wide span A launch runs gfx950's fake-quant input norm")
+                out.append(
+                    f"layer {i}: the wide span A launch runs gfx950's fake-quant input norm"
+                )
     for i in layers:
         a = m.layers[i].self_attn
         if not getattr(m.layers[i], "fused_rmsnorm_fake_quant", False):
             out.append(f"layer {i}: wide seams run gfx950's fake-quant input norm")
         if getattr(a, "use_mega_attention", False):
-            out.append(f"layer {i}: wide steps open MQALayer's attention, not the mega one")
+            out.append(
+                f"layer {i}: wide steps open MQALayer's attention, not the mega one"
+            )
         if getattr(a, "wo_a_fp8", False):
             import sglang.srt.models.deepseek_v4 as dv4
 
             if dv4._wo_a_fp8_mxscale is None:
-                out.append(f"layer {i}: wide steps run an FP8 wo_a on aiter's mxscale GEMM")
+                out.append(
+                    f"layer {i}: wide steps run an FP8 wo_a on aiter's mxscale GEMM"
+                )
     return out

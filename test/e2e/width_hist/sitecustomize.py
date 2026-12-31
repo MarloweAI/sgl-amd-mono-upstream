@@ -54,7 +54,11 @@ def _install(mod):
             for m, n in enumerate(hist):
                 if n:
                     path = "mono" if m <= mod.MAX_ROWS else "wide"
-                    print(f"WIDTH_HIST rank={rank} rows={m} path={path} steps={n}", file=sys.stderr, flush=True)
+                    print(
+                        f"WIDTH_HIST rank={rank} rows={m} path={path} steps={n}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     forward = mod._Built.forward
 
@@ -98,7 +102,10 @@ def _next_sitecustomize():
     for d in sys.path:
         f = os.path.join(os.path.abspath(d or "."), "sitecustomize.py")
         if os.path.dirname(f) != here and os.path.isfile(f):
-            exec(compile(open(f).read(), f, "exec"), {"__name__": "sitecustomize", "__file__": f})
+            exec(
+                compile(open(f).read(), f, "exec"),
+                {"__name__": "sitecustomize", "__file__": f},
+            )
             return
 
 

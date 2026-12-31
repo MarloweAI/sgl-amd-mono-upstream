@@ -41,11 +41,34 @@ def stock(logits, bias, out, valid=None):
     if valid is not None:
         ids[valid:] = -1
         w[valid:] = 0.0
-    r = fm.moe_sorting(ids, w, E, LAT, torch.bfloat16, 16, None, None, return_local_topk_ids=False,
-                       accumulate=True, output_aux=fm.AUX_SORT_OPUS, output=out)
+    r = fm.moe_sorting(
+        ids,
+        w,
+        E,
+        LAT,
+        torch.bfloat16,
+        16,
+        None,
+        None,
+        return_local_topk_ids=False,
+        accumulate=True,
+        output_aux=fm.AUX_SORT_OPUS,
+        output=out,
+    )
     st, sw, se, nv, buf, mi, rs = r[:7]
-    return w, ids, dict(sorted_token_ids=st, sorted_weights=sw, sorted_expert_ids=se, num_valid_ids=nv,
-                        m_indices=mi, reverse_sorted=rs), buf
+    return (
+        w,
+        ids,
+        dict(
+            sorted_token_ids=st,
+            sorted_weights=sw,
+            sorted_expert_ids=se,
+            num_valid_ids=nv,
+            m_indices=mi,
+            reverse_sorted=rs,
+        ),
+        buf,
+    )
 
 
 def bits(t):
@@ -73,22 +96,38 @@ def compare(logits, bias, valid=None):
     torch.cuda.synchronize()
     nv = int(aux_s["num_valid_ids"][0])
     nb = nv // 16
-    r = dict(m=m, valid=valid, nv=nv, opus=m >= route.OPUS_FROM_ROWS,
-             ids=int((ids_m != ids_s).sum()), weights=int((bits(w_m) != bits(w_s)).sum()),
-             num_valid=int((aux_m["num_valid_ids"] != aux_s["num_valid_ids"]).sum()),
-             eids=int((aux_m["sorted_expert_ids"][:nb] != aux_s["sorted_expert_ids"][:nb]).sum()),
-             sizes=int(any(aux_m[k].numel() != aux_s[k].numel() for k in aux_s)),
-             zeroed=int((out_m.view(torch.int16) != 0).sum()),
-             stock_zeroed=int((buf.view(torch.int16) != 0).sum()))
+    r = dict(
+        m=m,
+        valid=valid,
+        nv=nv,
+        opus=m >= route.OPUS_FROM_ROWS,
+        ids=int((ids_m != ids_s).sum()),
+        weights=int((bits(w_m) != bits(w_s)).sum()),
+        num_valid=int((aux_m["num_valid_ids"] != aux_s["num_valid_ids"]).sum()),
+        eids=int(
+            (aux_m["sorted_expert_ids"][:nb] != aux_s["sorted_expert_ids"][:nb]).sum()
+        ),
+        sizes=int(any(aux_m[k].numel() != aux_s[k].numel() for k in aux_s)),
+        zeroed=int((out_m.view(torch.int16) != 0).sum()),
+        stock_zeroed=int((buf.view(torch.int16) != 0).sum()),
+    )
     exact = {}
     for k in ("sorted_token_ids", "sorted_weights", "m_indices"):
         exact[k] = int((bits(aux_m[k][:nv]) != bits(aux_s[k][:nv])).sum())
-        exact[k + "_stock_aa"] = int((bits(aux_s2[k][:nv]) != bits(aux_s[k][:nv])).sum())
-    exact["reverse_sorted"] = int((aux_m["reverse_sorted"] != aux_s["reverse_sorted"]).sum())
-    exact["reverse_sorted_stock_aa"] = int((aux_s2["reverse_sorted"] != aux_s["reverse_sorted"]).sum())
+        exact[k + "_stock_aa"] = int(
+            (bits(aux_s2[k][:nv]) != bits(aux_s[k][:nv])).sum()
+        )
+    exact["reverse_sorted"] = int(
+        (aux_m["reverse_sorted"] != aux_s["reverse_sorted"]).sum()
+    )
+    exact["reverse_sorted_stock_aa"] = int(
+        (aux_s2["reverse_sorted"] != aux_s["reverse_sorted"]).sum()
+    )
     r["exact"] = exact
     blk_e = aux_s["sorted_expert_ids"][:nb].long().repeat_interleave(16)
-    r["rows_as_set"] = int((rows(aux_m, nv, blk_e) != rows(aux_s, nv, blk_e)).any(1).sum())
+    r["rows_as_set"] = int(
+        (rows(aux_m, nv, blk_e) != rows(aux_s, nv, blk_e)).any(1).sum()
+    )
     # reverse_sorted: route (t, s) -> its row, which holds it
     rs = aux_m["reverse_sorted"].long()
     p = torch.arange(m * K, device=dev)
@@ -96,12 +135,36 @@ def compare(logits, bias, valid=None):
     routed = ids_m.view(-1) >= 0
     ok = (rs >= 0) & (rs < nv)
     rc = rs.clamp(0, nv - 1)
-    bad = ~ok | (aux_m["sorted_token_ids"][rc].long() != ((s << 24) | t)) | (aux_m["m_indices"][rc].long() != t) \
+    bad = (
+        ~ok
+        | (aux_m["sorted_token_ids"][rc].long() != ((s << 24) | t))
+        | (aux_m["m_indices"][rc].long() != t)
         | (bits(aux_m["sorted_weights"][rc]) != bits(w_m).view(-1))
+    )
     r["reverse_points"] = int((bad & routed).sum() + ((rs != -1) & ~routed).sum())
-    bad = [r[k] for k in ("ids", "weights", "num_valid", "eids", "sizes", "zeroed", "rows_as_set", "reverse_points")]
+    bad = [
+        r[k]
+        for k in (
+            "ids",
+            "weights",
+            "num_valid",
+            "eids",
+            "sizes",
+            "zeroed",
+            "rows_as_set",
+            "reverse_points",
+        )
+    ]
     if r["opus"]:
-        bad += [exact[k] for k in ("sorted_token_ids", "sorted_weights", "m_indices", "reverse_sorted")]
+        bad += [
+            exact[k]
+            for k in (
+                "sorted_token_ids",
+                "sorted_weights",
+                "m_indices",
+                "reverse_sorted",
+            )
+        ]
     r["pass"] = not any(bad)
     return r
 
@@ -126,11 +189,22 @@ def check_bits(args, dev):
                 full = torch.randn(m, 6016, generator=gen, device=dev)
                 full[:, 1536 : 1536 + E] = lg
                 for b in (bias, torch.zeros_like(bias)):
-                    res.append(dict(compare(full[:, 1536 : 1536 + E], b), case=name, seed=seed,
-                                    zero_bias=bool((b == 0).all())))
+                    res.append(
+                        dict(
+                            compare(full[:, 1536 : 1536 + E], b),
+                            case=name,
+                            seed=seed,
+                            zero_bias=bool((b == 0).all()),
+                        )
+                    )
                 # a padded graph batch: the last request's 6 rows masked
-                res.append(dict(compare(full[:, 1536 : 1536 + E], bias, valid=m - 6), case=name + "-padded",
-                                seed=seed))
+                res.append(
+                    dict(
+                        compare(full[:, 1536 : 1536 + E], bias, valid=m - 6),
+                        case=name + "-padded",
+                        seed=seed,
+                    )
+                )
     if args.logits:
         d = torch.load(args.logits, map_location=dev)
         for name, lg in d.items():
@@ -146,14 +220,20 @@ def moe_weights(gen, dev):
     ri = 384
 
     def u8(*shape, lo=0, hi=256):
-        return torch.randint(lo, hi, shape, generator=gen, device=dev, dtype=torch.int32).to(torch.uint8)
+        return torch.randint(
+            lo, hi, shape, generator=gen, device=dev, dtype=torch.int32
+        ).to(torch.uint8)
 
     fp4 = torch.float4_e2m1fn_x2
     w13 = shuffle_weight_a16w4(u8(E, 2 * ri, LAT // 2), 16, True).view(fp4)
     w2 = shuffle_weight_a16w4(u8(E, LAT, ri // 2), 16, False).view(fp4)
     w13.is_shuffled = w2.is_shuffled = True
-    w13s = shuffle_scale_a16w4(u8(E, 2 * ri, LAT // 32, lo=118, hi=123).view(-1, LAT // 32), E, True)
-    w2s = shuffle_scale_a16w4(u8(E, LAT, ri // 32, lo=118, hi=123).view(-1, ri // 32), E, False)
+    w13s = shuffle_scale_a16w4(
+        u8(E, 2 * ri, LAT // 32, lo=118, hi=123).view(-1, LAT // 32), E, True
+    )
+    w2s = shuffle_scale_a16w4(
+        u8(E, LAT, ri // 32, lo=118, hi=123).view(-1, ri // 32), E, False
+    )
     return w13, w2, w13s, w2s
 
 
@@ -166,7 +246,11 @@ def run_moe(x, w, ids, wts, out, aux=None, keep=None):
 
     def over(ordinary_stage2, stage2_args, stage2_kwargs):
         keep["a2"] = stage2_args[0].clone()
-        keep["a2_scale"] = None if stage2_kwargs.get("a2_scale") is None else stage2_kwargs["a2_scale"].clone()
+        keep["a2_scale"] = (
+            None
+            if stage2_kwargs.get("a2_scale") is None
+            else stage2_kwargs["a2_scale"].clone()
+        )
         keep["sorted_ids"] = stage2_args[3].clone()
         ordinary_stage2(*stage2_args, **stage2_kwargs)
         return stage2_args[6]
@@ -174,10 +258,28 @@ def run_moe(x, w, ids, wts, out, aux=None, keep=None):
     w13, w2, w13s, w2s = w
     if aux is not None:
         register_presorted_moe(aux)
-    return fm._fused_moe_impl(x, w13, w2, wts, ids, None, ActivationType.Situv2.value, QuantType.per_1x32.value,
-                              False, w13s, w2s, None, None, dtype=torch.bfloat16,
-                              gate_mode=GateMode.INTERLEAVE.value, beta=4.0, linear_beta=25.0, output=out,
-                              quant_dtype_a=dtypes.fp8, _stage2_override=over if keep is not None else None)
+    return fm._fused_moe_impl(
+        x,
+        w13,
+        w2,
+        wts,
+        ids,
+        None,
+        ActivationType.Situv2.value,
+        QuantType.per_1x32.value,
+        False,
+        w13s,
+        w2s,
+        None,
+        None,
+        dtype=torch.bfloat16,
+        gate_mode=GateMode.INTERLEAVE.value,
+        beta=4.0,
+        linear_beta=25.0,
+        output=out,
+        quant_dtype_a=dtypes.fp8,
+        _stage2_override=over if keep is not None else None,
+    )
 
 
 def by_route(keep, m):
@@ -235,13 +337,28 @@ def check_moe(args, dev):
         torch.cuda.synchronize()
         a_s, a_s2, a_m = (by_route(k, m) for k in (keeps[0], keeps[1], kp_m))
         d = lambda a, b: float((a.float() - b.float()).abs().max())
-        res.append(dict(m=m, presort_used=used["last"], a2_shape=list(kp_m["a2"].shape),
-                        stage1_mismatch=int((a_m.view(torch.uint8) != a_s.view(torch.uint8)).sum()),
-                        stage1_stock_aa=int((a_s2.view(torch.uint8) != a_s.view(torch.uint8)).sum()),
-                        out_maxdiff=d(o_m, outs[0]), out_stock_aa=d(outs[1], outs[0]),
-                        out_rel=float((o_m.float() - outs[0].float()).norm() / outs[0].float().norm()),
-                        out_rel_aa=float((outs[1].float() - outs[0].float()).norm() / outs[0].float().norm()),
-                        finite=bool(torch.isfinite(o_m.float()).all())))
+        res.append(
+            dict(
+                m=m,
+                presort_used=used["last"],
+                a2_shape=list(kp_m["a2"].shape),
+                stage1_mismatch=int(
+                    (a_m.view(torch.uint8) != a_s.view(torch.uint8)).sum()
+                ),
+                stage1_stock_aa=int(
+                    (a_s2.view(torch.uint8) != a_s.view(torch.uint8)).sum()
+                ),
+                out_maxdiff=d(o_m, outs[0]),
+                out_stock_aa=d(outs[1], outs[0]),
+                out_rel=float(
+                    (o_m.float() - outs[0].float()).norm() / outs[0].float().norm()
+                ),
+                out_rel_aa=float(
+                    (outs[1].float() - outs[0].float()).norm() / outs[0].float().norm()
+                ),
+                finite=bool(torch.isfinite(o_m.float()).all()),
+            )
+        )
     fm.match_presorted_moe = cur
     return res
 
@@ -285,10 +402,15 @@ def check_time(args, dev):
         # every score tied (one logit, no bias): the tie rank alone orders the routes
         tied = torch.full((m, E), 0.5, device=dev)
         zb = torch.zeros_like(bias)
-        res.append(dict(m=m, stock_us=graph_us(lambda: stock(lg, bias, out)),
-                        fused_us=graph_us(lambda: route.route_sort(lg, bias, out)),
-                        stock_tied_us=graph_us(lambda: stock(tied, zb, out)),
-                        fused_tied_us=graph_us(lambda: route.route_sort(tied, zb, out))))
+        res.append(
+            dict(
+                m=m,
+                stock_us=graph_us(lambda: stock(lg, bias, out)),
+                fused_us=graph_us(lambda: route.route_sort(lg, bias, out)),
+                stock_tied_us=graph_us(lambda: stock(tied, zb, out)),
+                fused_tied_us=graph_us(lambda: route.route_sort(tied, zb, out)),
+            )
+        )
         print(json.dumps(res[-1]), flush=True)
     return res
 
@@ -300,7 +422,11 @@ def main():
     ap.add_argument("--seeds", type=int, default=2)
     ap.add_argument("--moe", action="store_true")
     ap.add_argument("--time", action="store_true")
-    ap.add_argument("--widths", type=lambda v: [int(x) for x in v.split(",")], help="rows, comma separated")
+    ap.add_argument(
+        "--widths",
+        type=lambda v: [int(x) for x in v.split(",")],
+        help="rows, comma separated",
+    )
     args = ap.parse_args()
     dev = torch.device("cuda", 0)
     t0 = time.time()

@@ -45,11 +45,22 @@ import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
-from sgl_amd_mono.common.ops import CM_DEV, ballot, butterfly, hw_exp2, permlane_swap, read_lane_i32, rsrc, uniform, xred
+from sgl_amd_mono.common.ops import (
+    CM_DEV,
+    ballot,
+    butterfly,
+    hw_exp2,
+    permlane_swap,
+    read_lane_i32,
+    rsrc,
+    uniform,
+    xred,
+)
 from sgl_amd_mono.common.plan import BLOCKS, kernel_sources, key_tuple
 from sgl_amd_mono.kimi_k3.gfx950.attention import mla_decode as md
 
@@ -82,16 +93,29 @@ STAGE_V = 8192  # 16-byte chunks of partials a merge round stages in LDS (the ri
 MAX_LAYERS = 64
 MAX_TILES = TILES * MAX_REQS
 CNT_Q = MAX_LAYERS  # a queue counter a layer, then MAX_TILES words a layer:
-CNT_H = CNT_Q  # (from CNT_Q + MAX_TILES layer) a counter a head: its W_UV pair's units done
-CNT_X = CNT_Q + MAX_LAYERS * MAX_TILES  # then 8 queue counters a layer, one an XCD's list
-CNT_G = CNT_X + 8 * MAX_LAYERS  # then 4 counters a layer: the pieces done a head group (32 heads, 3 groups)
+CNT_H = (
+    CNT_Q  # (from CNT_Q + MAX_TILES layer) a counter a head: its W_UV pair's units done
+)
+CNT_X = (
+    CNT_Q + MAX_LAYERS * MAX_TILES
+)  # then 8 queue counters a layer, one an XCD's list
+CNT_G = (
+    CNT_X + 8 * MAX_LAYERS
+)  # then 4 counters a layer: the pieces done a head group (32 heads, 3 groups)
 CNT_U = CNT_G + 4 * MAX_LAYERS  # then a layer's W_UV unit queue
-CNT_F = CNT_U + MAX_LAYERS  # then a layer's group-done flags: 3 groups x 16 copies (a few units poll a copy)
+CNT_F = (
+    CNT_U + MAX_LAYERS
+)  # then a layer's group-done flags: 3 groups x 16 copies (a few units poll a copy)
 CNT_WORDS = CNT_F + 48 * MAX_LAYERS
 NU = 2 * NHA  # W_UV units: (head, latent half)
 SM0 = 7  # the S interval's MFMA at which block t's softmax starts (after the column maxes' LDS read)
-QSW = KV // 4 + 4  # words a column of a piece's q (dims 0-511, e4m3) staged in ring slot 2: a pad, so b128 reads are conflict free
-OBW, RDW = 132, 36  # LDS words a row: a unit's bf16 o (128 + a pad), its k-half products (32 + a pad)
+QSW = (
+    KV // 4 + 4
+)  # words a column of a piece's q (dims 0-511, e4m3) staged in ring slot 2: a pad, so b128 reads are conflict free
+OBW, RDW = (
+    132,
+    36,
+)  # LDS words a row: a unit's bf16 o (128 + a pad), its k-half products (32 + a pad)
 WVW = 80  # LDS words a latent row of a unit's W_UV half (64 + a pad: a transposed read of 16 lanes is conflict free)
 HO = 12  # heads a DCP owner (the emit hooks' owner, head = HO owner + hl)
 WO = 128  # W_UV's output dims a head
@@ -101,16 +125,24 @@ WQ_HDR = 4  # the list: its pieces (twice, then 2 words free); 4 words an entry
 # G % 8 as entries 9 (G / 8) + tile, so a key range's KV is fetched into one L2 and read there 9 times
 XLEN = 9 * (-(-MAX_ENTRIES // 72))
 WQ_X = WQ_HDR + 4 * MAX_ENTRIES
-WQ_T = WQ_X + 8 * XLEN  # then a tile's split: first slot + 65536 x pieces, or -1 unsplit
+WQ_T = (
+    WQ_X + 8 * XLEN
+)  # then a tile's split: first slot + 65536 x pieces, or -1 unsplit
 WQ_WORDS = WQ_T + MAX_TILES
-PLAN_THREADS = 320  # 10 groups of 32 lanes: group c evaluates candidate c, lane r request r
+PLAN_THREADS = (
+    320  # 10 groups of 32 lanes: group c evaluates candidate c, lane r request r
+)
 # runs (most blocks a piece) as fractions of the batch's work a CTA; (0, 1): every tile unsplit
 PLAN_F = ((0, 1), (1, 2), (7, 10), (17, 20), (1, 1), (23, 20), (13, 10), (8, 5), (2, 1))
 NCLS = MAX_REQS  # piece classes: a request's pieces
 
 
-OVW = KV + 4  # words a column of a piece's fp32 partial in LDS (a pad against bank conflicts)
-PART_E = MAX_SLOTS * TC * KV  # the partials' fp32 elements (an offset there reads 0 and fetches nothing)
+OVW = (
+    KV + 4
+)  # words a column of a piece's fp32 partial in LDS (a pad against bank conflicts)
+PART_E = (
+    MAX_SLOTS * TC * KV
+)  # the partials' fp32 elements (an offset there reads 0 and fetches nothing)
 TL_W = 128  # timeline words a CTA: 32 each from waves 0, 1 (S), 4, 5 (O)
 # the W_UV stage's timeline (probe "ut" with "tl"), past the CTAs' words: 16 a CTA, then the groups' flag
 # times (16), then 32 a unit
@@ -147,7 +179,11 @@ def _agpr_hint_lowering():
 
     if getattr(fr.RocmBackend, "_agpr_alloc_hint", False):
         return
-    lower, run_pm, run_pipeline = fr.RocmBackend.lower_compile_hints, jf._run_pass_manager, jf._run_pipeline
+    lower, run_pm, run_pipeline = (
+        fr.RocmBackend.lower_compile_hints,
+        jf._run_pass_manager,
+        jf._run_pipeline,
+    )
 
     def lower_with_agpr(self, module, *, compile_hints):
         lower(self, module, compile_hints=compile_hints)
@@ -160,7 +196,10 @@ def _agpr_hint_lowering():
         for top in module.body.operations:
             if top.operation.name == "gpu.module":
                 for op in top.regions[0].blocks[0].operations:
-                    if op.operation.name in ("gpu.func", "llvm.func") and "sym_name" in op.attributes:
+                    if (
+                        op.operation.name in ("gpu.func", "llvm.func")
+                        and "sym_name" in op.attributes
+                    ):
                         name = _str(op.attributes["sym_name"])
                         if name in _AGPR_ALLOC:
                             yield op, _AGPR_ALLOC[name]
@@ -221,7 +260,13 @@ def _lds_add(ptr, val):
 def _lds_acquire(ptr):
     """Workgroup-scope acquire load of the LDS int32 at ``ptr`` (one read for the wave)."""
     return fx.Int32(
-        llvm.load(T.i32, ptr.llvm_ptr, alignment=4, ordering=llvm.AtomicOrdering.acquire, syncscope="workgroup")
+        llvm.load(
+            T.i32,
+            ptr.llvm_ptr,
+            alignment=4,
+            ordering=llvm.AtomicOrdering.acquire,
+            syncscope="workgroup",
+        )
     )
 
 
@@ -236,7 +281,9 @@ def _opaque(v):
 
 def _dma(rs, lds_ptr, voff, nbytes):
     """One wave-wide LDS DMA (``nbytes`` a lane, lane i's at ``lds_ptr`` + nbytes i), device-coherent."""
-    rocdl.raw_ptr_buffer_load_lds(rs, lds_ptr.llvm_ptr, nbytes, voff, fx.Int32(0), 0, CM_DEV)
+    rocdl.raw_ptr_buffer_load_lds(
+        rs, lds_ptr.llvm_ptr, nbytes, voff, fx.Int32(0), 0, CM_DEV
+    )
 
 
 def _words(b):
@@ -246,7 +293,9 @@ def _words(b):
 
 def _tr16(ptr):
     """ds_read_b64_tr_b16 at a lane's 8-byte aligned LDS ``ptr``: 4 bf16 as 2 i32."""
-    return fx.Vector(rocdl.ds_read_tr16_b64(T.vec(4, T.i16), ptr.llvm_ptr).result).bitcast(fx.Int32)
+    return fx.Vector(
+        rocdl.ds_read_tr16_b64(T.vec(4, T.i16), ptr.llvm_ptr).result
+    ).bitcast(fx.Int32)
 
 
 def _ldsf4(ptr):
@@ -255,31 +304,51 @@ def _ldsf4(ptr):
 
 def _mfma32(a, b, c):
     one = fx.Int32(127)
-    return fx.Vector(rocdl.mfma_scale_f32_32x32x64_f8f6f4(T.vec(16, T.f32), [a, b, c, 0, 0, 0, one, 0, one]))
+    return fx.Vector(
+        rocdl.mfma_scale_f32_32x32x64_f8f6f4(
+            T.vec(16, T.f32), [a, b, c, 0, 0, 0, one, 0, one]
+        )
+    )
 
 
 def _mfma16(a, b, c):
     one = fx.Int32(127)
-    return fx.Vector(rocdl.mfma_scale_f32_16x16x128_f8f6f4(T.vec(4, T.f32), [a, b, c, 0, 0, 0, one, 0, one]))
+    return fx.Vector(
+        rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+            T.vec(4, T.f32), [a, b, c, 0, 0, 0, one, 0, one]
+        )
+    )
 
 
 def _mfma16r(a, b, c):
     """16x16x32 e4m3 (the rope): a, b one i64 each."""
-    return fx.Vector(rocdl.mfma_f32_16x16x32_fp8_fp8(T.vec(4, T.f32), [a, b, c, 0, 0, 0]))
+    return fx.Vector(
+        rocdl.mfma_f32_16x16x32_fp8_fp8(T.vec(4, T.f32), [a, b, c, 0, 0, 0])
+    )
 
 
 @fx.struct
 class Smem:
-    kv: fx.Array[fx.Int32, max(NSLOT * SLOT_W, TC * OVW), 16]  # the ring; at a split piece's end its partial
+    kv: fx.Array[
+        fx.Int32, max(NSLOT * SLOT_W, TC * OVW), 16
+    ]  # the ring; at a split piece's end its partial
     p: fx.Array[fx.Int32, 2 * TC * PROW, 16]  # P of blocks b % 2, [column][key]
-    red: fx.Array[fx.Float32, 2 * TC * 4, 16]  # block b % 2's column maxes, [column][S wave]
+    red: fx.Array[
+        fx.Float32, 2 * TC * 4, 16
+    ]  # block b % 2's column maxes, [column][S wave]
     mrun: fx.Array[fx.Float32, 4 * TC, 16]  # the running max after block b % 4
     qr: fx.Array[fx.Int32, TC * 16, 16]  # q's rope (64 bytes a column)
     fin: fx.Array[fx.Float32, TC * 4, 16]  # each S wave's row sums, [column][S wave]
     olse: fx.Array[fx.Float32, TC, 16]  # a split piece's LSE a column
-    wt: fx.Array[fx.Float32, (MAX_KP + 1) * TC, 16]  # the merge's weights [piece][column], then 1 / their sum
-    nxt: fx.Array[fx.Int32, 8, 16]  # the next entries taken: pieces, W_UV units (by parity); a pair's count
-    rcnt: fx.Array[fx.Int32, 4, 16]  # the S waves' block maxes written so far this piece
+    wt: fx.Array[
+        fx.Float32, (MAX_KP + 1) * TC, 16
+    ]  # the merge's weights [piece][column], then 1 / their sum
+    nxt: fx.Array[
+        fx.Int32, 8, 16
+    ]  # the next entries taken: pieces, W_UV units (by parity); a pair's count
+    rcnt: fx.Array[
+        fx.Int32, 4, 16
+    ]  # the S waves' block maxes written so far this piece
 
 
 # The decode + W_UV stage, for a caller's launch of BLOCKS x THREADS threads (every CTA calls it once a layer):
@@ -316,29 +385,64 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
         q_load = lambda rq, head, t, byte: fx.Vector.filled(4, 0, fx.Int32)  # noqa: E731
     phon = "ph" in probe  # phase stamps inside an interval (with "tl")
     uton = tlon and "ut" in probe  # the W_UV stage's stamps
-    kv, kv_idx, kv_ptr, g_ptr, rank = a["kv"], a["kv_idx"], a["kv_ptr"], a["g_ptr"], a["rank"]
-    o, lse, part, plse, wq, cnt, layer = a["o"], a["lse"], a["part"], a["plse"], a["wq"], a["cnt"], a["layer"]
+    kv, kv_idx, kv_ptr, g_ptr, rank = (
+        a["kv"],
+        a["kv_idx"],
+        a["kv_ptr"],
+        a["g_ptr"],
+        a["rank"],
+    )
+    o, lse, part, plse, wq, cnt, layer = (
+        a["o"],
+        a["lse"],
+        a["part"],
+        a["plse"],
+        a["wq"],
+        a["cnt"],
+        a["layer"],
+    )
     wuv, half, tl = a["wuv"], a["half"], a["tl"]
     z = fx.Int64(0)
     tk0 = _memtime() if const_expr(tlon) else z
     rk0 = _realtime() if const_expr(tlon) else z
     tw, tb = z, z  # a wave's work and barrier waits in the loop
     t_set, t_epi, n_bl, n_un, t_pe = z, z, z, z, z
-    pe_x, pe_w, pe_m, n_last = z, z, z, z  # the piece end: to its first barrier, the wait / write, the rest
-    e_pre, e_post = z, z  # a piece's loop end to its piece end; its piece end to the next piece
+    pe_x, pe_w, pe_m, n_last = (
+        z,
+        z,
+        z,
+        z,
+    )  # the piece end: to its first barrier, the wait / write, the rest
+    e_pre, e_post = (
+        z,
+        z,
+    )  # a piece's loop end to its piece end; its piece end to the next piece
     phs = [z] * 4  # phase sums inside the loop's intervals
-    t_rdy, r_rdy = z, z  # S: the ready hook's waits; the realtime the first one returned
+    t_rdy, r_rdy = (
+        z,
+        z,
+    )  # S: the ready hook's waits; the realtime the first one returned
 
     def stamp():
         return _memtime() if const_expr(phon) else z
+
     lane = tid % 64
     wave = uniform(tid // 64)
     role = wave // 4  # 0: S, 1: O
     w = wave % 4  # S: keys 16 w .. of a block; O: dims 128 w ..
     n16, g = lane % 16, lane // 16
-    tcol = 2 * (g % 2) + g // 2  # S: the column tile a lane holds after the max transpose
+    tcol = (
+        2 * (g % 2) + g // 2
+    )  # S: the column tile a lane holds after the max transpose
     n32, hb = lane % 32, lane // 32
-    ring, pall, red, mrun, fin, qrl = lds.kv.ptr, lds.p.ptr, lds.red.ptr, lds.mrun.ptr, lds.fin.ptr, lds.qr.ptr
+    ring, pall, red, mrun, fin, qrl = (
+        lds.kv.ptr,
+        lds.p.ptr,
+        lds.red.ptr,
+        lds.mrun.ptr,
+        lds.fin.ptr,
+        lds.qr.ptr,
+    )
     # a split piece's fp32 partial at the piece's end, [column][OVW] over the ring
     ovl, olse = lds.kv.ptr, lds.olse.ptr
     r_kv = rsrc(kv)
@@ -350,12 +454,16 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
         ``kbp``."""
         base = kbp + st * GRP_W + kq * 32
         sw = (kq // 2) % 8
-        return _cat8(_lds16(base + ((2 * g) ^ sw) * 4), _lds16(base + ((2 * g + 1) ^ sw) * 4))
+        return _cat8(
+            _lds16(base + ((2 * g) ^ sw) * 4), _lds16(base + ((2 * g + 1) ^ sw) * 4)
+        )
 
     def kop_rope(kbp):
         """The rope MFMAs' A operands of key kq: its rope chunk g (dims 512 + 16 g ..), half r for
         MFMA r."""
-        return _lds16(kbp + 4 * GRP_W + kq * 16 + (g ^ ((kq // 4) % 4)) * 4).bitcast(fx.Int64)
+        return _lds16(kbp + 4 * GRP_W + kq * 16 + (g ^ ((kq // 4) % 4)) * 4).bitcast(
+            fx.Int64
+        )
 
     # P V's V^T reads: transposed read rho of MFMA d, lane l: key 32 hb + 8 rho + grp / 2 (grp =
     # l % 16) at chunk (2 d + (l / 16) % 2) ^ ((key / 2) % 8): one of two per-lane words plus a
@@ -368,8 +476,13 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
 
     def vop(kbp, d):
         """P V MFMA d's A operand (V^T, dims 128 w + 32 d + n32; byte e = key 32 hb + e)."""
-        vs = [_tr8(kbp + v_c[d % 2] + (256 * rho + 16 * ((d // 2) ^ (rho % 2)))) for rho in range(4)]
-        return fx.Vector.from_elements([vs[r_][w_] for r_ in range(4) for w_ in range(2)], fx.Int32)
+        vs = [
+            _tr8(kbp + v_c[d % 2] + (256 * rho + 16 * ((d // 2) ^ (rho % 2))))
+            for rho in range(4)
+        ]
+        return fx.Vector.from_elements(
+            [vs[r_][w_] for r_ in range(4) for w_ in range(2)], fx.Int32
+        )
 
     def kv_rows(bb, kvp, L):
         """Lane l: the byte offset of absolute block bb's key l's record (past the request its
@@ -387,10 +500,16 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
 
     def kv_offs(rall):
         """This O wave's 9 load offsets (words) of a block (``rall``: lane l key l's record offset)."""
-        rows = [fx.Int32(rocdl.ds_bpermute(T.i32, (8 * i + lane // 8) * 4, rall)) for i in range(8)]
+        rows = [
+            fx.Int32(rocdl.ds_bpermute(T.i32, (8 * i + lane // 8) * 4, rall))
+            for i in range(8)
+        ]
         rows.append(fx.Int32(rocdl.ds_bpermute(T.i32, (16 * w + lane // 4) * 4, rall)))
         rocdl.sched_barrier(0)
-        out = [_words(rows[i] + 128 * w + ((lane % 8) ^ ((4 * i + lane // 16) % 8)) * 16) for i in range(8)]
+        out = [
+            _words(rows[i] + 128 * w + ((lane % 8) ^ ((4 * i + lane // 16) % 8)) * 16)
+            for i in range(8)
+        ]
         out.append(_words(rows[8] + 512 + ((lane % 4) ^ ((lane // 16) % 4)) * 16))
         return out
 
@@ -401,7 +520,11 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
         if const_expr("noload" in probe):
             return fx.Vector.filled(4, 0, fx.Int32)
         if const_expr(dev):
-            return fx.Vector(bo.buffer_load(r_kv, off, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV))
+            return fx.Vector(
+                bo.buffer_load(
+                    r_kv, off, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
+                )
+            )
         return fx.Vector(bo.buffer_load(r_kv, off, vec_width=4, dtype=T.i32))
 
     def kv_st(v, b, i):
@@ -462,7 +585,9 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
         u = uniform(_ld(wq, ew))
         b0 = uniform(_ld(wq, ew + 1))
         b1 = uniform(_ld(wq, ew + 2))
-        sk = uniform(_ld(wq, ew + 3))  # < 0: the tile is unsplit; else its partial slot + 4096 x its pieces
+        sk = uniform(
+            _ld(wq, ew + 3)
+        )  # < 0: the tile is unsplit; else its partial slot + 4096 x its pieces
         pq = u >> 12  # the piece's index in its tile
         u = u & 4095
         slot = (sk < 0).select(fx.Int32(-1), sk & 4095)
@@ -473,8 +598,12 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
         kvp = _ld(kv_ptr, rq)
         L = _ld(kv_ptr, rq + 1) - kvp
         P = _ld(g_ptr, rq + 1) - _ld(g_ptr, rq) - G
-        lim0 = fx.max(fx.Int32(0), fx.min(L, (P + 2 * rp - rank + 8 * DCP) // 8 - DCP + 1))
-        lim1 = fx.max(fx.Int32(0), fx.min(L, (P + 2 * rp + 1 - rank + 8 * DCP) // 8 - DCP + 1))
+        lim0 = fx.max(
+            fx.Int32(0), fx.min(L, (P + 2 * rp - rank + 8 * DCP) // 8 - DCP + 1)
+        )
+        lim1 = fx.max(
+            fx.Int32(0), fx.min(L, (P + 2 * rp + 1 - rank + 8 * DCP) // 8 - DCP + 1)
+        )
         L = uniform(L)
         kvp = uniform(kvp)
         b1 = fx.min(b1, (uniform(lim1) + BK - 1) // BK)
@@ -505,13 +634,21 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
             lx = _opaque(lane)
             for i0 in range_constexpr(0, 16, 4):
                 cs = [8 * wave + i // 2 for i in range(i0, i0 + 4)]
-                vs = [_ldsf4(ovl + cs[i] * OVW + 4 * (64 * ((i0 + i) % 2) + lx)) for i in range(4)]
+                vs = [
+                    _ldsf4(ovl + cs[i] * OVW + 4 * (64 * ((i0 + i) % 2) + lx))
+                    for i in range(4)
+                ]
                 for i in range_constexpr(4 if "nopw" not in probe else 0):
                     bo.buffer_store(vs[i], r_part, (slot * TC + cs[i]) * KV + 4 * (64 * ((i0 + i) % 2) + lx),
                                     cache_modifier=CM_DEV)  # fmt: skip
                 rocdl.sched_barrier(0)
             if wave == 0:
-                bo.buffer_store(fx.Float32(fx.ptr_load(olse + lx)), r_plse, slot * TC + lx, cache_modifier=CM_DEV)
+                bo.buffer_store(
+                    fx.Float32(fx.ptr_load(olse + lx)),
+                    r_plse,
+                    slot * TC + lx,
+                    cache_modifier=CM_DEV,
+                )
         rocdl.s_waitcnt(vmcnt=0)
         _bar()
         if const_expr(tlon):
@@ -520,7 +657,12 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
             # a head group holds npc / 3 pieces (3 tiles a request); its last piece raises the group's flags
             if _atomic_add(gcnt + fx.Int64(4) * fx.Int64(ht), 1) == npc // 3 - 1:
                 for f in range_constexpr(16):
-                    bo.buffer_store(fx.Int32(1), rsrc(cnt), CNT_F + 48 * layer + 16 * ht + f, cache_modifier=CM_DEV)
+                    bo.buffer_store(
+                        fx.Int32(1),
+                        rsrc(cnt),
+                        CNT_F + 48 * layer + 16 * ht + f,
+                        cache_modifier=CM_DEV,
+                    )
                 if const_expr(uton):
                     bo.buffer_store(fx.Int32(_realtime()), rsrc(tl), TL_UG + ht)
         return ta_, tb_, lst
@@ -565,7 +707,9 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
             d = d + 1
             x = (xcc + d) % 8
             v = _atomic_add(cx + fx.Int64(4) * fx.Int64(x), 1) + kfirst(x)
-        return (v < xlen(x)).select(_ld(wq, WQ_X + x * XLEN + fx.min(v, fx.Int32(XLEN - 1))), npc)
+        return (v < xlen(x)).select(
+            _ld(wq, WQ_X + x * XLEN + fx.min(v, fx.Int32(XLEN - 1))), npc
+        )
 
     if const_expr(uton):
         if tid == 0:
@@ -588,7 +732,9 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
     if role == 0:
         while idx < npc:
             ta = _memtime() if const_expr(tlon) else z
-            u, rq, rp, ht, b0, b1, slot, kvp, L, nb, ni, kend0, kend1, pq, kp = entry(idx)
+            u, rq, rp, ht, b0, b1, slot, kvp, L, nb, ni, kend0, kend1, pq, kp = entry(
+                idx
+            )
             te_ = z
             nv = fx.Int32(0)
             if const_expr(tlon):
@@ -610,8 +756,17 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                 for i in range_constexpr(8):
                     k = 256 * i + tid
                     col, ch = k // 32, k % 32
-                    qv.append(q_load(rq, HT * ht + 16 * ((col // 16) % 2) + col % 16, RT * rp + col // 32, 16 * ch))
-                qrv = q_load(rq, HT * ht + 16 * (w % 2) + n16, RT * rp + w // 2, 512 + 16 * g)
+                    qv.append(
+                        q_load(
+                            rq,
+                            HT * ht + 16 * ((col // 16) % 2) + col % 16,
+                            RT * rp + col // 32,
+                            16 * ch,
+                        )
+                    )
+                qrv = q_load(
+                    rq, HT * ht + 16 * (w % 2) + n16, RT * rp + w // 2, 512 + 16 * g
+                )
                 rocdl.sched_barrier(0)
                 for i in range_constexpr(8):
                     k = 256 * i + tid
@@ -623,7 +778,12 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                 qops = []
                 for ct in range_constexpr(4):
                     qb = qsl + (16 * ct + n16) * QSW + 8 * g
-                    qops.append([_cat8(_lds16(qb + 32 * st), _lds16(qb + 32 * st + 4)) for st in range(4)])
+                    qops.append(
+                        [
+                            _cat8(_lds16(qb + 32 * st), _lds16(qb + 32 * st + 4))
+                            for st in range(4)
+                        ]
+                    )
                 # block -1's column maxes (none: the first interval's softmax is of no keys)
                 fx.ptr_store(fx.Float32(NINF), red + TC * 4 + (16 * tcol + n16) * 4 + w)
                 _bar()
@@ -631,8 +791,12 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                     tn = _memtime()
                     t_set = t_set + (tn - ta)
                     ta = tn
-                xc = [fx.Float32(NINF)] * 16  # block t's scores, element 4 ct + v: key 16 w + 4 g + v
-                mg = [fx.Float32(NEG)] * 4  # the running max (column tile ct's column n16)
+                xc = [
+                    fx.Float32(NINF)
+                ] * 16  # block t's scores, element 4 ct + v: key 16 w + 4 g + v
+                mg = [
+                    fx.Float32(NEG)
+                ] * 4  # the running max (column tile ct's column n16)
                 lw = [fx.Float32(0.0)] * 4  # the lane's row sums at mg
 
                 def s_iv(t, xc, mg, lw, phs, tq0, nxt_max=1):
@@ -676,15 +840,26 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                             for c4 in range_constexpr(4):
                                 r4 = _ldsf4(rb + (16 * c4 + n16) * 4)
                                 # two 3-input maxes: (r0, r1, r2), then (that, r3, the running max)
-                                b3 = fx.max(fx.max(fx.Float32(r4[0]), fx.Float32(r4[1])), fx.Float32(r4[2]))
+                                b3 = fx.max(
+                                    fx.max(fx.Float32(r4[0]), fx.Float32(r4[1])),
+                                    fx.Float32(r4[2]),
+                                )
                                 mn.append(fx.max(fx.max(b3, fx.Float32(r4[3])), mg[c4]))
                                 off.append(fx.Float32(PRE) - mn[c4])
                             if (w == 0) & (g == 0):
                                 for c4 in range_constexpr(4):
-                                    fx.ptr_store(mn[c4], mrun + ((t + 4) % 4) * TC + 16 * c4 + n16)
+                                    fx.ptr_store(
+                                        mn[c4],
+                                        mrun + ((t + 4) % 4) * TC + 16 * c4 + n16,
+                                    )
                         if const_expr(i == 11):
                             # the rope's q of the four column tiles
-                            qrs = [_lds16(qrl + (16 * c4 + n16) * 16 + 4 * g).bitcast(fx.Int64) for c4 in range(4)]
+                            qrs = [
+                                _lds16(qrl + (16 * c4 + n16) * 16 + 4 * g).bitcast(
+                                    fx.Int64
+                                )
+                                for c4 in range(4)
+                            ]
                         if const_expr(SM0 <= i < SM0 + 16):
                             # softmax element e of block t: column tile e / 4, key 16 w + 4 g + e % 4
                             e = i - SM0
@@ -692,11 +867,16 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                             if const_expr("nosm" in probe):
                                 ps.append(xc[e] + off[c4])
                             else:
-                                ps.append(hw_exp2(fmath.fma(xc[e], fx.Float32(qk_c), off[c4])))
+                                ps.append(
+                                    hw_exp2(fmath.fma(xc[e], fx.Float32(qk_c), off[c4]))
+                                )
                             if const_expr(e % 4 == 3):
                                 q4 = ps[e - 3 : e + 1]
                                 fx.ptr_store(_e4m3x4(q4), pb + 16 * c4 * PROW)
-                                lw2.append(lw[c4] * hw_exp2(mg[c4] - mn[c4]) + ((q4[0] + q4[1]) + (q4[2] + q4[3])))
+                                lw2.append(
+                                    lw[c4] * hw_exp2(mg[c4] - mn[c4])
+                                    + ((q4[0] + q4[1]) + (q4[2] + q4[3]))
+                                )
                         rocdl.sched_barrier(0)
                     tq2 = stamp()
                     xn = [fx.Float32(sacc[c][v]) for c in range(4) for v in range(4)]
@@ -706,25 +886,44 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                         cm = []
                         for ct in range_constexpr(4):
                             if const_expr(nxt_max == 2):
-                                room = kend0 - kbase - BK if ct < 2 else kend1 - kbase - BK
+                                room = (
+                                    kend0 - kbase - BK if ct < 2 else kend1 - kbase - BK
+                                )
                                 for v in range_constexpr(4):
-                                    xn[4 * ct + v] = (fx.Int32(v) < room).select(xn[4 * ct + v], fx.Float32(NINF))
+                                    xn[4 * ct + v] = (fx.Int32(v) < room).select(
+                                        xn[4 * ct + v], fx.Float32(NINF)
+                                    )
                             xs = xn[4 * ct : 4 * ct + 4]
-                            cm.append(fx.max(fx.max(fx.max(xs[0], xs[1]), xs[2]), xs[3]))
+                            cm.append(
+                                fx.max(fx.max(fx.max(xs[0], xs[1]), xs[2]), xs[3])
+                            )
                         # the four tiles' maxes over the wave's 16 keys (lane bits 4, 5) as one transpose:
                         # 32-swap tiles (0, 1) and (2, 3), then 16-swap the two results; lane l ends with
                         # tile (0, 2, 1, 3)[l / 16], column l % 16
-                        a0, a1 = permlane_swap(32, cm[0].bitcast(fx.Int32), cm[1].bitcast(fx.Int32))
-                        a2, a3 = permlane_swap(32, cm[2].bitcast(fx.Int32), cm[3].bitcast(fx.Int32))
+                        a0, a1 = permlane_swap(
+                            32, cm[0].bitcast(fx.Int32), cm[1].bitcast(fx.Int32)
+                        )
+                        a2, a3 = permlane_swap(
+                            32, cm[2].bitcast(fx.Int32), cm[3].bitcast(fx.Int32)
+                        )
                         r01 = fx.max(a0.bitcast(fx.Float32), a1.bitcast(fx.Float32))
                         r23 = fx.max(a2.bitcast(fx.Float32), a3.bitcast(fx.Float32))
-                        b0_, b1_ = permlane_swap(16, r01.bitcast(fx.Int32), r23.bitcast(fx.Int32))
+                        b0_, b1_ = permlane_swap(
+                            16, r01.bitcast(fx.Int32), r23.bitcast(fx.Int32)
+                        )
                         m_ = fx.max(b0_.bitcast(fx.Float32), b1_.bitcast(fx.Float32))
                         # -inf for a fully masked column: the running max (from NEG) absorbs it
-                        fx.ptr_store(fx.Float32(m_) * qk_c, rbn + (16 * tcol + n16) * 4 + w)
+                        fx.ptr_store(
+                            fx.Float32(m_) * qk_c, rbn + (16 * tcol + n16) * 4 + w
+                        )
                     if const_expr(phon):
                         tq3 = stamp()
-                        phs = [phs[0] + (tq1 - tq0), phs[1] + (tq2 - tq1), phs[2] + (tq3 - tq2), phs[3]]
+                        phs = [
+                            phs[0] + (tq1 - tq0),
+                            phs[1] + (tq2 - tq1),
+                            phs[2] + (tq3 - tq2),
+                            phs[3],
+                        ]
                     return xn, mn, lw2, phs
 
                 # block t's softmax needs the mask only in the piece's last block: pieces are whole blocks and
@@ -750,7 +949,11 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                 ta, tw, tb = end_iv(ta, tw, tb)
                 # the wave's row sums over its 16 keys
                 for ct in range_constexpr(4):
-                    lt = xred(fx.Float32(xred(fx.Float32(lw[ct]), 16, lambda x, y: x + y)), 32, lambda x, y: x + y)
+                    lt = xred(
+                        fx.Float32(xred(fx.Float32(lw[ct]), 16, lambda x, y: x + y)),
+                        32,
+                        lambda x, y: x + y,
+                    )
                     if g == 0:
                         fx.ptr_store(fx.Float32(lt), fin + (16 * ct + n16) * 4 + w)
             else:
@@ -764,10 +967,18 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                 e_pre = e_pre + (tpe - ta)
             ta_, tb_, lst = piece_end(u, rq, rp, ht, slot, pq, kp, nxt + npk % 2)
             if const_expr(tlon):
-                t_pe, pe_x, pe_w, pe_m, n_last, te_ = pe_add(slot, tpe, ta_, tb_, lst, t_pe, pe_x, pe_w, pe_m, n_last)
+                t_pe, pe_x, pe_w, pe_m, n_last, te_ = pe_add(
+                    slot, tpe, ta_, tb_, lst, t_pe, pe_x, pe_w, pe_m, n_last
+                )
             if const_expr("nops" in probe):
                 # timing probe: 8 KB of straight-line code run once a piece (the cost of cold code)
-                llvm.inline_asm(res=None, operands_=[], asm_string="s_nop 0\n" * 2048, constraints="", has_side_effects=True)
+                llvm.inline_asm(
+                    res=None,
+                    operands_=[],
+                    asm_string="s_nop 0\n" * 2048,
+                    constraints="",
+                    has_side_effects=True,
+                )
             # every wave done with the ring and the LDS tables before the next piece
             _bar()
             idx = uniform(fx.Int32(fx.ptr_load(nxt + npk % 2)))
@@ -779,7 +990,9 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
     else:
         while idx < npc:
             ta = _memtime() if const_expr(tlon) else z
-            u, rq, rp, ht, b0, b1, slot, kvp, L, nb, ni, kend0, kend1, pq, kp = entry(idx)
+            u, rq, rp, ht, b0, b1, slot, kvp, L, nb, ni, kend0, kend1, pq, kp = entry(
+                idx
+            )
             te_ = z
             if const_expr(tlon):
                 n_bl = n_bl + fx.Int64(nb)
@@ -792,8 +1005,13 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                     tn = _memtime()
                     t_set = t_set + (tn - ta)
                     ta = tn
-                acc = [[fx.Vector.filled(16, 0.0, fx.Float32) for _ in range(2)] for _ in range(4)]  # O^T tiles (d, ct)
-                mp = [fx.Float32(NEG)] * 2  # the running max after block b - 1 (column 32 ct + n32)
+                acc = [
+                    [fx.Vector.filled(16, 0.0, fx.Float32) for _ in range(2)]
+                    for _ in range(4)
+                ]  # O^T tiles (d, ct)
+                mp = [
+                    fx.Float32(NEG)
+                ] * 2  # the running max after block b - 1 (column 32 ct + n32)
                 one = fx.Float32(1.0)
 
                 def o_iv(t, st, rw, acc, mp, phs, dev=False):
@@ -809,24 +1027,44 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                     kb = ring + (bp % NSLOT) * SLOT_W
                     pops = []
                     for ct in range_constexpr(2):
-                        pp = pall + (bp % 2) * (TC * PROW) + (32 * ct + n32) * PROW + 8 * hb
+                        pp = (
+                            pall
+                            + (bp % 2) * (TC * PROW)
+                            + (32 * ct + n32) * PROW
+                            + 8 * hb
+                        )
                         pops.append(_cat8(_lds16(pp), _lds16(pp + 4)))
                     vt = [vop(kb, 0), vop(kb, 1)]
-                    mn = [fx.Float32(fx.ptr_load(mrun + (bp % 4) * TC + 32 * ct + n32)) for ct in range(2)]
+                    mn = [
+                        fx.Float32(fx.ptr_load(mrun + (bp % 4) * TC + 32 * ct + n32))
+                        for ct in range(2)
+                    ]
                     al = [hw_exp2(mp[ct] - mn[ct]) for ct in range(2)]
                     if ballot((al[0] != one) | (al[1] != one)) != fx.Int64(0):
                         # one 16-wide multiply a tile: v_pk_mul_f32 pairs (SLP is off). The packed op issues on the
                         # MFMA pipe, which O's 8 and S's 24 MFMAs leave half idle; 8 of them cost the O wave
                         # less than 16 single v_mul_f32
-                        als = [fx.Vector.from_elements([al[ct]] * 16, fx.Float32) for ct in range(2)]
-                        acc = [[acc[d][ct] * als[ct] for ct in range(2)] for d in range(4)]
+                        als = [
+                            fx.Vector.from_elements([al[ct]] * 16, fx.Float32)
+                            for ct in range(2)
+                        ]
+                        acc = [
+                            [acc[d][ct] * als[ct] for ct in range(2)] for d in range(4)
+                        ]
                     tq1 = stamp()
                     # the feed among the 8 MFMAs: block t + 2 into its slot (it overwrites the slot's group w,
                     # which this wave's V^T reads cover: in this wave's LDS order, after all four of them) and
                     # block t + 3 into registers, store j then load j, in load order (each store waits for its
                     # own load alone)
                     nst = [None] * NLD
-                    stores = {2: (0, 1), 3: (2,), 4: (3, 4), 5: (5,), 6: (6,), 7: (7, 8)}
+                    stores = {
+                        2: (0, 1),
+                        3: (2,),
+                        4: (3, 4),
+                        5: (5,),
+                        6: (6,),
+                        7: (7, 8),
+                    }
                     for i in range_constexpr(8):
                         d, ct = i // 2, i % 2
                         if const_expr(ct == 0 and d < 2):
@@ -842,7 +1080,12 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                     rw = rn
                     if const_expr(phon):
                         tq3 = stamp()
-                        phs = [phs[0] + (tq1 - tq0), phs[1] + (tq2 - tq1), phs[2] + (tq3 - tq2), phs[3]]
+                        phs = [
+                            phs[0] + (tq1 - tq0),
+                            phs[1] + (tq2 - tq1),
+                            phs[2] + (tq3 - tq2),
+                            phs[3],
+                        ]
                     return nst, rw, acc, mn, phs
 
                 # intervals -1 and 0: the feed alone
@@ -872,10 +1115,24 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                 lt, inv, lv = [], [], []
                 for ct in range_constexpr(2):
                     f4 = _ldsf4(fin + (32 * ct + n32e) * 4)
-                    s_ = (fx.Float32(f4[0]) + fx.Float32(f4[1])) + (fx.Float32(f4[2]) + fx.Float32(f4[3]))
+                    s_ = (fx.Float32(f4[0]) + fx.Float32(f4[1])) + (
+                        fx.Float32(f4[2]) + fx.Float32(f4[3])
+                    )
                     okl = s_ > fx.Float32(0.0)
                     inv.append(okl.select(fx.Float32(1.0) / s_, fx.Float32(0.0)))
-                    lv.append(okl.select((mp[ct] - PRE + fx.Float32(rocdl.log(T.f32, fx.Float32(s_).ir_value()))) * LN2, fx.Float32(NEG)))
+                    lv.append(
+                        okl.select(
+                            (
+                                mp[ct]
+                                - PRE
+                                + fx.Float32(
+                                    rocdl.log(T.f32, fx.Float32(s_).ir_value())
+                                )
+                            )
+                            * LN2,
+                            fx.Float32(NEG),
+                        )
+                    )
                 if slot < 0:
                     # unsplit: bf16 o and the LSE
                     for ct in range_constexpr(2):
@@ -883,21 +1140,44 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                         head = HT * ht + n32e
                         for d in range_constexpr(4):
                             for qd in range_constexpr(4):
-                                vals = [fx.Float32(acc[d][ct][4 * qd + e]) * inv[ct] for e in range(4)]
+                                vals = [
+                                    fx.Float32(acc[d][ct][4 * qd + e]) * inv[ct]
+                                    for e in range(4)
+                                ]
                                 dim = 128 * w + 32 * d + 8 * qd + 4 * hbe
-                                obf = fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-                                bo.buffer_store(obf, rsrc(o), ((orow * NHA + head) * KV + dim) // 2, cache_modifier=CM_DEV)
+                                obf = (
+                                    fx.Vector.from_elements(vals, fx.Float32)
+                                    .to(fx.BFloat16)
+                                    .bitcast(fx.Int32)
+                                )
+                                bo.buffer_store(
+                                    obf,
+                                    rsrc(o),
+                                    ((orow * NHA + head) * KV + dim) // 2,
+                                    cache_modifier=CM_DEV,
+                                )
                         if (w == 0) & (hbe == 0):
-                            bo.buffer_store(lv[ct], rsrc(lse), orow * NHA + head, cache_modifier=CM_DEV)
+                            bo.buffer_store(
+                                lv[ct],
+                                rsrc(lse),
+                                orow * NHA + head,
+                                cache_modifier=CM_DEV,
+                            )
                 else:
                     # a split piece: its fp32 partial (normalized) and LSE into LDS for the piece's end
                     for ct in range_constexpr(2):
                         col = 32 * ct + n32e
                         for d in range_constexpr(4):
                             for qd in range_constexpr(4):
-                                vals = [fx.Float32(acc[d][ct][4 * qd + e]) * inv[ct] for e in range(4)]
+                                vals = [
+                                    fx.Float32(acc[d][ct][4 * qd + e]) * inv[ct]
+                                    for e in range(4)
+                                ]
                                 dim = 128 * w + 32 * d + 8 * qd + 4 * hbe
-                                _st16(ovl + col * OVW + dim, fx.Vector.from_elements(vals, fx.Float32))
+                                _st16(
+                                    ovl + col * OVW + dim,
+                                    fx.Vector.from_elements(vals, fx.Float32),
+                                )
                         if (w == 0) & (hbe == 0):
                             fx.ptr_store(lv[ct], olse + col)
             else:
@@ -912,16 +1192,29 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                         for d in range_constexpr(4):
                             for qd in range_constexpr(4):
                                 dim = 128 * w + 32 * d + 8 * qd + 4 * hbe
-                                bo.buffer_store(fx.Vector.filled(2, 0, fx.Int32), rsrc(o), ((orow * NHA + head) * KV + dim) // 2, cache_modifier=CM_DEV)
+                                bo.buffer_store(
+                                    fx.Vector.filled(2, 0, fx.Int32),
+                                    rsrc(o),
+                                    ((orow * NHA + head) * KV + dim) // 2,
+                                    cache_modifier=CM_DEV,
+                                )
                         if (w == 0) & (hbe == 0):
-                            bo.buffer_store(fx.Float32(NEG), rsrc(lse), orow * NHA + head, cache_modifier=CM_DEV)
+                            bo.buffer_store(
+                                fx.Float32(NEG),
+                                rsrc(lse),
+                                orow * NHA + head,
+                                cache_modifier=CM_DEV,
+                            )
                 else:
                     for ct in range_constexpr(2):
                         col = 32 * ct + n32e
                         for d in range_constexpr(4):
                             for qd in range_constexpr(4):
                                 dim = 128 * w + 32 * d + 8 * qd + 4 * hbe
-                                _st16(ovl + col * OVW + dim, fx.Vector.filled(4, 0.0, fx.Float32))
+                                _st16(
+                                    ovl + col * OVW + dim,
+                                    fx.Vector.filled(4, 0.0, fx.Float32),
+                                )
                         if (w == 0) & (hbe == 0):
                             fx.ptr_store(fx.Float32(NEG), olse + col)
             tpe = _memtime() if const_expr(tlon) else z
@@ -929,7 +1222,9 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                 e_pre = e_pre + (tpe - ta)
             ta_, tb_, lst = piece_end(u, rq, rp, ht, slot, pq, kp, nxt + npk % 2)
             if const_expr(tlon):
-                t_pe, pe_x, pe_w, pe_m, n_last, te_ = pe_add(slot, tpe, ta_, tb_, lst, t_pe, pe_x, pe_w, pe_m, n_last)
+                t_pe, pe_x, pe_w, pe_m, n_last, te_ = pe_add(
+                    slot, tpe, ta_, tb_, lst, t_pe, pe_x, pe_w, pe_m, n_last
+                )
             # every wave done with the ring and the LDS tables before the next piece
             _bar()
             idx = uniform(fx.Int32(fx.ptr_load(nxt + npk % 2)))
@@ -949,7 +1244,9 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
     ua = cnt + fx.Int64(4 * (CNT_U + layer))
     nrq = uniform(_ld(wq, 2))
     srows = G * nrq
-    ttl = ring + 32 * OBW + 4 * 32 * RDW  # the tile table in LDS (past the unit's o and k-half products), a word a tile
+    ttl = (
+        ring + 32 * OBW + 4 * 32 * RDW
+    )  # the tile table in LDS (past the unit's o and k-half products), a word a tile
     wvl = ttl + 512  # the unit's W_UV half: [256 latent][128 out] bf16, WVW words a row
     for k0 in range_constexpr(0, MAX_TILES, THREADS):
         if k0 + tid < TILES * nrq:
@@ -959,14 +1256,22 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
     _bar()
     ui = uniform(fx.Int32(fx.ptr_load(nxt + 2)))
     nuk = fx.Int32(1)
-    r_o, r_half = rsrc(o, srows * fx.Int32(NHA * KV * 2)), rsrc(half)  # o: a split row's load fetches nothing
-    pc = cnt + fx.Int64(4 * (CNT_H + layer * MAX_TILES))  # the head's W_UV pair: its units done
+    r_o, r_half = (
+        rsrc(o, srows * fx.Int32(NHA * KV * 2)),
+        rsrc(half),
+    )  # o: a split row's load fetches nothing
+    pc = cnt + fx.Int64(
+        4 * (CNT_H + layer * MAX_TILES)
+    )  # the head's W_UV pair: its units done
     # the unit's bf16 o, [32 rows][256 dims] (OBW words a row), and the second k half's products,
     # [n tile][32 rows][RDW]: rows padded so a b128 read of 16 lanes (16 rows) is bank-conflict free
     obl = ring
     rdl = ring + 32 * OBW
     lu = _opaque(lane)
-    nt, kh = wave % 4, wave // 4  # GEMV: wave's 32 output dims and half of the unit's 256 latent dims
+    nt, kh = (
+        wave % 4,
+        wave // 4,
+    )  # GEMV: wave's 32 output dims and half of the unit's 256 latent dims
     q16, s16 = lu // 16, lu % 16
 
     def wop(st):
@@ -978,10 +1283,25 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
         for r in range_constexpr(2):
             row = 128 * kh + 16 * st + 8 * (q16 // 2) + 4 * r + s16 // 4
             vs.append(_tr16(wvl + row * WVW + 16 * nt + 8 * (q16 % 2) + 2 * (s16 % 4)))
-        return fx.Vector.from_elements([vs[0][0], vs[0][1], vs[1][0], vs[1][1]], fx.Int32)
+        return fx.Vector.from_elements(
+            [vs[0][0], vs[0][1], vs[1][0], vs[1][1]], fx.Int32
+        )
 
     nut = fx.Int32(0)
-    m0, m1, m2, m3, m4, m5, m6, ur0, ur1, ur6, ph_a, ph_b = z, z, z, z, z, z, z, z, z, z, z, z  # (timeline)
+    m0, m1, m2, m3, m4, m5, m6, ur0, ur1, ur6, ph_a, ph_b = (
+        z,
+        z,
+        z,
+        z,
+        z,
+        z,
+        z,
+        z,
+        z,
+        z,
+        z,
+        z,
+    )  # (timeline)
     while ui < (0 if const_expr("nounit" in probe) else NU):
         ph_a, ph_b = z, z
         if const_expr(uton):
@@ -994,15 +1314,32 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
         gh = h // HT
         # W_UV[h]'s latent half c (bf16 [512 latent][128 out]: one contiguous 64 KB) into LDS before the wait
         for st in range_constexpr(8 if "zw" not in probe else 0):
-            k = st * THREADS + tid  # 16-byte chunk k: latent row k / 16, out dims 8 (k % 16) ..
-            _st16(wvl + (k // 16) * WVW + 4 * (k % 16), _ld4(wuv, ((h * KV + 256 * c) * WO + 8 * k) // 2))
+            k = (
+                st * THREADS + tid
+            )  # 16-byte chunk k: latent row k / 16, out dims 8 (k % 16) ..
+            _st16(
+                wvl + (k // 16) * WVW + 4 * (k % 16),
+                _ld4(wuv, ((h * KV + 256 * c) * WO + 8 * k) // 2),
+            )
         if const_expr("nowait" not in probe):
             if tid == 0:
                 fw = CNT_F + 48 * layer + 16 * gh + ui % 16
-                v = fx.Int32(bo.buffer_load(rsrc(cnt), fw, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+                v = fx.Int32(
+                    bo.buffer_load(
+                        rsrc(cnt), fw, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+                    )
+                )
                 while v == 0:
                     rocdl.s_sleep(4)
-                    v = fx.Int32(bo.buffer_load(rsrc(cnt), fw, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+                    v = fx.Int32(
+                        bo.buffer_load(
+                            rsrc(cnt),
+                            fw,
+                            vec_width=1,
+                            dtype=T.i32,
+                            cache_modifier=CM_DEV,
+                        )
+                    )
         _bar()
         if const_expr(uton):
             rocdl.sched_barrier(0)
@@ -1025,13 +1362,23 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                 rq_ = rr // G
                 jr = rr - G * rq_
                 col = (jr % 2) * 32 + h % 32
-                tv = uniform(fx.Int32(fx.ptr_load(ttl + TILES * rq_ + 3 * (jr // 2) + gh)))
-                kq = (live & (tv >= 0)).select(tv >> 16, fx.Int32(0)) * fx.Int32(0 if "nomerge" in probe else 1)
+                tv = uniform(
+                    fx.Int32(fx.ptr_load(ttl + TILES * rq_ + 3 * (jr // 2) + gh))
+                )
+                kq = (live & (tv >= 0)).select(tv >> 16, fx.Int32(0)) * fx.Int32(
+                    0 if "nomerge" in probe else 1
+                )
                 rows.append((rl, rr, live, tv, kq, tv & 65535, col))
 
             def part_ld(kq, s0, col, p):
-                base = (p < kq).select(((s0 + p) * TC + col) * KV + d4, fx.Int32(PART_E))
-                return fx.Vector(bo.buffer_load(r_part, base, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV))
+                base = (p < kq).select(
+                    ((s0 + p) * TC + col) * KV + d4, fx.Int32(PART_E)
+                )
+                return fx.Vector(
+                    bo.buffer_load(
+                        r_part, base, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV
+                    )
+                )
 
             lds_ = []
             for i in range_constexpr(4):
@@ -1056,7 +1403,9 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                     okl = lu < kq
                     lp = okl.select(lp, fx.Float32(NEG))
                     mx = fx.Float32(butterfly(lp, (32, 16, 8, 4, 2, 1), fx.max))
-                    wl = okl.select(hw_exp2((lp - mx) * fx.Float32(LOG2E)), fx.Float32(0.0))
+                    wl = okl.select(
+                        hw_exp2((lp - mx) * fx.Float32(LOG2E)), fx.Float32(0.0)
+                    )
                     wsum = fx.Float32(butterfly(wl, (32, 16, 8, 4, 2, 1)))
                     if const_expr(uton):
                         rocdl.sched_barrier(0)
@@ -1065,16 +1414,40 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                         rocdl.sched_barrier(0)
                     acc = [fx.Float32(0.0)] * 4
                     for p8 in range_constexpr(8):
-                        wg = read_lane_i32(wl.bitcast(fx.Int32), fx.Int32(p8)).bitcast(fx.Float32)
-                        acc = [fmath.fma(wg, fx.Float32(vv[p8][e]), acc[e]) for e in range(4)]
+                        wg = read_lane_i32(wl.bitcast(fx.Int32), fx.Int32(p8)).bitcast(
+                            fx.Float32
+                        )
+                        acc = [
+                            fmath.fma(wg, fx.Float32(vv[p8][e]), acc[e])
+                            for e in range(4)
+                        ]
                     for pb in range(8, kq, MAX_KP - 8):  # at most once
                         v2 = [part_ld(kq, s0, col, pb + p) for p in range(MAX_KP - 8)]
                         for p in range_constexpr(MAX_KP - 8):
-                            wg = read_lane_i32(wl.bitcast(fx.Int32), pb + p).bitcast(fx.Float32)
-                            acc = [fmath.fma(wg, fx.Float32(v2[p][e]), acc[e]) for e in range(4)]
-                    inv = (wsum > fx.Float32(0.0)).select(fx.Float32(1.0) / wsum, fx.Float32(0.0))
-                    mb = fx.Vector.from_elements([acc[e] * inv for e in range(4)], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-                    o2 = [live.select((tv < 0).select(fx.Int32(ub[e]), fx.Int32(mb[e])), fx.Int32(0)) for e in range(2)]
+                            wg = read_lane_i32(wl.bitcast(fx.Int32), pb + p).bitcast(
+                                fx.Float32
+                            )
+                            acc = [
+                                fmath.fma(wg, fx.Float32(v2[p][e]), acc[e])
+                                for e in range(4)
+                            ]
+                    inv = (wsum > fx.Float32(0.0)).select(
+                        fx.Float32(1.0) / wsum, fx.Float32(0.0)
+                    )
+                    mb = (
+                        fx.Vector.from_elements(
+                            [acc[e] * inv for e in range(4)], fx.Float32
+                        )
+                        .to(fx.BFloat16)
+                        .bitcast(fx.Int32)
+                    )
+                    o2 = [
+                        live.select(
+                            (tv < 0).select(fx.Int32(ub[e]), fx.Int32(mb[e])),
+                            fx.Int32(0),
+                        )
+                        for e in range(2)
+                    ]
                     if live & (tv >= 0) & (c == 0) & (lu == 0):
                         bo.buffer_store(mx + fx.Float32(rocdl.log(T.f32, fx.Float32(wsum).ir_value())) * LN2, rsrc(lse), rr * NHA + h,
                                         cache_modifier=CM_DEV)  # fmt: skip
@@ -1100,7 +1473,11 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
                 av = _lds16(obl + (lu % 32) * OBW + 64 * kh + 8 * st + 4 * (lu // 32))
                 ga[st % 4] = fx.Vector(rocdl.mfma_f32_32x32x16_bf16(
                     T.vec(16, T.f32), [av.bitcast(fx.BFloat16), wop(st).bitcast(fx.BFloat16), ga[st % 4]]))  # fmt: skip
-            gs = [(fx.Float32(ga[0][e]) + fx.Float32(ga[1][e])) + (fx.Float32(ga[2][e]) + fx.Float32(ga[3][e])) for e in range(16)]
+            gs = [
+                (fx.Float32(ga[0][e]) + fx.Float32(ga[1][e]))
+                + (fx.Float32(ga[2][e]) + fx.Float32(ga[3][e]))
+                for e in range(16)
+            ]
             if const_expr(uton):
                 rocdl.sched_barrier(0)
                 m4 = _memtime()
@@ -1113,11 +1490,16 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
             if kh == 0:
                 # the half's [32 rows][128 out] fp32 over the unit's o (OBW words a row)
                 for e4 in range_constexpr(4):
-                    o4 = _ldsf4(rdl + nt * 32 * RDW + (lu % 32) * RDW + 4 * e4 + 16 * (lu // 32))
+                    o4 = _ldsf4(
+                        rdl + nt * 32 * RDW + (lu % 32) * RDW + 4 * e4 + 16 * (lu // 32)
+                    )
                     for e in range_constexpr(4):
                         # accumulator element 4 e4 + e: row 8 e4 + 4 (lane / 32) + e, column lane % 32
                         rl_ = 8 * e4 + 4 * (lu // 32) + e
-                        fx.ptr_store((gs[4 * e4 + e] + fx.Float32(o4[e])).bitcast(fx.Int32), obl + rl_ * OBW + 32 * nt + lu % 32)
+                        fx.ptr_store(
+                            (gs[4 * e4 + e] + fx.Float32(o4[e])).bitcast(fx.Int32),
+                            obl + rl_ * OBW + 32 * nt + lu % 32,
+                        )
             if const_expr(uton):
                 rocdl.sched_barrier(0)
                 m5 = _memtime()
@@ -1176,11 +1558,19 @@ def decode_stage(key, lds, bid, tid, a, q_load, ready, kv_ready, emit_values, em
     if const_expr(tlon):
         if lane == 0:
             tm1 = _memtime()
-            vals = [t_set, tw, tb, t_epi, tm1 - tk0, _realtime() - rk0, n_bl, n_un] + phs + [t_pe, pe_x, rk0, pe_w, pe_m, n_last, e_pre, e_post]
+            vals = (
+                [t_set, tw, tb, t_epi, tm1 - tk0, _realtime() - rk0, n_bl, n_un]
+                + phs
+                + [t_pe, pe_x, rk0, pe_w, pe_m, n_last, e_pre, e_post]
+            )
             vals = vals + [t_rdy, r_rdy]
             if w < 2:
                 for f in range_constexpr(len(vals)):
-                    bo.buffer_store(fx.Int32(vals[f]), rsrc(tl), bid * TL_W + 32 * (2 * role + w) + f)
+                    bo.buffer_store(
+                        fx.Int32(vals[f]),
+                        rsrc(tl),
+                        bid * TL_W + 32 * (2 * role + w) + f,
+                    )
 
 
 def default_hooks(q8, wout, lse):
@@ -1231,16 +1621,34 @@ def build(key: MlaDecodeBuild):
         wuv: Int64, half: Int64, wout: Int64, stream: fx.Stream = _STREAM,
     ):  # fmt: skip
         _ = keyed
-        mla_decode_c64(q8, kv, kv_idx, kv_ptr, g_ptr, rank, o, lse, part, plse, wq, cnt, layer, tl, wuv, half, wout).launch(
-            grid=(BLOCKS,), block=(THREADS,), stream=stream
-        )
+        mla_decode_c64(
+            q8,
+            kv,
+            kv_idx,
+            kv_ptr,
+            g_ptr,
+            rank,
+            o,
+            lse,
+            part,
+            plse,
+            wq,
+            cnt,
+            layer,
+            tl,
+            wuv,
+            half,
+            wout,
+        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     # two waves a SIMD share 512 registers: no AGPRs, so a wave's q (S) or O and its loads in
     # flight (MFMA accumulators in VGPRs) fit its 256 VGPRs
     # SLP off (its cost threshold out of reach): packed fp32 (v_pk_*) issues on the MFMA pipe and serializes with the
     # MFMAs (lowreq probe), so the softmax, row sums and O rescale stay one fp32 op a value
     _agpr_hint_lowering()
-    launch = flyc.compile[{"agpr_alloc": 0, "llvm_options": {"slp-threshold": 100000}}](launch)
+    launch = flyc.compile[{"agpr_alloc": 0, "llvm_options": {"slp-threshold": 100000}}](
+        launch
+    )
     _BUILDS[key] = launch
     return launch
 
@@ -1261,11 +1669,17 @@ def build_plan():
     @fx.struct
     class PlanSmem:
         nb: fx.Array[fx.Int32, 32, 16]  # blocks a tile, a request
-        ck: fx.Array[fx.Int32, 4 * 32, 16]  # a request's (pieces a tile, blocks, longer pieces, first slot)
-        cls: fx.Array[fx.Int32, 4 * NCLS, 16]  # a piece class's (cost, count, first entry, -)
+        ck: fx.Array[
+            fx.Int32, 4 * 32, 16
+        ]  # a request's (pieces a tile, blocks, longer pieces, first slot)
+        cls: fx.Array[
+            fx.Int32, 4 * NCLS, 16
+        ]  # a piece class's (cost, count, first entry, -)
         cand: fx.Array[fx.Int32, 2 * 16, 16]  # a candidate's (estimate, run)
 
-    @flyc.kernel(name="k3_mono_mla_decode_c64_plan", known_block_size=[PLAN_THREADS, 1, 1])
+    @flyc.kernel(
+        name="k3_mono_mla_decode_c64_plan", known_block_size=[PLAN_THREADS, 1, 1]
+    )
     def mla_decode_c64_plan(kv_ptr: Int64, nreq: Int32, wq: Int64, cnt: Int64):
         """The step's work list: the run that predicts the least time (a request's tiles split in
         equal runs of at most that many blocks), its pieces longest first; and every layer's queue and
@@ -1281,7 +1695,9 @@ def build_plan():
         if tid < 32:
             r = fx.min(tid, nreq - 1)
             L = _ld(kv_ptr, r + 1) - _ld(kv_ptr, r)
-            fx.ptr_store((tid < nreq).select((L + BK - 1) // BK, fx.Int32(0)), nbl + tid)
+            fx.ptr_store(
+                (tid < nreq).select((L + BK - 1) // BK, fx.Int32(0)), nbl + tid
+            )
         _bar()
         nbs = [fx.Int32(fx.ptr_load(nbl + r)) for r in range(MAX_REQS)]
         live = [fx.Int32(r) < nreq for r in range(MAX_REQS)]
@@ -1306,17 +1722,32 @@ def build_plan():
         for ci in range_constexpr(len(PLAN_F)):
             fn = (cg == ci).select(fx.Int32(PLAN_F[ci][0]), fn)
             fd = (cg == ci).select(fx.Int32(PLAN_F[ci][1]), fd)
-        m = (fn == 0).select(fx.Int32(1 << 20), fx.max(fx.Int32(4), (tot * fn + BLOCKS * fd - 1) // (BLOCKS * fd)))
+        m = (fn == 0).select(
+            fx.Int32(1 << 20),
+            fx.max(fx.Int32(4), (tot * fn + BLOCKS * fd - 1) // (BLOCKS * fd)),
+        )
         k, base, ext = _layout(nbr, m)
         sp = lr & (k > 1)
         cw = sp.select(fx.Int32(C_W), fx.Int32(0))
         work = s32(lr.select(TILES * (nbr + k * (C_P + cw)), fx.Int32(0)))
-        pmax = m32(lr.select(base + (ext > 0).select(fx.Int32(1), fx.Int32(0)) + C_P + cw, fx.Int32(0)))
+        pmax = m32(
+            lr.select(
+                base + (ext > 0).select(fx.Int32(1), fx.Int32(0)) + C_P + cw,
+                fx.Int32(0),
+            )
+        )
         npc = s32(lr.select(TILES * k, fx.Int32(0)))
         nsl = s32(sp.select(TILES * k, fx.Int32(0)))
         # the longest piece times the pieces a CTA (whole pieces), the work a CTA, plus the merges' traffic
-        est = fx.max(pmax * ((npc + BLOCKS - 1) // BLOCKS), (work + BLOCKS - 1) // BLOCKS) + (nsl + C_G - 1) // C_G
-        ok = (nsl <= MAX_SLOTS) & (npc <= MAX_ENTRIES) & (m32(lr.select(k, fx.Int32(0))) <= MAX_KP)
+        est = (
+            fx.max(pmax * ((npc + BLOCKS - 1) // BLOCKS), (work + BLOCKS - 1) // BLOCKS)
+            + (nsl + C_G - 1) // C_G
+        )
+        ok = (
+            (nsl <= MAX_SLOTS)
+            & (npc <= MAX_ENTRIES)
+            & (m32(lr.select(k, fx.Int32(0))) <= MAX_KP)
+        )
         if (rl == 0) & (cg < len(PLAN_F)):
             fx.ptr_store(ok.select(est, fx.Int32(1 << 30)), lds.cand.ptr + 2 * cg)
             fx.ptr_store(m, lds.cand.ptr + 2 * cg + 1)
@@ -1333,10 +1764,16 @@ def build_plan():
             sb = fx.Int32(0)
             for r in range_constexpr(MAX_REQS):
                 k2, _, _ = _layout(nbs[r], bm)
-                sb = ((fx.Int32(r) < tid) & live[r] & (k2 > 1)).select(sb + TILES * k2, sb)
+                sb = ((fx.Int32(r) < tid) & live[r] & (k2 > 1)).select(
+                    sb + TILES * k2, sb
+                )
             _st16(ck + 4 * tid, fx.Vector.from_elements([k, base, ext, sb], fx.Int32))
             for tt in range_constexpr(TILES):
-                bo.buffer_store((k > 1).select(sb + tt * k + 65536 * k, fx.Int32(-1)), rsrc(wq), WQ_T + TILES * tid + tt)
+                bo.buffer_store(
+                    (k > 1).select(sb + tt * k + 65536 * k, fx.Int32(-1)),
+                    rsrc(wq),
+                    WQ_T + TILES * tid + tt,
+                )
         _bar()
         # piece class c: request c's pieces, tile-major (a tile's pieces on consecutive entries: they
         # wait for each other at the tile's merge); the class's cost (its longest piece) and count
@@ -1354,7 +1791,9 @@ def build_plan():
             st = fx.Int32(0)
             for c2 in range_constexpr(NCLS):
                 v = _lds16(cls + 4 * c2)
-                before = (fx.Int32(v[0]) > cost) | ((fx.Int32(v[0]) == cost) & (fx.Int32(c2) < tid))
+                before = (fx.Int32(v[0]) > cost) | (
+                    (fx.Int32(v[0]) == cost) & (fx.Int32(c2) < tid)
+                )
                 st = before.select(st + fx.Int32(v[1]), st)
             fx.ptr_store(st, cls + 4 * tid + 2)
         _bar()
@@ -1379,21 +1818,38 @@ def build_plan():
                 cst = hit.select(fx.Int32(v[2]), cst)
             r = cr
             v = _lds16(ck + 4 * r)
-            k, base, ext, sb = fx.Int32(v[0]), fx.Int32(v[1]), fx.Int32(v[2]), fx.Int32(v[3])
+            k, base, ext, sb = (
+                fx.Int32(v[0]),
+                fx.Int32(v[1]),
+                fx.Int32(v[2]),
+                fx.Int32(v[3]),
+            )
             tt = ci // k
             q = ci - tt * k
             b0 = q * base + fx.min(q, ext)
             b1 = b0 + base + (q < ext).select(fx.Int32(1), fx.Int32(0))
             f3 = (k > 1).select(sb + tt * k + q + 4096 * k, fx.Int32(-1))
-            bo.buffer_store(fx.Vector.from_elements([TILES * r + tt + 4096 * q, b0, b1, f3], fx.Int32), rsrc(wq), WQ_HDR + 4 * e)
+            bo.buffer_store(
+                fx.Vector.from_elements(
+                    [TILES * r + tt + 4096 * q, b0, b1, f3], fx.Int32
+                ),
+                rsrc(wq),
+                WQ_HDR + 4 * e,
+            )
             # its key range's group (the classes before it hold cst / 9 groups) and its place in that XCD's list
             gi = cst // TILES + q
-            bo.buffer_store(e, rsrc(wq), WQ_X + (gi % 8) * XLEN + TILES * (gi // 8) + tt)
+            bo.buffer_store(
+                e, rsrc(wq), WQ_X + (gi % 8) * XLEN + TILES * (gi // 8) + tt
+            )
 
     @flyc.jit
-    def launch(kv_ptr: Int64, nreq: Int32, wq: Int64, cnt: Int64, stream: fx.Stream = _STREAM):
+    def launch(
+        kv_ptr: Int64, nreq: Int32, wq: Int64, cnt: Int64, stream: fx.Stream = _STREAM
+    ):
         _ = keyed
-        mla_decode_c64_plan(kv_ptr, nreq, wq, cnt).launch(grid=(1,), block=(PLAN_THREADS,), stream=stream)
+        mla_decode_c64_plan(kv_ptr, nreq, wq, cnt).launch(
+            grid=(1,), block=(PLAN_THREADS,), stream=stream
+        )
 
     _BUILDS["plan"] = launch
     return launch
@@ -1412,8 +1868,12 @@ class DecodeBuffers:
         # the W_UV stage's weights (bf16 [96 heads][512 latent][128 out]; zeros unless a caller passes its own),
         # the two latent halves' scratch and the standalone output (fp32 [S, 96, 2 latent halves, 128])
         self.wuv = torch.zeros(NHA * KV * WO, dtype=torch.bfloat16, device=device)
-        self.half = torch.zeros(MAX_REQS * G * NHA * 2 * WO, dtype=torch.float32, device=device)
-        self.wout = torch.zeros(MAX_REQS * G * NHA * 2 * WO, dtype=torch.float32, device=device)
+        self.half = torch.zeros(
+            MAX_REQS * G * NHA * 2 * WO, dtype=torch.float32, device=device
+        )
+        self.wout = torch.zeros(
+            MAX_REQS * G * NHA * 2 * WO, dtype=torch.float32, device=device
+        )
 
 
 def _region_words(n: int) -> int:
@@ -1450,11 +1910,32 @@ def mla_decode_plan_launch(*, kv_ptr, g_ptr, nreq, bufs):
     import torch
 
     assert 1 <= nreq <= MAX_REQS and kv_ptr.dtype == torch.int32
-    build_plan()(kv_ptr.data_ptr(), nreq, bufs.wq.data_ptr(), bufs.cnt.data_ptr(), stream=torch.cuda.current_stream())
+    build_plan()(
+        kv_ptr.data_ptr(),
+        nreq,
+        bufs.wq.data_ptr(),
+        bufs.cnt.data_ptr(),
+        stream=torch.cuda.current_stream(),
+    )
 
 
-def mla_decode_launch(key: MlaDecodeBuild, *, q8, kv, kv_idx, kv_ptr, g_ptr, rank, o, lse, bufs, layer=0, tl=None,
-                      wuv=None, wout=None):
+def mla_decode_launch(
+    key: MlaDecodeBuild,
+    *,
+    q8,
+    kv,
+    kv_idx,
+    kv_ptr,
+    g_ptr,
+    rank,
+    o,
+    lse,
+    bufs,
+    layer=0,
+    tl=None,
+    wuv=None,
+    wout=None,
+):
     """Host launcher, as ``mla_decode_b.mla_decode_launch``: ``q8`` e4m3 [S, 96, 576];
     ``kv`` the rank's pool rows [., 576] e4m3; ``kv_idx`` / ``kv_ptr`` / ``g_ptr``
     int32; ``o`` bf16 [S, 96, 512] and ``lse`` fp32 [S, 96]; ``bufs``: ``DecodeBuffers``; ``layer``:
@@ -1472,7 +1953,10 @@ def mla_decode_launch(key: MlaDecodeBuild, *, q8, kv, kv_idx, kv_ptr, g_ptr, ran
     assert o.dtype == torch.bfloat16 and o.is_contiguous() and o.numel() == s * NHA * KV
     assert lse.dtype == torch.float32 and lse.is_contiguous() and lse.numel() == s * NHA
     assert 0 <= layer < MAX_LAYERS
-    for t, n, dt in ((wuv, NHA * KV * WO, torch.bfloat16), (wout, s * NHA * 2 * WO, torch.float32)):
+    for t, n, dt in (
+        (wuv, NHA * KV * WO, torch.bfloat16),
+        (wout, s * NHA * 2 * WO, torch.float32),
+    ):
         assert t is None or (t.dtype == dt and t.is_contiguous() and t.numel() >= n)
     build(key)(
         q8.data_ptr(), kv.data_ptr(), kv_idx.data_ptr(), kv_ptr.data_ptr(), g_ptr.data_ptr(), rank,

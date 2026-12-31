@@ -599,9 +599,7 @@ class _Built:
             written = _written(L.module, *(t[:S] for t in out))
             if L.i == self.last:
                 written = check.contract(written)
-            check.compare(
-                L, ref, written, out, positions, forward_batch, S, idx[:S], V
-            )
+            check.compare(L, ref, written, out, positions, forward_batch, S, idx[:S], V)
         return _Owed(*out)
 
     @staticmethod
@@ -650,14 +648,18 @@ class _Built:
                 f"{rec.dtype} {tuple(rec.shape)} {rec.stride()}; needs bf16 "
                 f"[slots, 3, {P3}] and f32 [slots, {H}, {D}, {D}]"
             )
-        if verify > 1 and not fold and not (
-            ir is not None
-            and ir.dtype == torch.float32
-            and tuple(ir.shape[1:]) == (verify, H, D, D)
-            and ir.stride()[1:] == (H * D * D, D * D, D, 1)
-            and ic.dtype == torch.bfloat16
-            and tuple(ic.shape[1:]) == (verify, 3, P3)
-            and ic.stride()[1:] == (3 * P3, P3, 1)
+        if (
+            verify > 1
+            and not fold
+            and not (
+                ir is not None
+                and ir.dtype == torch.float32
+                and tuple(ir.shape[1:]) == (verify, H, D, D)
+                and ir.stride()[1:] == (H * D * D, D * D, D, 1)
+                and ic.dtype == torch.bfloat16
+                and tuple(ic.shape[1:]) == (verify, 3, P3)
+                and ic.stride()[1:] == (3 * P3, P3, 1)
+            )
         ):
             raise RuntimeError(
                 f"GLM-5.3-Flash monokernel: layer {L.i}: KDA verify scratch "

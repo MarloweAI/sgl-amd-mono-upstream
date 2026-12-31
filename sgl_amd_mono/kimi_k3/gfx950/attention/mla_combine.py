@@ -37,11 +37,21 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, bf16_pair, bf_hi, bf_lo, rsrc, sfresh64, sload64
+from sgl_amd_mono.common.ops import (
+    CM_DEV,
+    CM_SYS,
+    bf16_pair,
+    bf_hi,
+    bf_lo,
+    rsrc,
+    sfresh64,
+    sload64,
+)
 from sgl_amd_mono.common.sync import SENT, Mailbox, sent_word
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp
 
@@ -200,7 +210,10 @@ def combine4(cells, lse_words, gate_words):
         x = fx.Float32((acc[e] / den).to(fx.BFloat16))
         outs.append(x * _sigmoid_bf16(gs[e]))
     return fx.Vector.from_elements(
-        [bf16_pair(outs[0], outs[1]).bitcast(fx.Int32), bf16_pair(outs[2], outs[3]).bitcast(fx.Int32)],
+        [
+            bf16_pair(outs[0], outs[1]).bitcast(fx.Int32),
+            bf16_pair(outs[2], outs[3]).bitcast(fx.Int32),
+        ],
         fx.Int32,
     )
 
@@ -214,7 +227,9 @@ def _spin_cells(own, cells):
         ws = []
         for at in cells:
             v = fx.Vector(
-                bo.buffer_load(rsrc(own), at * 2, vec_width=2, dtype=T.i32, cache_modifier=CM_SYS)
+                bo.buffer_load(
+                    rsrc(own), at * 2, vec_width=2, dtype=T.i32, cache_modifier=CM_SYS
+                )
             )
             ws += [v[0], v[1]]
         return fx.Vector.from_elements(ws, fx.Int32)
@@ -277,7 +292,13 @@ def stage_combine(c, task):
     u = tid % VAL_CELLS
     col = hl * VD + CELL_VALUES * u
     gw = fx.Vector(
-        bo.buffer_load(rsrc(c["gbuf"]), (t * g_rs + col) // 2, vec_width=2, dtype=T.i32, cache_modifier=CM_DEV)
+        bo.buffer_load(
+            rsrc(c["gbuf"]),
+            (t * g_rs + col) // 2,
+            vec_width=2,
+            dtype=T.i32,
+            cache_modifier=CM_DEV,
+        )
     )
     vcells = [a2a_cell(src, t, hl, u, s) for src in range(DCP)]
     if live:
@@ -285,7 +306,10 @@ def stage_combine(c, task):
         if const_expr(tlp is not None):
             stamp(c["on"], c["tls"], tid, tlp[1])
         _rearm(own, vcells)
-        lws = [fx.Int32(fx.ptr_load(red + (tr * DCP + src)).bitcast(fx.Int32)) for src in range(DCP)]
+        lws = [
+            fx.Int32(fx.ptr_load(red + (tr * DCP + src)).bitcast(fx.Int32))
+            for src in range(DCP)
+        ]
         ow = combine4(got, lws, gw)
         bo.buffer_store(
             ow, rsrc(a["core"]), (t * GATE + col) // 2,

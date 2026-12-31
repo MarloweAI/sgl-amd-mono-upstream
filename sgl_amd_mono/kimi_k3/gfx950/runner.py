@@ -25,7 +25,11 @@ class K3MonoRunner:
 
     def __init__(self, tp: int, rank: int, group, device) -> None:
         from sgl_amd_mono.kimi_k3.gfx950 import layer
-        from sgl_amd_mono.kimi_k3.gfx950.attention import mla_combine, mla_front, mla_tail
+        from sgl_amd_mono.kimi_k3.gfx950.attention import (
+            mla_combine,
+            mla_front,
+            mla_tail,
+        )
         from sgl_amd_mono.kimi_k3.gfx950.stages import moe
 
         self.tp, self.rank, self.device = tp, rank, device
@@ -53,7 +57,11 @@ class K3MonoRunner:
         # ... and the DCP front's q all-gather (QG) copies past them
         # ... and the MLA tail's A2A copies past those
         self.peer = PeerBuffer(
-            max(layer.peer_alloc_bytes(), mla_front.peer_end(), mla_tail.peer_end()), group, rank, tp, device
+            max(layer.peer_alloc_bytes(), mla_front.peer_end(), mla_tail.peer_end()),
+            group,
+            rank,
+            tp,
+            device,
         )
         layer.init_peer(self.peer.bytes[: layer.peer_alloc_bytes()])
         self.peer.bytes[layer.peer_alloc_bytes() :].zero_()

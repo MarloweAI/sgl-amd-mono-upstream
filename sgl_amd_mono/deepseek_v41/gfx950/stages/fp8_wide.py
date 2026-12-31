@@ -228,7 +228,9 @@ def gemm_task(tid, tl, n, k, m, m0, n0, split, x, xs, w, wsc, lds):
         for j in range_constexpr(na):
             _dma(r_x, slot + xo + xins[j] * 256, x_src[j] + (s0 + st) * STEP)
         for j in range_constexpr(ncx):
-            _dma(r_xs, slot + xso + 64 * xs_ins[j], xs_src[j] + 4 * (s0 + st), wide=False)
+            _dma(
+                r_xs, slot + xso + 64 * xs_ins[j], xs_src[j] + 4 * (s0 + st), wide=False
+            )
 
     def issue_w(st):
         slot = lds + (st % tl.depth) * sb
@@ -256,6 +258,7 @@ def gemm_task(tid, tl, n, k, m, m0, n0, split, x, xs, w, wsc, lds):
                 _step_barrier(ahead * (nb + 1))
         else:
             _step_barrier(ahead * (na + ncx + nb + 1))
+
     r, g = lane % 16, lane // 16
     v4 = fx.Vector.make_type(4, fx.Int32)
 
@@ -283,7 +286,9 @@ def gemm_task(tid, tl, n, k, m, m0, n0, split, x, xs, w, wsc, lds):
             for a in range(mt)
         ]
         wsw = [
-            fx.Int32(fx.ptr_load(slot + wso + ((wx * tn + 16 * b) // 16) * 16 + lane // 4))
+            fx.Int32(
+                fx.ptr_load(slot + wso + ((wx * tn + 16 * b) // 16) * 16 + lane // 4)
+            )
             for b in range(nt)
         ]
         wsc_ = [(wsw[b] >> (8 * (lane % 4))) & 0xFF for b in range(nt)]
@@ -315,7 +320,9 @@ def _x_lander(tid, tl, k, m, m0, s0, x, xs, lds, nw, wi):
         for j in range_constexpr(na):
             _dma(r_x, slot + ins[j] * 256, src[j] + (s0 + st) * STEP)
         for j in range_constexpr(ncx):
-            _dma(r_xs, slot + xso + 64 * xs_ins[j], xs_src[j] + 4 * (s0 + st), wide=False)
+            _dma(
+                r_xs, slot + xso + 64 * xs_ins[j], xs_src[j] + 4 * (s0 + st), wide=False
+            )
 
     return issue, na + ncx
 
@@ -368,10 +375,14 @@ def wreg_task(tid, tl, n, k, m, m0, n0, split, w, wsc, lds):
         for b in range_constexpr(nt):
             base = (c0 + 16 * b + r) * k + (s0 + st) * STEP + 16 * g
             lo = fx.Vector(bo.buffer_load(r_w, base // 4, vec_width=4, dtype=T.i32))
-            hi = fx.Vector(bo.buffer_load(r_w, (base + 64) // 4, vec_width=4, dtype=T.i32))
+            hi = fx.Vector(
+                bo.buffer_load(r_w, (base + 64) // 4, vec_width=4, dtype=T.i32)
+            )
             frags.append((lo, hi))
             ci = ((s0 + st) * (n // 16) + (c0 + 16 * b) // 16) * 64 + lane
-            codes.append(fx.Int32(bo.buffer_load(r_ws, ci // 4, vec_width=1, dtype=T.i32)))
+            codes.append(
+                fx.Int32(bo.buffer_load(r_ws, ci // 4, vec_width=1, dtype=T.i32))
+            )
         return frags, codes
 
     def frag(base_words, row):
@@ -429,7 +440,8 @@ def store_out(tid, tl, acc, n, m, m0, n0, out, lds):
             )
             piece = (col // 8) ^ (row % sw)
             fx.ptr_store(
-                pk.bitcast(fx.Int32), lds + row * (pieces * 4) + piece * 4 + (col % 8) // 2
+                pk.bitcast(fx.Int32),
+                lds + row * (pieces * 4) + piece * 4 + (col % 8) // 2,
             )
     _step_barrier(0)
     r_o = rsrc(out, m * n * 2)
@@ -460,19 +472,27 @@ def split_reduce(tid, tl, acc, n, m, m0, n0, out, part, flags, tile, split):
     mine = (tile * tl.ks + split) * size
     old = fx.Int32(
         bo.buffer_load(
-            r_f, (tile * tl.ks + split) * FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+            r_f,
+            (tile * tl.ks + split) * FLAG,
+            vec_width=1,
+            dtype=T.i32,
+            cache_modifier=CM_DEV,
         )
     )
     for a in range_constexpr(tm // 16):
         for b in range_constexpr(tn // 16):
             row = wy * tm + 16 * a + lane % 16
             col = wx * tn + 16 * b + 4 * (lane // 16)
-            bo.buffer_store(acc[a][b], r_p, mine + row * tl.bn + col, cache_modifier=CM_DEV)
+            bo.buffer_store(
+                acc[a][b], r_p, mine + row * tl.bn + col, cache_modifier=CM_DEV
+            )
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     phase = 1 - old
     if tid == 0:
-        bo.buffer_store(phase, r_f, (tile * tl.ks + split) * FLAG, cache_modifier=CM_DEV)
+        bo.buffer_store(
+            phase, r_f, (tile * tl.ks + split) * FLAG, cache_modifier=CM_DEV
+        )
     if tid < tl.ks:
 
         def load_all():
@@ -503,7 +523,9 @@ def split_reduce(tid, tl, acc, n, m, m0, n0, out, part, flags, tile, split):
                     dtype=T.f32, cache_modifier=CM_DEV,
                 )
             )  # fmt: skip
-        pk = fx.Vector.from_elements([v[0], v[1], v[2], v[3]], fx.Float32).to(fx.BFloat16)
+        pk = fx.Vector.from_elements([v[0], v[1], v[2], v[3]], fx.Float32).to(
+            fx.BFloat16
+        )
         bo.buffer_store(pk.bitcast(fx.Int32), r_o, ((m0 + row) * n + n0 + 4 * c4) // 2)
 
 
@@ -556,7 +578,9 @@ def standalone(n, k, tl):
                 if const_expr(tl.ks == 1):
                     store_out(tid, tl, acc, n, m, m0, n0, out, lds)
                 else:
-                    split_reduce(tid, tl, acc, n, m, m0, n0, out, part, flags, tile, split)
+                    split_reduce(
+                        tid, tl, acc, n, m, m0, n0, out, part, flags, tile, split
+                    )
         else:
             acc = gemm_task(tid, tl, n, k, m, m0, n0, split, x, xs, w, wsc, lds)
             if const_expr(tl.ks == 1):

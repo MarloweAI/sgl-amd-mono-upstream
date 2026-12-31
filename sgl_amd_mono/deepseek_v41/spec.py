@@ -1142,7 +1142,9 @@ class _Built:
     def __init__(self, lm, runner, layers: dict):
         self.lm, self.model, self.runner, self._layers = lm, lm.model, runner, layers
         # the wide steps' stages at the TP sizes they run at
-        self.wide = wide.WideForward(lm, layers) if runner.tp in wide.TP_WIDTHS else None
+        self.wide = (
+            wide.WideForward(lm, layers) if runner.tp in wide.TP_WIDTHS else None
+        )
         self._normal_moe = lm.model.layers[min(layers)].mlp
         # DSpark's captures, [MAX_ROWS, layers * hidden]: K1 writes each layer's block
         self._packed: torch.Tensor | None = None

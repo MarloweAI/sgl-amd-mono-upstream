@@ -1354,7 +1354,9 @@ def mid_chunk_operands(c, first, count, st0, n):
     row = first + fx.min(lane % 16, count - 1)
     mid_bytes = rs.picks * d.mid_words * 4
     # a constant offset after an opaque lane word folds into the immediate (no extra VGPR)
-    lane_word = (lane % 16 < count).select(row * d.mid_words + j * 4, fx.Int32(mid_bytes // 4))
+    lane_word = (lane % 16 < count).select(
+        row * d.mid_words + j * 4, fx.Int32(mid_bytes // 4)
+    )
     lane_word = fresh(lane_word)
     bvs = []
     for st in range_constexpr(st0, st0 + n):
@@ -1475,7 +1477,9 @@ def down_combine(c, task, j, t0, n, polled=False):
             r = tid % ROWS
             tl = tid // ROWS
             t = plus(t0, tl)
-            shared = fx.ptr_load(c["sdl"] + ((j * s + t) * ROWS + r)).bitcast(fx.Float32)
+            shared = fx.ptr_load(c["sdl"] + ((j * s + t) * ROWS + r)).bitcast(
+                fx.Float32
+            )
             # aiter's stage 2 rounds to bf16 at every add; here in top-k order
             routed = fx.Float32(0.0)
             for k in range_constexpr(topk):
@@ -1490,7 +1494,12 @@ def down_combine(c, task, j, t0, n, polled=False):
         idx = [fx.min(tid + THREADS * q, ROWS * n - 1) for q in range(per)]
         xs = c["poll"](
             [
-                (c["dxc"], (task * c["rs"].picks + plus(t0, i // ROWS) * topk + k) * 16 + i % ROWS, 1)
+                (
+                    c["dxc"],
+                    (task * c["rs"].picks + plus(t0, i // ROWS) * topk + k) * 16
+                    + i % ROWS,
+                    1,
+                )
                 for i in idx
                 for k in range(topk)
             ]
@@ -1499,7 +1508,9 @@ def down_combine(c, task, j, t0, n, polled=False):
             i = idx[q]
             r = i % ROWS
             t = plus(t0, i // ROWS)
-            shared = fx.ptr_load(c["sdl"] + ((j * s + t) * ROWS + r)).bitcast(fx.Float32)
+            shared = fx.ptr_load(c["sdl"] + ((j * s + t) * ROWS + r)).bitcast(
+                fx.Float32
+            )
             routed = fx.Float32(0.0)
             for k in range_constexpr(topk):
                 w = c["rs"].route_w(tab, s, t, k)
@@ -1537,7 +1548,15 @@ def stage_down_groups(c):
     ``down_ahead`` chunks before its MFMAs, once every ug flag of the step is seen. Contributions go
     to DXC; CTA b runs the shared down of row tile b (and b + BLOCKS) first and sums the tile once
     its contributions land."""
-    s, tab, d, rs, wave, tid, bid = c["S"], c["tab"], c["d"], c["rs"], c["wave"], c["tid"], c["bid"]
+    s, tab, d, rs, wave, tid, bid = (
+        c["S"],
+        c["tab"],
+        c["d"],
+        c["rs"],
+        c["wave"],
+        c["tid"],
+        c["bid"],
+    )
     assert DOWN_TASKS % DOWN_GROUP == 0 and DOWN_GROUP % 2 == 0
     n_tiles = rs.tile_first(tab, rs.n_union(tab, s))
     lo, hi = down_range(n_tiles, bid, d.tp)
@@ -1714,7 +1733,9 @@ def down_unit_store(c, unit, accs):
             # two pairs a store: 16 B, the widest buffer store
             for q in range_constexpr(0, 4, 2):
                 c["put_words"](
-                    c["dxc"], at + q, [acc[q].bitcast(fx.Int32), acc[q + 1].bitcast(fx.Int32)]
+                    c["dxc"],
+                    at + q,
+                    [acc[q].bitcast(fx.Int32), acc[q + 1].bitcast(fx.Int32)],
                 )
 
 

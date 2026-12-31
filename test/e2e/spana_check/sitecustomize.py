@@ -21,8 +21,23 @@ import time
 
 TARGET = "sgl_amd_mono.deepseek_v41.wide"
 PERIOD_S = 30
-NAMES = ("res", "normed", "xq", "xs", "pre", "post", "comb", "q", "qq", "qs", "cache",
-         "q_real", "qq_real", "qs_real", "cache_real")
+NAMES = (
+    "res",
+    "normed",
+    "xq",
+    "xs",
+    "pre",
+    "post",
+    "comb",
+    "q",
+    "qq",
+    "qs",
+    "cache",
+    "q_real",
+    "qq_real",
+    "qs_real",
+    "cache_real",
+)
 
 
 def _install(mod):
@@ -73,7 +88,9 @@ def _install(mod):
     def count(m, name, got, ref, device):
         cnt = counters.get(m)
         if cnt is None:
-            cnt = counters[m] = torch.zeros(len(NAMES), 3, dtype=torch.int64, device=device)
+            cnt = counters[m] = torch.zeros(
+                len(NAMES), 3, dtype=torch.int64, device=device
+            )
         g, r = bits(got), bits(ref)
         k = NAMES.index(name)
         cnt[k, 0] += 1
@@ -92,8 +109,8 @@ def _install(mod):
 
     def checked(self, layer, state, positions, forward_batch, with_front):
         import sglang.srt.models.deepseek_common.amd.deepseek_v4_hip as hip
-        import sglang.srt.models.deepseek_v4 as dv4
         import sglang.srt.models.deepseek_v2 as dv2
+        import sglang.srt.models.deepseek_v4 as dv4
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.models.deepseek_v4_mhc import HcPending, HcState
 
@@ -119,10 +136,14 @@ def _install(mod):
         elif x is not None:
             xr = x.clone()
         ref_state = HcState(
-            HcPending(xr, residual.clone(), post.clone(), comb.clone()) if xr is not None else residual.clone(),
+            HcPending(xr, residual.clone(), post.clone(), comb.clone())
+            if xr is not None
+            else residual.clone(),
             None if state.pre is None else state.pre.clone(),
         )
-        r_res, r_x, r_xq, r_co = stages.seam_attn(None, layer, ref_state, positions, forward_batch)
+        r_res, r_x, r_xq, r_co = stages.seam_attn(
+            None, layer, ref_state, positions, forward_batch
+        )
         r_xq_q = getattr(r_xq, "q", getattr(r_xq, "x", None))
         r_xq_s = getattr(r_xq, "scale", None)
         r_q = r_qq = r_cache = None
@@ -154,7 +175,11 @@ def _install(mod):
         count(m, "xq", getattr(x_quant, "q", getattr(x_quant, "x", None)), r_xq_q, dev)
         if r_xq_s is not None:
             count(m, "xs", x_quant.scale, r_xq_s, dev)
-        rp, rpo, rc = r_co.tensors() if hasattr(r_co, "tensors") else (r_co.pre, r_co.post, r_co.comb)
+        rp, rpo, rc = (
+            r_co.tensors()
+            if hasattr(r_co, "tensors")
+            else (r_co.pre, r_co.post, r_co.comb)
+        )
         count(m, "pre", mixes.pre, rp, dev)
         count(m, "post", mixes.post, rpo, dev)
         count(m, "comb", mixes.comb, rc, dev)
@@ -182,8 +207,17 @@ def _install(mod):
         lc = loc.clamp_min(0).long()
         page, slot = lc >> spana.PAGE_BITS, lc & ((1 << spana.PAGE_BITS) - 1)
         base = page * spana.KV_PAGE
-        d = base[:, None] + slot[:, None] * spana.KV_DATA + torch.arange(spana.KV_DATA, device=loc.device)
-        s = base[:, None] + (spana.KV_DATA << spana.PAGE_BITS) + slot[:, None] * spana.KV_SCALE + torch.arange(7, device=loc.device)
+        d = (
+            base[:, None]
+            + slot[:, None] * spana.KV_DATA
+            + torch.arange(spana.KV_DATA, device=loc.device)
+        )
+        s = (
+            base[:, None]
+            + (spana.KV_DATA << spana.PAGE_BITS)
+            + slot[:, None] * spana.KV_SCALE
+            + torch.arange(7, device=loc.device)
+        )
         ok = (loc >= 0)[:, None]
         return torch.cat([flat[d] * ok, flat[s] * ok], 1)
 
@@ -223,7 +257,10 @@ def _next_sitecustomize():
     for d in sys.path:
         f = os.path.join(os.path.abspath(d or "."), "sitecustomize.py")
         if os.path.dirname(f) != here and os.path.isfile(f):
-            exec(compile(open(f).read(), f, "exec"), {"__name__": "sitecustomize", "__file__": f})
+            exec(
+                compile(open(f).read(), f, "exec"),
+                {"__name__": "sitecustomize", "__file__": f},
+            )
             return
 
 

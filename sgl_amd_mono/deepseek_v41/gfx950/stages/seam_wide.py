@@ -40,8 +40,9 @@ import flydsl.expr as fx
 import msgspec
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.math import fma
 from flydsl.expr.typing import Int64, T, as_ir_value
 
@@ -133,7 +134,11 @@ def scratch_layout(m: int) -> dict[str, tuple[int, int]]:
     """Scratch regions -> (byte offset, bytes): y [m, H] bf16, the mix partials
     [slice, m, 24] and the row sums of squares [slice, m] (f32)."""
     out, off = {}, 0
-    for name, n in (("y", m * H * 2), ("mix", SLICES * m * MIX * 4), ("sq", SLICES * m * 4)):
+    for name, n in (
+        ("y", m * H * 2),
+        ("mix", SLICES * m * MIX * 4),
+        ("sq", SLICES * m * 4),
+    ):
         out[name] = (off, n)
         off = -(-(off + n) // 256) * 256
     return out
@@ -150,7 +155,9 @@ def flag_words(m: int) -> int:
 def amd_sqrt(x):
     """``tl.sqrt``: the hardware v_sqrt_f32."""
     return fx.Float32(
-        llvm.call_intrinsic(T.f32, "llvm.amdgcn.sqrt.f32", [as_ir_value(fx.Float32(x))], [], [])
+        llvm.call_intrinsic(
+            T.f32, "llvm.amdgcn.sqrt.f32", [as_ir_value(fx.Float32(x))], [], []
+        )
     )
 
 
@@ -211,7 +218,9 @@ def _fn_loads(tid, a, s):
         n, rest = e // (HC * BK // 4), e % (HC * BK // 4)
         copy, p = rest // (BK // 4), rest % (BK // 4)
         off = n * K_MIX + copy * H + s * BK + 4 * p
-        loads.append((n, copy, p, fx.Vector(bo.buffer_load(r_fn, off, vec_width=4, dtype=T.f32))))
+        loads.append(
+            (n, copy, p, fx.Vector(bo.buffer_load(r_fn, off, vec_width=4, dtype=T.f32)))
+        )
     return loads
 
 
@@ -243,31 +252,64 @@ def _block_loads(form, lane, a, s, blk, m):
     tiles = []
     if const_expr(form.post):
         r_x = rsrc(a["x"])
-        tiles.append([fx.Vector(bo.buffer_load(r_x, (rowc[i] * H + c0 + 8 * (lane % 8)) // 2, vec_width=4, dtype=T.i32)) for i in range(2)])
+        tiles.append(
+            [
+                fx.Vector(
+                    bo.buffer_load(
+                        r_x,
+                        (rowc[i] * H + c0 + 8 * (lane % 8)) // 2,
+                        vec_width=4,
+                        dtype=T.i32,
+                    )
+                )
+                for i in range(2)
+            ]
+        )
     r_res = rsrc(a["res"])
     for k in range_constexpr(HC):
         tiles.append(
-            [fx.Vector(bo.buffer_load(r_res, ((rowc[i] * HC + k) * H + c0 + 8 * (lane % 8)) // 2, vec_width=4, dtype=T.i32)) for i in range(2)]
+            [
+                fx.Vector(
+                    bo.buffer_load(
+                        r_res,
+                        ((rowc[i] * HC + k) * H + c0 + 8 * (lane % 8)) // 2,
+                        vec_width=4,
+                        dtype=T.i32,
+                    )
+                )
+                for i in range(2)
+            ]
         )
     rc = fx.min(blk * BM + lane % 16, m - 1)
     coefs = None
     if const_expr(form.post):
-        post = fx.Vector(bo.buffer_load(rsrc(a["post_in"]), rc * HC, vec_width=4, dtype=T.f32))
+        post = fx.Vector(
+            bo.buffer_load(rsrc(a["post_in"]), rc * HC, vec_width=4, dtype=T.f32)
+        )
         comb = [
-            fx.Vector(bo.buffer_load(rsrc(a["comb_in"]), rc * HC * HC + 4 * j, vec_width=4, dtype=T.f32))
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(a["comb_in"]), rc * HC * HC + 4 * j, vec_width=4, dtype=T.f32
+                )
+            )
             for j in range(HC)
         ]
         coefs = (post, comb)
     pre = None
     if const_expr(form.combine):
-        pre = fx.Vector(bo.buffer_load(rsrc(a["pre_in"]), rc * HC, vec_width=4, dtype=T.f32))
+        pre = fx.Vector(
+            bo.buffer_load(rsrc(a["pre_in"]), rc * HC, vec_width=4, dtype=T.f32)
+        )
     return tiles, coefs, pre
 
 
 def _stage(tl, lane, vs):
     """Write a tile's two row-piece loads (``_block_loads``) to its LDS tile ``tl``."""
     for i in range_constexpr(2):
-        fx.ptr_store(vs[i].bitcast(fx.Float32), tl + (8 * i + lane // 8) * TILE_ROW + 4 * (lane % 8))
+        fx.ptr_store(
+            vs[i].bitcast(fx.Float32),
+            tl + (8 * i + lane // 8) * TILE_ROW + 4 * (lane % 8),
+        )
 
 
 def _unstage(tl, lane, form):
@@ -278,8 +320,18 @@ def _unstage(tl, lane, form):
     v2 = fx.Vector.make_type(2, fx.Float32)
     v4 = fx.Vector.make_type(4, fx.Float32)
     if const_expr(form.post):
-        return [fx.Vector(fx.ptr_load(tl + r * TILE_ROW + 8 * mp + 2 * g, result_type=v2)).bitcast(fx.Int32) for mp in range(4)]
-    return [fx.Vector(fx.ptr_load(tl + r * TILE_ROW + 8 * g + 4 * h, result_type=v4)).bitcast(fx.Int32) for h in range(2)]
+        return [
+            fx.Vector(
+                fx.ptr_load(tl + r * TILE_ROW + 8 * mp + 2 * g, result_type=v2)
+            ).bitcast(fx.Int32)
+            for mp in range(4)
+        ]
+    return [
+        fx.Vector(
+            fx.ptr_load(tl + r * TILE_ROW + 8 * g + 4 * h, result_type=v4)
+        ).bitcast(fx.Int32)
+        for h in range(2)
+    ]
 
 
 @flyc.jit
@@ -291,13 +343,21 @@ def _store_rows(tl, lane, pieces, r_out, word_of, ok_row, post_layout, cm=0):
     r, g = lane % 16, lane // 16
     if const_expr(post_layout):
         for mp in range_constexpr(4):
-            fx.ptr_store(pieces[mp].bitcast(fx.Float32), tl + r * TILE_ROW + 8 * mp + 2 * g)
+            fx.ptr_store(
+                pieces[mp].bitcast(fx.Float32), tl + r * TILE_ROW + 8 * mp + 2 * g
+            )
     else:
         for h in range_constexpr(2):
-            fx.ptr_store(pieces[h].bitcast(fx.Float32), tl + r * TILE_ROW + 8 * g + 4 * h)
+            fx.ptr_store(
+                pieces[h].bitcast(fx.Float32), tl + r * TILE_ROW + 8 * g + 4 * h
+            )
     v4 = fx.Vector.make_type(4, fx.Float32)
     for i in range_constexpr(2):
-        w = fx.Vector(fx.ptr_load(tl + (8 * i + lane // 8) * TILE_ROW + 4 * (lane % 8), result_type=v4)).bitcast(fx.Int32)
+        w = fx.Vector(
+            fx.ptr_load(
+                tl + (8 * i + lane // 8) * TILE_ROW + 4 * (lane % 8), result_type=v4
+            )
+        ).bitcast(fx.Int32)
         if ok_row(i):
             bo.buffer_store(w, r_out, word_of(i), cache_modifier=cm)
 
@@ -334,9 +394,17 @@ def slice_block(form, lane, a, s, blk, m, wl, tl, ops, nts, main):
     def a_ops(k):
         """Copy k's A operands of each tile, [tile][chunk] f32 x 4."""
         return [
-            [fx.Vector(fx.ptr_load(wl + (((k * 2 + nt) * 4 + ch) * 64 + lane) * 4, result_type=v4)) for ch in range(4)]
+            [
+                fx.Vector(
+                    fx.ptr_load(
+                        wl + (((k * 2 + nt) * 4 + ch) * 64 + lane) * 4, result_type=v4
+                    )
+                )
+                for ch in range(4)
+            ]
             for nt in nts
         ]
+
     xw = _words(xs) if xs is not None else None
     rw = [_words(rs[k]) for k in range(HC)]
     # column pairs as f32 x 2: the elementwise math runs as packed f32 ops
@@ -363,7 +431,12 @@ def slice_block(form, lane, a, s, blk, m, wl, tl, ops, nts, main):
                 w = v.to(fx.BFloat16).bitcast(fx.Float32)[0]
                 vb.append(w)
                 xt.append(pair2(w.bitcast(fx.Int32)))
-            pieces = [fx.Vector.from_elements([vb[2 * mp], vb[2 * mp + 1]], fx.Float32).bitcast(fx.Int32) for mp in range(4)]
+            pieces = [
+                fx.Vector.from_elements(
+                    [vb[2 * mp], vb[2 * mp + 1]], fx.Float32
+                ).bitcast(fx.Int32)
+                for mp in range(4)
+            ]
             # the tile of stream k (read already) holds the new stream on the way out
             _store_rows(
                 tl + (1 + k) * TILE, lane, pieces, r_out,
@@ -396,7 +469,14 @@ def slice_block(form, lane, a, s, blk, m, wl, tl, ops, nts, main):
         # the MFMA B operands: MFMA i (columns 4 i .. + 4 of the slice) slot g
         bop = [None] * 16
         for blk4 in range_constexpr(4):
-            q4 = transpose4([xt[2 * blk4][0], xt[2 * blk4][1], xt[2 * blk4 + 1][0], xt[2 * blk4 + 1][1]])
+            q4 = transpose4(
+                [
+                    xt[2 * blk4][0],
+                    xt[2 * blk4][1],
+                    xt[2 * blk4 + 1][0],
+                    xt[2 * blk4 + 1][1],
+                ]
+            )
             for j in range_constexpr(4):
                 if const_expr(form.post):
                     bop[4 * blk4 + j] = q4[j]  # columns 16 mp + 4 j + g
@@ -409,9 +489,15 @@ def slice_block(form, lane, a, s, blk, m, wl, tl, ops, nts, main):
     r_y = rsrc(r_s + a["y_off"])
     yw = lambda d: y[d].to(fx.BFloat16).bitcast(fx.Int32)[0]  # noqa: E731
     if const_expr(form.combine and form.post):
-        pieces = [fx.Vector.from_elements([yw(2 * mp), yw(2 * mp + 1)], fx.Int32) for mp in range(4)]
+        pieces = [
+            fx.Vector.from_elements([yw(2 * mp), yw(2 * mp + 1)], fx.Int32)
+            for mp in range(4)
+        ]
     elif const_expr(form.combine):
-        pieces = [fx.Vector.from_elements([yw(4 * h + u) for u in range(4)], fx.Int32) for h in range(2)]
+        pieces = [
+            fx.Vector.from_elements([yw(4 * h + u) for u in range(4)], fx.Int32)
+            for h in range(2)
+        ]
     else:
         # the layer input is stream 0 as it stands
         pieces = rs[0]
@@ -430,7 +516,12 @@ def slice_block(form, lane, a, s, blk, m, wl, tl, ops, nts, main):
         else:
             ok = valid & ((nt == 0) | (g < (MIX - 16) // 4))
         if ok:
-            bo.buffer_store(acc[t], r_mix, (s * m + row) * MIX + 16 * nt + 4 * g, cache_modifier=CM_DEV)
+            bo.buffer_store(
+                acc[t],
+                r_mix,
+                (s * m + row) * MIX + 16 * nt + 4 * g,
+                cache_modifier=CM_DEV,
+            )
     if vm & (g == 0):
         bo.buffer_store(sq, rsrc(r_s + a["sq_off"]), s * m + row, cache_modifier=CM_DEV)
 
@@ -445,7 +536,15 @@ def await_slices(a, lane, grp, phase):
     def load_all():
         return fx.Vector.from_elements(
             [
-                fx.Int32(bo.buffer_load(r_f, (grp * SLICES + sl) * FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+                fx.Int32(
+                    bo.buffer_load(
+                        r_f,
+                        (grp * SLICES + sl) * FLAG,
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
                 for sl in (lane, s2)
             ],
             fx.Int32,
@@ -470,10 +569,40 @@ def row_mixes(lane, a, row, m):
     r_mix, r_sq = rsrc(r_s + a["mix_off"]), rsrc(r_s + a["sq_off"])
     lo = lane < SLICES - 64
     s2 = fx.min(64 + lane, SLICES - 1)
-    v1 = [fx.Vector(bo.buffer_load(r_mix, (lane * m + row) * MIX + 4 * i, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV)) for i in range(MIX // 4)]
-    v2 = [fx.Vector(bo.buffer_load(r_mix, (s2 * m + row) * MIX + 4 * i, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV)) for i in range(MIX // 4)]
-    q1 = fx.Float32(bo.buffer_load(r_sq, lane * m + row, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV))
-    q2 = fx.Float32(bo.buffer_load(r_sq, s2 * m + row, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV))
+    v1 = [
+        fx.Vector(
+            bo.buffer_load(
+                r_mix,
+                (lane * m + row) * MIX + 4 * i,
+                vec_width=4,
+                dtype=T.f32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        for i in range(MIX // 4)
+    ]
+    v2 = [
+        fx.Vector(
+            bo.buffer_load(
+                r_mix,
+                (s2 * m + row) * MIX + 4 * i,
+                vec_width=4,
+                dtype=T.f32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        for i in range(MIX // 4)
+    ]
+    q1 = fx.Float32(
+        bo.buffer_load(
+            r_sq, lane * m + row, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV
+        )
+    )
+    q2 = fx.Float32(
+        bo.buffer_load(
+            r_sq, s2 * m + row, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV
+        )
+    )
     zero = fx.Float32(0.0)
     add = lambda u, v: u + v  # noqa: E731
     gates = []
@@ -492,7 +621,9 @@ def row_mixes(lane, a, row, m):
         p = butterfly(p, (8, 4, 2, 1))
         combs.append(xred(xred(p, 32, add), 16, add))
     # warps of 64 slices (DPP: row xor 8, 4, 2, 1, then rows), W0 + W1
-    sq = butterfly(q1, (8, 4, 2, 1, 16, 32)) + butterfly(lo.select(q2, zero), (8, 4, 2, 1, 16, 32))
+    sq = butterfly(q1, (8, 4, 2, 1, 16, 32)) + butterfly(
+        lo.select(q2, zero), (8, 4, 2, 1, 16, 32)
+    )
     return gates, combs, sq
 
 
@@ -500,13 +631,24 @@ def row_mixes(lane, a, row, m):
 def row_gates(form, lane, a, row, gates, combs, sq, valid):
     """The reduce + sinkhorn row's gates: pre and post on lanes 0 .. 3 (j = lane % 4), comb
     (j, k) on lane 4 j + k of each 16 (the kernel's [4, 4] layout), stored for ``row``."""
-    sc = [fx.Float32(bo.buffer_load(rsrc(a["hc_scale"]), i, vec_width=1, dtype=T.f32)) for i in range(3)]
+    sc = [
+        fx.Float32(bo.buffer_load(rsrc(a["hc_scale"]), i, vec_width=1, dtype=T.f32))
+        for i in range(3)
+    ]
     l16 = lane % 16
     j4 = lane % 4
-    base_g = fx.Float32(bo.buffer_load(rsrc(a["hc_base"]), j4, vec_width=1, dtype=T.f32))
-    base_p = fx.Float32(bo.buffer_load(rsrc(a["hc_base"]), HC + j4, vec_width=1, dtype=T.f32))
-    base_c = fx.Float32(bo.buffer_load(rsrc(a["hc_base"]), 2 * HC + l16, vec_width=1, dtype=T.f32))
-    rsqrt = fx.Float32(1.0) / amd_sqrt(fma(fx.Float32(INV_K), sq, fx.Float32(form.rms_eps)))
+    base_g = fx.Float32(
+        bo.buffer_load(rsrc(a["hc_base"]), j4, vec_width=1, dtype=T.f32)
+    )
+    base_p = fx.Float32(
+        bo.buffer_load(rsrc(a["hc_base"]), HC + j4, vec_width=1, dtype=T.f32)
+    )
+    base_c = fx.Float32(
+        bo.buffer_load(rsrc(a["hc_base"]), 2 * HC + l16, vec_width=1, dtype=T.f32)
+    )
+    rsqrt = fx.Float32(1.0) / amd_sqrt(
+        fma(fx.Float32(INV_K), sq, fx.Float32(form.rms_eps))
+    )
     a_pre = _select16(gates[:HC], j4)
     a_post = _select16(gates[HC:], j4)
     a_comb = _select16(combs, l16)
@@ -542,14 +684,34 @@ def row_norm(form, lane, wave, a, row, valid, red):
     r_y = rsrc(a["scratch"] + a["y_off"])
     r_w = rsrc(a["norm_w"])
     warps = NORM_WARPS[wave]
-    cols = [(w, c, 8 * (lane + 64 * w) + CHUNK * c) for w in warps for c in range(3) if c < 2 or w < 2]
-    wvs = [fx.Vector(bo.buffer_load(r_w, col // 2, vec_width=4, dtype=T.i32)) for _, _, col in cols]
+    cols = [
+        (w, c, 8 * (lane + 64 * w) + CHUNK * c)
+        for w in warps
+        for c in range(3)
+        if c < 2 or w < 2
+    ]
+    wvs = [
+        fx.Vector(bo.buffer_load(r_w, col // 2, vec_width=4, dtype=T.i32))
+        for _, _, col in cols
+    ]
     parts = []  # (w, c, column, y words, weight words)
     for i, (w, c, col) in enumerate(cols):
-        v = fx.Vector(bo.buffer_load(r_y, (row * H + col) // 2, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV))
+        v = fx.Vector(
+            bo.buffer_load(
+                r_y,
+                (row * H + col) // 2,
+                vec_width=4,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
+        )
         parts.append((w, c, col, [v[q] for q in range(4)], wvs[i]))
     for w in warps:
-        xs = {c: [f(x[q]) for q in range(4) for f in (bf_lo, bf_hi)] for ww, c, _, x, _ in parts if ww == w}
+        xs = {
+            c: [f(x[q]) for q in range(4) for f in (bf_lo, bf_hi)]
+            for ww, c, _, x, _ in parts
+            if ww == w
+        }
         zero = [fx.Float32(0.0)] * 8
         x0, x1, x2 = xs[0], xs[1], xs.get(2, zero)
         e = [fma(x2[j], x2[j], fma(x0[j], x0[j], x1[j] * x1[j])) for j in range(8)]
@@ -558,10 +720,16 @@ def row_norm(form, lane, wave, a, row, valid, red):
     fx.ptr_store(fx.Float32(1.0), red + 4 + wave)
 
     def load_flags():
-        return fx.Vector.from_elements([fx.ptr_load(red + 4 + v) for v in NORM_WARPS], fx.Float32)
+        return fx.Vector.from_elements(
+            [fx.ptr_load(red + 4 + v) for v in NORM_WARPS], fx.Float32
+        )
 
     one = fx.Float32(1.0)
-    _spin(load_flags, lambda v: (v[0] != one) | (v[1] != one) | (v[2] != one), guarded=False)
+    _spin(
+        load_flags,
+        lambda v: (v[0] != one) | (v[1] != one) | (v[2] != one),
+        guarded=False,
+    )
     tot = [fx.ptr_load(red + w) for w in range(4)]
     total = (tot[0] + tot[2]) + (tot[1] + tot[3])
     var = total / fx.Float32(float(H)) + fx.Float32(form.norm_eps)
@@ -571,31 +739,51 @@ def row_norm(form, lane, wave, a, row, valid, red):
         x = [f(xw[q]) for q in range(4) for f in (bf_lo, bf_hi)]
         ws = [f(wv[q]) for q in range(4) for f in (bf_lo, bf_hi)]
         ys = [(x[j] * rstd) * ws[j] for j in range(8)]
-        words = fx.Vector.from_elements([bf16_pair(ys[2 * q], ys[2 * q + 1]) for q in range(4)], fx.Float32).bitcast(fx.Int32)
+        words = fx.Vector.from_elements(
+            [bf16_pair(ys[2 * q], ys[2 * q + 1]) for q in range(4)], fx.Float32
+        ).bitcast(fx.Int32)
         if valid:
             bo.buffer_store(words, r_n, (row * H + col) // 2)
         if const_expr(form.quant is not None):
-            yb = [bf_lo(words[q]) if h == 0 else bf_hi(words[q]) for q in range(4) for h in range(2)]
+            yb = [
+                bf_lo(words[q]) if h == 0 else bf_hi(words[q])
+                for q in range(4)
+                for h in range(2)
+            ]
             amax = fx.Float32(0.0)
             for v in yb:
                 amax = fx.max(amax, abs(v))
             amax = butterfly(amax, (1, 2), lambda u, v: fx.max(u, v))
             code = code_ceil(fx.max(amax, fx.Float32(1e-10)) * fx.Float32(1.0 / 448.0))
             mul = rcp_pow2(code)
-            q8 = [fp8_pack4(*[clamp_fp8(v * mul) for v in yb[4 * h : 4 * h + 4]]) for h in range(2)]
+            q8 = [
+                fp8_pack4(*[clamp_fp8(v * mul) for v in yb[4 * h : 4 * h + 4]])
+                for h in range(2)
+            ]
             if const_expr(form.quant == "mxfp8"):
                 if valid:
-                    bo.buffer_store(fx.Vector.from_elements(q8, fx.Int32), rsrc(a["q"]), (row * H + col) // 4)
+                    bo.buffer_store(
+                        fx.Vector.from_elements(q8, fx.Int32),
+                        rsrc(a["q"]),
+                        (row * H + col) // 4,
+                    )
                 if valid & (lane % 4 == 0):
-                    bo.buffer_store(fx.Int8(code), rsrc(a["qs"]), row * (H // 32) + col // 32)
+                    bo.buffer_store(
+                        fx.Int8(code), rsrc(a["qs"]), row * (H // 32) + col // 32
+                    )
             else:
                 scale = ((code) << 23).bitcast(fx.Float32)
                 back = []
                 for h in range_constexpr(2):
                     for half in range_constexpr(2):
-                        f8 = fx.Vector(rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), q8[h], half == 1))
+                        f8 = fx.Vector(
+                            rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), q8[h], half == 1)
+                        )
                         back += [f8[0] * scale, f8[1] * scale]
-                dq = fx.Vector.from_elements([bf16_pair(back[2 * q], back[2 * q + 1]) for q in range(4)], fx.Float32).bitcast(fx.Int32)
+                dq = fx.Vector.from_elements(
+                    [bf16_pair(back[2 * q], back[2 * q + 1]) for q in range(4)],
+                    fx.Float32,
+                ).bitcast(fx.Int32)
                 if valid:
                     bo.buffer_store(dq, rsrc(a["q"]), (row * H + col) // 2)
 
@@ -620,9 +808,7 @@ def standalone(m: int, form: Form):
     p1, p2 = grid(m)
     split = SPLIT[width_class(m)]
     lay = scratch_layout(m)
-    name = (
-        f"ds41_{form.stage}_wide_m{m}_p{int(form.post)}c{int(form.combine)}_{form.quant or 'none'}"
-    )
+    name = f"ds41_{form.stage}_wide_m{m}_p{int(form.post)}c{int(form.combine)}_{form.quant or 'none'}"
 
     @fx.struct
     class Smem:
@@ -649,7 +835,11 @@ def standalone(m: int, form: Form):
         wl = fx.SharedAllocator().allocate(Smem).peek().w.ptr
         if bid < p1:
             s, grp = bid % SLICES, bid // SLICES
-            old = fx.Int32(bo.buffer_load(r_f, bid * FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+            old = fx.Int32(
+                bo.buffer_load(
+                    r_f, bid * FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+                )
+            )
             if const_expr(split == 1):
                 blk, nts, main = grp * WAVES + wave, (0, 1), True
             else:
@@ -662,7 +852,19 @@ def standalone(m: int, form: Form):
             _fn_table(fnl, wl)
             gpu.barrier()
             if blk * BM < m:
-                slice_block(form, lane, a, s, blk, m, wl, wl + FN_WORDS + wave * (HC + 1) * TILE, ops, nts, main)
+                slice_block(
+                    form,
+                    lane,
+                    a,
+                    s,
+                    blk,
+                    m,
+                    wl,
+                    wl + FN_WORDS + wave * (HC + 1) * TILE,
+                    ops,
+                    nts,
+                    main,
+                )
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
             if tid == 0:
@@ -671,7 +873,11 @@ def standalone(m: int, form: Form):
             k = bid - p1
             row = k
             slot = p1 + k * WAVES + wave
-            old = fx.Int32(bo.buffer_load(r_f, slot * FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+            old = fx.Int32(
+                bo.buffer_load(
+                    r_f, slot * FLAG, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+                )
+            )
             phase = 1 - old
             # the norm waves' LDS meeting point: zeros first
             if tid < 8:

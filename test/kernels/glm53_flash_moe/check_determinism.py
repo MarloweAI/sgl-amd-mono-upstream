@@ -45,7 +45,9 @@ def replays(m, valid, n, ws, raw, g):
     for _ in range(n):
         x.copy_(x0)
         if valid < m:
-            x[valid:] = torch.randn(m - valid, fm.D, generator=g, device=dev).to(torch.bfloat16)
+            x[valid:] = torch.randn(m - valid, fm.D, generator=g, device=dev).to(
+                torch.bfloat16
+            )
         graph.replay()
         torch.cuda.synchronize()
         got = out[:valid].clone()
@@ -67,12 +69,22 @@ def main():
     cases += [tuple(int(t) for t in p.split(":")) for p in a.padded.split(",") if p]
     ok = True
     for m, valid in cases:
-        n = replays(m, valid, a.replays, ws, raw, torch.Generator(device=dev).manual_seed(m * 1000 + valid))
+        n = replays(
+            m,
+            valid,
+            a.replays,
+            ws,
+            raw,
+            torch.Generator(device=dev).manual_seed(m * 1000 + valid),
+        )
         left = counters_left()
         good = n == 1 and not left
         ok &= good
-        print(f"determinism m={m} valid={valid}: {n} distinct output(s) in {a.replays} replays"
-              f"{f', {left} counters not back to 0' if left else ''} {'OK' if good else 'FAILED'}", flush=True)
+        print(
+            f"determinism m={m} valid={valid}: {n} distinct output(s) in {a.replays} replays"
+            f"{f', {left} counters not back to 0' if left else ''} {'OK' if good else 'FAILED'}",
+            flush=True,
+        )
     print("ALL OK" if ok else "SOME CHECKS FAILED", flush=True)
     sys.exit(0 if ok else 1)
 

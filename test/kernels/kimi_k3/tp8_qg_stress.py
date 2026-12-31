@@ -73,7 +73,11 @@ def dump_flags(mf, peers, rank, nreq, hung, keys, layers):
     with torch.cuda.stream(side):
         for q in range(2):
             o = mf.qg_offset() + q * mf.QG_COPY + mf.QG_DATA
-            f = peers.bytes[o : o + DCP * mf.MAX_REQS * 8].view(torch.int32).view(DCP, mf.MAX_REQS, 2)
+            f = (
+                peers.bytes[o : o + DCP * mf.MAX_REQS * 8]
+                .view(torch.int32)
+                .view(DCP, mf.MAX_REQS, 2)
+            )
             out[q].copy_(f, non_blocking=True)
     ev = side.record_event()
     t0 = time.time()
@@ -82,16 +86,24 @@ def dump_flags(mf, peers, rank, nreq, hung, keys, layers):
     step, j, e = hung
     par = getattr(keys[j % len(keys)], "qg_par", 0)
     want = tag_of(e, layers[j])
-    lines = [f"HANG rank {rank}: step {step} front {j} (layer {layers[j]}, copy {par}) expects tag {want}"]
+    lines = [
+        f"HANG rank {rank}: step {step} front {j} (layer {layers[j]}, copy {par}) expects tag {want}"
+    ]
     if not ev.query():
-        lines.append(f"  rank {rank}: the flags could not be read (side copy did not finish)")
+        lines.append(
+            f"  rank {rank}: the flags could not be read (side copy did not finish)"
+        )
     else:
         for q in range(2):
             for src in range(DCP):
                 row = []
                 for rq in range(nreq):
                     v, tg = int(out[q, src, rq, 0]), int(out[q, src, rq, 1])
-                    mark = "" if tg == want else f" (epoch {tg // TAG_SLOTS} layer {tg % TAG_SLOTS})"
+                    mark = (
+                        ""
+                        if tg == want
+                        else f" (epoch {tg // TAG_SLOTS} layer {tg % TAG_SLOTS})"
+                    )
                     row.append(f"{v}/{tg}{mark}")
                 lines.append(f"  rank {rank} copy {q} src {src}: " + ", ".join(row))
     print("\n".join(lines), flush=True)
@@ -101,11 +113,27 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cells", nargs="+", default=["8x100000", "mixed8"])
     ap.add_argument("--steps", type=int, default=200)
-    ap.add_argument("--fronts", type=int, default=4, help="fronts a step (consecutive MLA layers)")
-    ap.add_argument("--skew-us", type=float, default=150.0, help="the largest random delay before a front")
+    ap.add_argument(
+        "--fronts", type=int, default=4, help="fronts a step (consecutive MLA layers)"
+    )
+    ap.add_argument(
+        "--skew-us",
+        type=float,
+        default=150.0,
+        help="the largest random delay before a front",
+    )
     ap.add_argument("--hang-s", type=float, default=60.0)
-    ap.add_argument("--hog", type=float, default=0.0, help="the chance a front runs beside a GEMM on a side stream")
-    ap.add_argument("--graph", action="store_true", help="replay the step's fronts as one CUDA graph (no sums)")
+    ap.add_argument(
+        "--hog",
+        type=float,
+        default=0.0,
+        help="the chance a front runs beside a GEMM on a side stream",
+    )
+    ap.add_argument(
+        "--graph",
+        action="store_true",
+        help="replay the step's fronts as one CUDA graph (no sums)",
+    )
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     args.copy, args.layer = None, 3
@@ -118,7 +146,9 @@ def main():
     from sgl_amd_mono.common.peer import PeerBuffer
     from sgl_amd_mono.kimi_k3.gfx950.attention import mla_front as mf
 
-    assert "peers" in inspect.signature(mf.mla_front_launch).parameters, "a tree without the q all-gather"
+    assert "peers" in inspect.signature(mf.mla_front_launch).parameters, (
+        "a tree without the q all-gather"
+    )
     w = layer_weights(args, device)
     wr = rank_weights(w, rank)
     epoch = new_epoch(device)
@@ -143,10 +173,21 @@ def main():
     fail = 0
     for name in args.cells:
         ctxs = CELLS[name]
-        bt = Batch([(p, bank[997 * i : 997 * i + p], args.seed + 13 * i) for i, p in enumerate(ctxs)], rank, device)
+        bt = Batch(
+            [
+                (p, bank[997 * i : 997 * i + p], args.seed + 13 * i)
+                for i, p in enumerate(ctxs)
+            ],
+            rank,
+            device,
+        )
         st = batch_stream(range(len(ctxs)), args.seed, device)
         key = front_key(w, bt.s)
-        keys = [dataclasses.replace(key, qg_par=q) for q in (0, 1)] if hasattr(key, "qg_par") else [key]
+        keys = (
+            [dataclasses.replace(key, qg_par=q) for q in (0, 1)]
+            if hasattr(key, "qg_par")
+            else [key]
+        )
         core = torch.zeros(bt.s, NHL * VD, dtype=BF, device=device)
         send = torch.zeros(DCP, bt.s, NHL, mf.REC, dtype=BF, device=device)
         common = dict(  # noqa: C408
@@ -184,7 +225,12 @@ def main():
             if graph is not None:
                 time.sleep(rng.uniform(0, args.skew_us) * 1e-6)
                 graph.replay()
-                evs.append((torch.cuda.current_stream().record_event(), (step, args.fronts - 1, e)))
+                evs.append(
+                    (
+                        torch.cuda.current_stream().record_event(),
+                        (step, args.fronts - 1, e),
+                    )
+                )
             else:
                 epoch[0].add_(1)
             for j in range(args.fronts if graph is None else 0):

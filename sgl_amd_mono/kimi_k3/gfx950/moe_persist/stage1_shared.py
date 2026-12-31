@@ -20,11 +20,7 @@ import threading
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import T  # no "from __future__ import annotations": FlyDSL reads the annotations
-
 from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950 as hg
-from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950_utils import GFX950_WAVE_SIZE
 from aiter.ops.flydsl.kernels.mxfp4_gemm1 import (
     _bm_constants,
     _gemm1_body,
@@ -32,13 +28,34 @@ from aiter.ops.flydsl.kernels.mxfp4_gemm1 import (
     default_k_stages,
 )
 from aiter.ops.flydsl.kernels.mxfp4_gemm_common import _udiv, _umod, global_typed_ptr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import (
+    T,  # no "from __future__ import annotations": FlyDSL reads the annotations
+)
 
 BM1, BN1, BK1 = 16, 128, 256
 NXCD = 8
 
 
 @flyc.jit
-def _shared_tile(out, a, b, m, n, k, a_ld, b_ld, tiled_mma, param, bid_m, bid_n, smem_a, smem_b, smem_c, tid):
+def _shared_tile(
+    out,
+    a,
+    b,
+    m,
+    n,
+    k,
+    a_ld,
+    b_ld,
+    tiled_mma,
+    param,
+    bid_m,
+    bid_n,
+    smem_a,
+    smem_b,
+    smem_c,
+    tid,
+):
     """One [block_m, block_n] tile of out = a @ b (aiter's gemm_a16w16_gfx950_kernel body, ks1 / k_waves 1 / no
     bias / no stagger)."""
     block_m = param.block_m
@@ -55,7 +72,9 @@ def _shared_tile(out, a, b, m, n, k, a_ld, b_ld, tiled_mma, param, bid_m, bid_n,
     a_buf = fx.rocdl.make_buffer_tensor(a, max_size=True)
     b_buf = fx.rocdl.make_buffer_tensor(b, max_size=True)
     out_buf = fx.rocdl.make_buffer_tensor(out, max_size=True)
-    ctx = hg.make_gemm_ab_load_context(elem_dtype, load_tid=tid, ks_begin=fx.Int32(0), param=param)
+    ctx = hg.make_gemm_ab_load_context(
+        elem_dtype, load_tid=tid, ks_begin=fx.Int32(0), param=param
+    )
     gC = fx.flat_divide(out_buf, (block_m, block_n))[None, None, bid_m, bid_n]
     thr_mma = tiled_mma.thr_slice(tid)
     thr_copy_A = fx.make_tiled_copy_A(ctx.a_tiled_copy_atom, tiled_mma).get_slice(tid)
@@ -114,13 +133,31 @@ def _shared_tile(out, a, b, m, n, k, a_ld, b_ld, tiled_mma, param, bid_m, bid_n,
         )
 
     def compute_stage(read_stage):
-        thr_sA = thr_copy_A.partition_S(fx.make_view(smem_a + read_stage * block_m * block_k, a_lds_layout))
-        thr_sB = thr_copy_B.partition_S(fx.make_view(smem_b + read_stage * block_n * block_k, b_lds_layout))
+        thr_sA = thr_copy_A.partition_S(
+            fx.make_view(smem_a + read_stage * block_m * block_k, a_lds_layout)
+        )
+        thr_sB = thr_copy_B.partition_S(
+            fx.make_view(smem_b + read_stage * block_n * block_k, b_lds_layout)
+        )
         for it in range_constexpr(k_mma_iters):
-            fx.copy(ctx.b_s2r_copy_atom, thr_sB[None, None, it], frag_B_retile[None, None, it])
-            fx.copy(ctx.a_s2r_copy_atom, thr_sA[None, None, it], frag_A_retile[None, None, it])
-            fx.gemm(tiled_mma, frag_C, frag_A[None, None, it], frag_B[None, None, it], frag_C,
-                    traversal_order=fx.GemmTraversalOrder.KNM)
+            fx.copy(
+                ctx.b_s2r_copy_atom,
+                thr_sB[None, None, it],
+                frag_B_retile[None, None, it],
+            )
+            fx.copy(
+                ctx.a_s2r_copy_atom,
+                thr_sA[None, None, it],
+                frag_A_retile[None, None, it],
+            )
+            fx.gemm(
+                tiled_mma,
+                frag_C,
+                frag_A[None, None, it],
+                frag_B[None, None, it],
+                frag_C,
+                traversal_order=fx.GemmTraversalOrder.KNM,
+            )
 
     for stage in range_constexpr(stages - 1):
         load_b(stage, stage)
@@ -149,7 +186,9 @@ def _shared_tile(out, a, b, m, n, k, a_ld, b_ld, tiled_mma, param, bid_m, bid_n,
     frag_C_out.store(frag_C.load().to(elem_dtype))
     gpu.barrier()
     for i in range_constexpr(fx.size(frag_C_out.shape).unpack()):
-        sC_write[fx.get_scalar(thr_mma_cRow[i]), fx.get_scalar(thr_mma_cCol[i])] = frag_C_out[i]
+        sC_write[fx.get_scalar(thr_mma_cRow[i]), fx.get_scalar(thr_mma_cCol[i])] = (
+            frag_C_out[i]
+        )
     gpu.barrier()
     vec = param.cshuffle_r2g_vec_size
     x_threads = block_n // vec
@@ -162,15 +201,35 @@ def _shared_tile(out, a, b, m, n, k, a_ld, b_ld, tiled_mma, param, bid_m, bid_n,
             global_row = block_m_offset + local_row
             global_col = block_n_offset + local_col
             if (global_row < m) and (global_col < n):
-                c_vec = fx.ptr_load(smem_c + local_row * block_n + local_col,
-                                    result_type=fx.Vector.make_type(vec, elem_dtype))
-                hg.write_cshuffle_vec_to_global(out, out_buf, global_row * n + global_col, c_vec, False, False)
+                c_vec = fx.ptr_load(
+                    smem_c + local_row * block_n + local_col,
+                    result_type=fx.Vector.make_type(vec, elem_dtype),
+                )
+                hg.write_cshuffle_vec_to_global(
+                    out, out_buf, global_row * n + global_col, c_vec, False, False
+                )
 
 
 @functools.cache
-def compile_stage1_shared(*, s1_use_nt, s1_prefetch_hidden, s1_xcd_swizzle, situ_beta, situ_linear_beta,
-                          sh_block_m, sh_block_n, sh_block_k, sh_stages, sh_m_waves, sh_n_waves, sh_last=0,
-                          push=None, hidden=3584, inter=384, experts=896):
+def compile_stage1_shared(
+    *,
+    s1_use_nt,
+    s1_prefetch_hidden,
+    s1_xcd_swizzle,
+    situ_beta,
+    situ_linear_beta,
+    sh_block_m,
+    sh_block_n,
+    sh_block_k,
+    sh_stages,
+    sh_m_waves,
+    sh_n_waves,
+    sh_last=0,
+    push=None,
+    hidden=3584,
+    inter=384,
+    experts=896,
+):
     """(launcher, shared tile param) of one static configuration (``SHARED_CONFIGS``).
 
     ``push``: None, or the number of MoE layers a step (``launches``) of the shared partial's C18 push: every
@@ -185,13 +244,26 @@ def compile_stage1_shared(*, s1_use_nt, s1_prefetch_hidden, s1_xcd_swizzle, situ
     k_stages = default_k_stages(BM1, BN1, KH_TILE, K_TILES, N_OUT, 1, epi_splits)
     _, _, _, lds1 = _bm_constants(BM1, BN1, KH_TILE, K_TILES, 1, epi_splits, k_stages)
     hparam = hg.make_gemm_a16w16_gfx950_param(
-        in_dtype_id=hg.GEMM_A16W16_DTYPE_BF16, out_dtype_id=hg.GEMM_A16W16_DTYPE_BF16, block_m=sh_block_m,
-        block_n=sh_block_n, block_k=sh_block_k, stages=sh_stages, split_k=1, m_waves=sh_m_waves,
-        n_waves=sh_n_waves, k_waves=1, group_m=0, a_is_transposed=False, b_is_transposed=True)
+        in_dtype_id=hg.GEMM_A16W16_DTYPE_BF16,
+        out_dtype_id=hg.GEMM_A16W16_DTYPE_BF16,
+        block_m=sh_block_m,
+        block_n=sh_block_n,
+        block_k=sh_block_k,
+        stages=sh_stages,
+        split_k=1,
+        m_waves=sh_m_waves,
+        n_waves=sh_n_waves,
+        k_waves=1,
+        group_m=0,
+        a_is_transposed=False,
+        b_is_transposed=True,
+    )
     st, bm, bn, bk = sh_stages, sh_block_m, sh_block_n, sh_block_k
-    tag = (f"h{hidden}_i{inter}_g1{'nt' if s1_use_nt else 'c'}{'_hpf' if s1_prefetch_hidden else ''}"
-           f"_xcd{s1_xcd_swizzle}_sh{bm}x{bn}x{bk}x{st}w{sh_m_waves}x{sh_n_waves}{'_last' if sh_last else ''}"
-           f"{'' if push is None else f'_push{push}'}")
+    tag = (
+        f"h{hidden}_i{inter}_g1{'nt' if s1_use_nt else 'c'}{'_hpf' if s1_prefetch_hidden else ''}"
+        f"_xcd{s1_xcd_swizzle}_sh{bm}x{bn}x{bk}x{st}w{sh_m_waves}x{sh_n_waves}{'_last' if sh_last else ''}"
+        f"{'' if push is None else f'_push{push}'}"
+    )
     if push is not None:
         from sgl_amd_mono.kimi_k3.gfx950.stages import shared_push as S
 
@@ -253,14 +325,34 @@ def compile_stage1_shared(*, s1_use_nt, s1_prefetch_hidden, s1_xcd_swizzle, situ
             r = sh_id // fx.Int32(NXCD)
             bid_m = r % sh_tiles_m
             bid_n = (r // sh_tiles_m) * fx.Int32(NXCD) + x
-            _shared_tile(sh_out, sh_a, sh_b, sh_m, sh_n, sh_k, sh_a_ld, sh_b_ld, tiled_mma, param, bid_m, bid_n,
-                         storage.ab.a.peek().ptr, storage.ab.b.peek().ptr, storage.c.peek().ptr, tid)
+            _shared_tile(
+                sh_out,
+                sh_a,
+                sh_b,
+                sh_m,
+                sh_n,
+                sh_k,
+                sh_a_ld,
+                sh_b_ld,
+                tiled_mma,
+                param,
+                bid_m,
+                bid_n,
+                storage.ab.a.peek().ptr,
+                storage.ab.b.peek().ptr,
+                storage.c.peek().ptr,
+                tid,
+            )
             if const_expr(push is not None):
                 # the tile's stores in memory, then its data to the tile's column owner, drained, then its flag
-                c = S.context(push_peers, push_rank, push_epoch, push_slot, tid, bx, push)
+                c = S.context(
+                    push_peers, push_rank, push_epoch, push_slot, tid, bx, push
+                )
                 rocdl.s_waitcnt(vmcnt=0)
                 gpu.barrier()
-                S.push_tile(c, push_xs, hidden * 2, bid_m, bid_n, sh_m, tid, 256, S.MAX_ROWS)
+                S.push_tile(
+                    c, push_xs, hidden * 2, bid_m, bid_n, sh_m, tid, 256, S.MAX_ROWS
+                )
                 rocdl.s_waitcnt(vmcnt=0)
                 gpu.barrier()
                 S.flag_tile(c, bid_m, bid_n, tid)
@@ -284,7 +376,9 @@ def compile_stage1_shared(*, s1_use_nt, s1_prefetch_hidden, s1_xcd_swizzle, situ
                     sw = fx.Int32(s1_xcd_swizzle)
                     group_size_m = (remaining_m < sw).select(remaining_m, sw)
                     wig = wgid % ng
-                    tile = (first_pid_m + (wig % group_size_m)) * fx.Int32(NUM_N1) + wig // group_size_m
+                    tile = (first_pid_m + (wig % group_size_m)) * fx.Int32(
+                        NUM_N1
+                    ) + wig // group_size_m
                 _gemm1_body(
                     storage.s1.peek().ptr,
                     arg_hidden,  # A quant / scale: unused with inline quantization
@@ -354,7 +448,9 @@ def compile_stage1_shared(*, s1_use_nt, s1_prefetch_hidden, s1_xcd_swizzle, situ
         k = fx.Int32(fx.get_scalar(sh_a.shape[1]))
         a_ld = fx.Int32(fx.get_scalar(sh_a.stride[0]))
         b_ld = fx.Int32(fx.get_scalar(sh_b.stride[1]))
-        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(param.mma_m, param.mma_n, param.mma_k, fx.BFloat16))
+        mma_atom = fx.make_mma_atom(
+            fx.rocdl.MFMA(param.mma_m, param.mma_n, param.mma_k, fx.BFloat16)
+        )
         kpg = param.mma_k // 4
         tiled_mma = fx.make_tiled_mma(
             mma_atom,
@@ -363,10 +459,35 @@ def compile_stage1_shared(*, s1_use_nt, s1_prefetch_hidden, s1_xcd_swizzle, situ
         )
         tiles_m = (m + param.block_m - 1) // param.block_m
         sh_ctas = tiles_m * (n // param.block_n)
-        kernel(sh_out, sh_a, sh_b, m, n, k, a_ld, b_ld, tiles_m, sh_ctas, i32_s1_grid, tiled_mma, param, arg_w1, arg_w1s,
-               arg_eids, arg_cumsum, arg_mind, arg_inter, arg_inter_s, arg_hidden, i32_ntok, push_xs, push_peers,
-               push_rank, push_epoch, push_slot).launch(
-            grid=(sh_ctas + i32_s1_grid, 1, 1), block=(256, 1, 1), stream=stream)
+        kernel(
+            sh_out,
+            sh_a,
+            sh_b,
+            m,
+            n,
+            k,
+            a_ld,
+            b_ld,
+            tiles_m,
+            sh_ctas,
+            i32_s1_grid,
+            tiled_mma,
+            param,
+            arg_w1,
+            arg_w1s,
+            arg_eids,
+            arg_cumsum,
+            arg_mind,
+            arg_inter,
+            arg_inter_s,
+            arg_hidden,
+            i32_ntok,
+            push_xs,
+            push_peers,
+            push_rank,
+            push_epoch,
+            push_slot,
+        ).launch(grid=(sh_ctas + i32_s1_grid, 1, 1), block=(256, 1, 1), stream=stream)
 
     return launch, hparam
 
@@ -375,12 +496,21 @@ def compile_stage1_shared(*, s1_use_nt, s1_prefetch_hidden, s1_xcd_swizzle, situ
 # 64 x 64 is the C18 push's tile (shared_push.TM / TN), 4 waves the launch's 256 threads.
 # block_k 64 keeps the K order of SGLang's own hgemm (bit for bit); block_k 32 does not.
 SHARED_CONFIGS = {
-    b: dict(sh_block_m=64, sh_block_n=64, sh_block_k=64, sh_stages=2, sh_m_waves=1, sh_n_waves=4)
+    b: dict(
+        sh_block_m=64,
+        sh_block_n=64,
+        sh_block_k=64,
+        sh_stages=2,
+        sh_m_waves=1,
+        sh_n_waves=4,
+    )
     for b in (64, 128, 256)
 }
 
 
-def stage1_shared(g1: dict, act, w_down, shared_out, overrides: tuple = (), push=None) -> None:
+def stage1_shared(
+    g1: dict, act, w_down, shared_out, overrides: tuple = (), push=None
+) -> None:
     """aiter's stage 1 of one MoE call (``g1``: the keyword arguments fused_moe passes to flydsl_mxfp4_gemm1, its
     a8w4 BM16 stage 1; the launch takes that stage 1's own flags) and shared_out [M, 7168] bf16 = act [M, 768] bf16
     @ w_down [7168, 768]^T in one launch. ``push``: None, or (launches, peers, rank, epoch, slot) of the shared
@@ -395,12 +525,26 @@ def stage1_shared(g1: dict, act, w_down, shared_out, overrides: tuple = (), push
     cf = dict(SHARED_CONFIGS[bucket(m)])
     cf.update(dict(overrides))
     launch, hparam = compile_stage1_shared(
-        s1_use_nt=bool(g1["use_nt"]), s1_prefetch_hidden=bool(g1["prefetch_hidden"]),
-        s1_xcd_swizzle=int(g1["xcd_swizzle"]), situ_beta=float(g1["situ_beta"]),
-        situ_linear_beta=float(g1["situ_linear_beta"]), push=None if push is None else int(push[0]), **cf)
+        s1_use_nt=bool(g1["use_nt"]),
+        s1_prefetch_hidden=bool(g1["prefetch_hidden"]),
+        s1_xcd_swizzle=int(g1["xcd_swizzle"]),
+        situ_beta=float(g1["situ_beta"]),
+        situ_linear_beta=float(g1["situ_linear_beta"]),
+        push=None if push is None else int(push[0]),
+        **cf,
+    )
     ptr = lambda v: v if isinstance(v, int) else v.data_ptr()
-    pa = (0, 0, 0, 0, 0) if push is None else (shared_out.data_ptr(), ptr(push[1]), int(push[2]), ptr(push[3]),
-                                               int(push[4]))
+    pa = (
+        (0, 0, 0, 0, 0)
+        if push is None
+        else (
+            shared_out.data_ptr(),
+            ptr(push[1]),
+            int(push[2]),
+            ptr(push[3]),
+            int(push[4]),
+        )
+    )
     u8 = lambda t: t.view(torch.uint8) if t.dtype != torch.uint8 else t
     args = (
         hg._dynamic_tensor_arg(shared_out, 1),
@@ -422,7 +566,9 @@ def stage1_shared(g1: dict, act, w_down, shared_out, overrides: tuple = (), push
     )
     from aiter.ops.flydsl.kernels.kernels_common import run_cached
 
-    run_cached(launch, *args, constexpr_param=hparam, compiler=flyc.compile, dispatch_args=args)
+    run_cached(
+        launch, *args, constexpr_param=hparam, compiler=flyc.compile, dispatch_args=args
+    )
 
 
 _PENDING = threading.local()

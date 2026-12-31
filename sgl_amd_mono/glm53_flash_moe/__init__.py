@@ -108,11 +108,15 @@ def front(
         a1=torch.empty(m, D // 2, dtype=u8, device=dev),
         a1_scale=torch.empty(m, SCALE_COLS, dtype=u8, device=dev),
         a1_scale_sorted=(
-            torch.empty((cap + 31) // 32 * 32, SCALE_COLS, dtype=u8, device=dev) if sorted_scale else None
+            torch.empty((cap + 31) // 32 * 32, SCALE_COLS, dtype=u8, device=dev)
+            if sorted_scale
+            else None
         ),
         # the shared expert's activations with its own quant (aiter's dynamic_mxfp4_quant, "even" scales)
         a1_even=torch.empty(m, D // 2, dtype=u8, device=dev) if shared else None,
-        a1_even_scale=torch.empty(m, SCALE_COLS, dtype=u8, device=dev) if shared else None,
+        a1_even_scale=torch.empty(m, SCALE_COLS, dtype=u8, device=dev)
+        if shared
+        else None,
         moe_buf=torch.empty(m, D, dtype=torch.bfloat16, device=dev),
         logits=torch.empty(r * 16, E, dtype=f32, device=dev),
     )
@@ -147,7 +151,9 @@ def front(
     return out
 
 
-def topk(logits: torch.Tensor, bias: torch.Tensor, scale: float) -> tuple[torch.Tensor, torch.Tensor]:
+def topk(
+    logits: torch.Tensor, bias: torch.Tensor, scale: float
+) -> tuple[torch.Tensor, torch.Tensor]:
     """The front's top-k alone on bf16 logits [m, 288]: (weights [m, 8] f32, ids [m, 8] i32)."""
     m = logits.shape[0]
     ids = torch.empty(m, TOPK, dtype=torch.int32, device=logits.device)
@@ -178,7 +184,16 @@ def moe_front_aiter(
     from aiter.fused_moe import fused_moe_2stages
     from aiter.ops.flydsl.moe_common import GateMode
 
-    f = front(x, gate_w, bias, scale, valid=valid, shared=shared, sorted_scale=True, given=given)
+    f = front(
+        x,
+        gate_w,
+        bias,
+        scale,
+        valid=valid,
+        shared=shared,
+        sorted_scale=True,
+        given=given,
+    )
     k = TOPK + int(shared)
     return fused_moe_2stages(
         x,
@@ -213,7 +228,9 @@ def _fp4_intermediate(metadata):
     """aiter's heuristic FlyDSL metadata with stage 1's MXFP4-output variant of the same tiles."""
     s1 = metadata.stage1
     name = s1.keywords["kernelName"]
-    stage1 = functools.partial(s1.func, *s1.args, **{**s1.keywords, "kernelName": name + "_fp4"})
+    stage1 = functools.partial(
+        s1.func, *s1.args, **{**s1.keywords, "kernelName": name + "_fp4"}
+    )
     return dataclasses.replace(metadata, stage1=stage1, fuse_quant="fp4")
 
 
@@ -242,7 +259,16 @@ def moe_fused(
     flags and epoch, for the first ``push_slabs`` slabs). Returns [m, 4096] bf16."""
     from .experts import experts
 
-    f = front(x, gate_w, bias, scale, valid=valid, shared=True, sorted_scale=False, given=given)
+    f = front(
+        x,
+        gate_w,
+        bias,
+        scale,
+        valid=valid,
+        shared=True,
+        sorted_scale=False,
+        given=given,
+    )
     return experts(
         f["a1"],
         f["a1_scale"],

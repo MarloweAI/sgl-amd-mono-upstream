@@ -107,7 +107,13 @@ def main():
     eps = 1e-6
     split = SharedPushAr(cpu, rank, dev, range(nl), eps, deadline_s=args.deadline)
     flat = MoeAr(cpu, rank, dev, range(nl), eps, deadline_s=args.deadline)
-    w = (1 + 0.1 * torch.randn(LAT, generator=torch.Generator(device=dev).manual_seed(5), device=dev)).to(BF)
+    w = (
+        1
+        + 0.1
+        * torch.randn(
+            LAT, generator=torch.Generator(device=dev).manual_seed(5), device=dev
+        )
+    ).to(BF)
     out = {"rank": rank, "check": [], "time": []}
     ok = True
     for m in rows:
@@ -118,7 +124,9 @@ def main():
             def body():
                 for i in range(nl):
                     if name in ("push", "push_flat", "push_slice"):
-                        latent, shared = run_case(case, push=(split.launches, *split.push_args(i)))
+                        latent, shared = run_case(
+                            case, push=(split.launches, *split.push_args(i))
+                        )
                         if name == "push":
                             split.reduce(i, latent, shared, w)
                         elif name == "push_slice":
@@ -128,7 +136,7 @@ def main():
                     else:
                         latent, shared = run_case(case)
                         flat.reduce(i, latent, shared, w)
-    
+
             return body
 
         times = {}
@@ -156,16 +164,27 @@ def main():
         passed = all(v == 0 for v in b.values())
         ok &= passed
         out["check"].append({"m": m, **b, "pass": passed})
-        t = {k: {"median": round(v[0], 2), "slowest": round(v[1], 2)} for k, v in times.items()}
+        t = {
+            k: {"median": round(v[0], 2), "slowest": round(v[1], 2)}
+            for k, v in times.items()
+        }
         t["push_minus_flat"] = {k: round(times["push"][j] - times["flat"][j], 2)
                                 for j, k in ((0, "median"), (1, "slowest"))}  # fmt: skip
-        for a, b2 in (("push", "push_flat"), ("push_flat", "flat"), ("push_slice", "push"), ("push_slice", "flat")):
-            t[f"{a}_minus_{b2}"] = {k: round(times[a][j] - times[b2][j], 2) for j, k in ((0, "median"), (1, "slowest"))}
+        for a, b2 in (
+            ("push", "push_flat"),
+            ("push_flat", "flat"),
+            ("push_slice", "push"),
+            ("push_slice", "flat"),
+        ):
+            t[f"{a}_minus_{b2}"] = {
+                k: round(times[a][j] - times[b2][j], 2)
+                for j, k in ((0, "median"), (1, "slowest"))
+            }
         out["time"].append({"m": m, **t})
         if rank == 0:
             print("TP8CHECK", json.dumps({"m": m, **b, "pass": passed}), flush=True)
             print("TP8TIME", json.dumps({"m": m, **t}), flush=True)
-        del graphs, case
+        graphs, case = None, None  # free their GPU memory
         torch.cuda.empty_cache()
     if rank == 0 and args.json:
         with open(args.json, "w") as f:

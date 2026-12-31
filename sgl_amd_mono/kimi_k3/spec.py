@@ -122,7 +122,9 @@ SGLANG_READS = {
         "get_bool_env_var",
     ),
     # the ring's indexing: by mamba slot unless host-only checkpoints are on
-    "srt/mem_cache/kv_cache_configurator/configurator.py": ("host_only_mamba_checkpoint",),
+    "srt/mem_cache/kv_cache_configurator/configurator.py": (
+        "host_only_mamba_checkpoint",
+    ),
     # mlp-sync padding, which the launch has no handling for
     "srt/layers/dp_attention.py": ("require_mlp_sync",),
     # the model's own forward, which _Built reproduces for a routed step
@@ -189,9 +191,7 @@ SGLANG_READS = {
         "KimiK3MLAAttention",
         "_gate_hidden_states",
     ),
-    "srt/model_executor/forward_mode.py": (
-        "is_target_verify",
-    ),
+    "srt/model_executor/forward_mode.py": ("is_target_verify",),
 }
 
 
@@ -395,7 +395,14 @@ def _build(model, hf_config, ctx):
             # first covered one, whose prefix the dense layer owes
             k1 = K1 and i - 1 in covered
             packed = _weights(
-                backbone.layers[i], i, rows, runner, mla_off is None, k1, dcp, vcs.get(i)
+                backbone.layers[i],
+                i,
+                rows,
+                runner,
+                mla_off is None,
+                k1,
+                dcp,
+                vcs.get(i),
             )
             layers.setdefault(rows, {})[i] = packed
         # consecutive DCP fronts take alternate QG copies (mla_front.peer_end)
@@ -714,7 +721,10 @@ def _dcp_front_disable_reason(parallel) -> str | None:
     be the TP group, rank for rank."""
     if parallel.attn_dcp_size <= 1:
         return "DCP is off"
-    if parallel.attn_dcp_size != parallel.tp_size or parallel.attn_dcp_rank != parallel.tp_rank:
+    if (
+        parallel.attn_dcp_size != parallel.tp_size
+        or parallel.attn_dcp_rank != parallel.tp_rank
+    ):
         return (
             f"DCP {parallel.attn_dcp_size} rank {parallel.attn_dcp_rank} is not "
             f"TP {parallel.tp_size} rank {parallel.tp_rank}"
@@ -1039,8 +1049,13 @@ class _SglFronts:
                 key, w = built
                 # consecutive fronts take alternate QG copies (mla_front.peer_end)
                 keys[r] = dataclasses.replace(
-                    key, nblocks=0, write_idx=-1, x_in=True, qg_par=n % 2,
-                    core="c64" if C64_ROWS[0] <= r <= C64_ROWS[1] else "f", mla_ord=n,
+                    key,
+                    nblocks=0,
+                    write_idx=-1,
+                    x_in=True,
+                    qg_par=n % 2,
+                    core="c64" if C64_ROWS[0] <= r <= C64_ROWS[1] else "f",
+                    mla_ord=n,
                 )
             entries.append(SimpleNamespace(i=i, attn=layer.self_attn, keys=keys, w=w))
         self = cls(runner, entries, rows)
@@ -1087,7 +1102,12 @@ class _SglFronts:
         rows = hidden_states.shape[0]
         if not (forward_batch.forward_mode.is_target_verify() and rows in self.rows):
             return type(e.attn).forward(
-                e.attn, positions, hidden_states, forward_batch, zero_allocator, **kwargs
+                e.attn,
+                positions,
+                hidden_states,
+                forward_batch,
+                zero_allocator,
+                **kwargs,
             )
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
@@ -1142,7 +1162,11 @@ def _fuse_qkv_g(backbone) -> None:
         if fused is None or g is None or hasattr(attn, "qkv_conv1d"):
             continue
         wq, wg = fused.weight, g.weight
-        if wq.dtype != torch.bfloat16 or wg.dtype != torch.bfloat16 or wq.shape[1] != wg.shape[1]:
+        if (
+            wq.dtype != torch.bfloat16
+            or wg.dtype != torch.bfloat16
+            or wq.shape[1] != wg.shape[1]
+        ):
             continue
         cat = torch.cat([wq.data, wg.data]).contiguous()
         wq.data, wg.data = cat[: wq.shape[0]], cat[wq.shape[0] :]
@@ -1186,7 +1210,9 @@ class _SglTails:
         # the decode's split partials and maps, one set for every layer
         self.bufs = mdb.DecodeBuffers(dev)
         # the tail's reduce maps: none (the decode merges its own splits)
-        self.no_reduce = [torch.zeros(n, dtype=torch.int32, device=dev) for n in (2, 2, 1)]
+        self.no_reduce = [
+            torch.zeros(n, dtype=torch.int32, device=dev) for n in (2, 2, 1)
+        ]
         # the softmax scale of every MLA layer's gathered-head attention
         scales = {e.attn.attn_mqa_for_dcp_decode.scaling for e in entries}
         assert len(scales) == 1, scales
@@ -1226,7 +1252,9 @@ class _SglTails:
             if getattr(e.attn, "_qkv_g_weight", None) is not None:
                 e.gate = None
                 e.qkvg = torch.nn.Module()
-                e.qkvg.weight = torch.nn.Parameter(e.attn._qkv_g_weight, requires_grad=False)
+                e.qkvg.weight = torch.nn.Parameter(
+                    e.attn._qkv_g_weight, requires_grad=False
+                )
                 e.attn.prepare_qkv_latent = functools.partial(self.qkv_latent, e)
                 e.attn._compute_output_gate = functools.partial(self.output_gate, e)
         logger.info(
@@ -1302,7 +1330,9 @@ class _SglTails:
         attn = e.attn
         rows = hidden_states.shape[0]
         if not (
-            forward_batch.forward_mode.is_target_verify() and rows in self.rows and rows >= ABSORB_MIN_ROWS
+            forward_batch.forward_mode.is_target_verify()
+            and rows in self.rows
+            and rows >= ABSORB_MIN_ROWS
         ):
             return type(attn).forward_absorb_rocm_prepare(
                 attn, positions, hidden_states, forward_batch, zero_allocator,
@@ -1316,9 +1346,16 @@ class _SglTails:
             a16w16_linear,
         )
 
-        assert attn.is_dcp_q_replicate_phase(forward_batch) and attn.q_b_proj_qrep_weight is not None
-        q, latent = get_attn_tp_context().fetch_qkv_latent().split(
-            [attn.q_lora_rank, attn.kv_lora_rank + attn.qk_rope_head_dim], dim=-1
+        assert (
+            attn.is_dcp_q_replicate_phase(forward_batch)
+            and attn.q_b_proj_qrep_weight is not None
+        )
+        q, latent = (
+            get_attn_tp_context()
+            .fetch_qkv_latent()
+            .split(
+                [attn.q_lora_rank, attn.kv_lora_rank + attn.qk_rope_head_dim], dim=-1
+            )
         )
         k_nope = latent[..., : attn.kv_lora_rank]
         q, k_nope = fused_qk_rmsnorm_bf16(
@@ -1326,7 +1363,9 @@ class _SglTails:
             k_nope, attn.kv_a_layernorm.weight, attn.kv_a_layernorm.variance_epsilon,
         )  # fmt: skip
         k_nope = k_nope.unsqueeze(1)
-        q = a16w16_linear(q, attn.q_b_proj_qrep_weight).view(-1, attn.num_local_heads * attn.dcp_size, attn.qk_head_dim)
+        q = a16w16_linear(q, attn.q_b_proj_qrep_weight).view(
+            -1, attn.num_local_heads * attn.dcp_size, attn.qk_head_dim
+        )
         _, q_pe, k_pe = attn._split_q_nope_pe(q, latent)
         return (
             q_pe, k_pe, None, k_nope, forward_batch, zero_allocator, positions, None,
@@ -1340,7 +1379,9 @@ class _SglTails:
         rows = hidden_states.shape[0]
         attn = e.attn
         if not (
-            forward_batch.forward_mode.is_target_verify() and rows in self.rows and rows >= QKV_G_MIN_ROWS
+            forward_batch.forward_mode.is_target_verify()
+            and rows in self.rows
+            and rows >= QKV_G_MIN_ROWS
         ):
             return type(attn).prepare_qkv_latent(attn, hidden_states, forward_batch)
         fused = attn.fused_qkv_a_proj_with_mqa
@@ -1384,7 +1425,9 @@ class _SglTails:
 
         absorb = rows >= ABSORB_MIN_ROWS
         assert topk_indices is None and llama_4_scaling is None
-        assert (q_nope_out is None) == absorb and (q_nope_unabsorbed is not None) == absorb
+        assert (q_nope_out is None) == absorb and (
+            q_nope_unabsorbed is not None
+        ) == absorb
         if e.first:
             # once a forward, before its first tail: the steps' mailbox tags
             self.runner.step_begin()
@@ -1393,7 +1436,10 @@ class _SglTails:
         fm = backend.forward_metadata
         # the gathered-head attention SGLang's DCP verify calls
         layer = attn.attn_mqa_for_dcp_decode
-        assert fm.use_asm_cprr_verify and fm.cprr_kernel_heads == layer.tp_q_head_num == mt.NHA
+        assert (
+            fm.use_asm_cprr_verify
+            and fm.cprr_kernel_heads == layer.tp_q_head_num == mt.NHA
+        )
         assert backend._resolve_fp8_kv_scale_float(layer, None) == 1.0
         kv = backend.kv_layers.read(layer.layer_id).key()
         q8 = self.q8[:rows]
@@ -1729,7 +1775,9 @@ class _Built:
     def _capture_prev(self, i, hidden, forward_batch) -> None:
         """Layer i - 1's DSpark capture, SGLang's: before layer i, whose input
         is that layer's output and whose bank rows it reads are unchanged."""
-        self._aux[0].append(self.backbone._dspark_capture_stream(i - 1, hidden, forward_batch))
+        self._aux[0].append(
+            self.backbone._dspark_capture_stream(i - 1, hidden, forward_batch)
+        )
 
     def set_aux(self, captures) -> None:
         """The K1 fronts that form a captured layer's mixture (layer c + 1's
@@ -1793,13 +1841,20 @@ class _Built:
             layer, packed, hidden, bank, forward_batch, zero_allocator, aux_due=aux_due
         )
         out = _launch(
-            self.runner, packed, bank, core, forward_batch, out=self._one_out.pop(i, None)
+            self.runner,
+            packed,
+            bank,
+            core,
+            forward_batch,
+            out=self._one_out.pop(i, None),
         )
         # The launch folded the residual in, so the stream is written rather
         # than finished through ffn_boundary.
         return set_written(out, forward_batch)
 
-    def _core(self, layer, packed, hidden, bank, forward_batch, zero_allocator, aux_due=False):
+    def _core(
+        self, layer, packed, hidden, bank, forward_batch, zero_allocator, aux_due=False
+    ):
         """This layer's TP-local attention output, which the layer launch takes.
 
         A KDA layer takes the K1 launch where it is covered: K1 runs the
@@ -1820,7 +1875,11 @@ class _Built:
 
         state = self._k1_state
         front = packed.front is not None and _mla_covered(packed.front, hidden, bank)
-        mla = not front and packed.mla is not None and _mla_covered(packed.mla, hidden, bank)
+        mla = (
+            not front
+            and packed.mla is not None
+            and _mla_covered(packed.mla, hidden, bank)
+        )
         k1 = (
             not front
             and not mla
@@ -1886,10 +1945,19 @@ class _Built:
         def k2(core, attn):
             _check(packed, core, prefix_sum, bank, rows)
             _k2_launch(
-                self.runner, packed, core, prefix, bank.block_residual, out, prefix_sum, attn=attn
+                self.runner,
+                packed,
+                core,
+                prefix,
+                bank.block_residual,
+                out,
+                prefix_sum,
+                attn=attn,
             )
 
-        core = k1_mod.launch(self.runner, packed.k1, hidden, bank, state, k2=k2, aux=aux)
+        core = k1_mod.launch(
+            self.runner, packed.k1, hidden, bank, state, k2=k2, aux=aux
+        )
         self._one_out[packed.i] = out
         return core
 

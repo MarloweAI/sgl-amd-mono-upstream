@@ -19,8 +19,25 @@ import torch
 sys.path.insert(0, os.path.dirname(__file__))
 import kda_wide_case as kc  # noqa: E402
 
-POINTS = ("start", "mfma", "emit", "issued", "polled", "conv", "gates", "recur", "norm", "pub",
-          "f.slice", "f.gate", "f.mix", "xready", "g.parked", "g.stored", "g.wsum")
+POINTS = (
+    "start",
+    "mfma",
+    "emit",
+    "issued",
+    "polled",
+    "conv",
+    "gates",
+    "recur",
+    "norm",
+    "pub",
+    "f.slice",
+    "f.gate",
+    "f.mix",
+    "xready",
+    "g.parked",
+    "g.stored",
+    "g.wsum",
+)
 
 
 def main():
@@ -30,12 +47,16 @@ def main():
     ap.add_argument("--reqs", default="2,4,8")
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--depth", type=int, default=0)
-    ap.add_argument("--front", type=int, default=0, help="the front build at this bank depth")
+    ap.add_argument(
+        "--front", type=int, default=0, help="the front build at this bank depth"
+    )
     args = ap.parse_args()
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
-    w = kc.load_layer(args.copy, args.layer, device) if args.copy else kc.random_layer(
-        torch.Generator(device=device).manual_seed(0), device
+    w = (
+        kc.load_layer(args.copy, args.layer, device)
+        if args.copy
+        else kc.random_layer(torch.Generator(device=device).manual_seed(0), device)
     )
     flush = torch.empty(1 << 28, dtype=torch.float32, device=device)
     for R in map(int, args.reqs.split(",")):
@@ -73,19 +94,27 @@ def main():
             for i, p in enumerate(POINTS):
                 v = t[:, i]
                 v = (v[v > 0] - t0).double() / 100.0  # 100 MHz -> µs
-                rows[p].append((float(v.min()), float(v.median()), float(v.max())) if len(v) else None)
+                rows[p].append(
+                    (float(v.min()), float(v.median()), float(v.max()))
+                    if len(v)
+                    else None
+                )
         out = {"R": R, "rows": S}
         if not args.front and S > 48:
             # the GEMM form's points 10 .. 13 (no front)
             for p, g in zip(POINTS[10:], ("g.sums", "g.pub", "g.hpoll", "t.round1")):
                 rows[g] = rows.pop(p)
-            names = POINTS[:10] + ("g.sums", "g.pub", "g.hpoll", "t.round1") + POINTS[14:]
+            names = (
+                POINTS[:10] + ("g.sums", "g.pub", "g.hpoll", "t.round1") + POINTS[14:]
+            )
         else:
             names = POINTS
         for p in names:
             got = [r for r in rows[p][1:] if r is not None]
             if got:
-                out[p] = [round(statistics.median(r[k] for r in got), 2) for k in range(3)]
+                out[p] = [
+                    round(statistics.median(r[k] for r in got), 2) for k in range(3)
+                ]
         out["mfma_by_xcd"] = rows["xcd"][-1]
         print("KDA_WIDE_TL", json.dumps(out), flush=True)
 

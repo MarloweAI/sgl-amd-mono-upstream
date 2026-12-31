@@ -64,19 +64,38 @@ class Emu:
         self.mr = S.MAX_ROWS
         self.push = S.build_push(launches, blocks=8, emulate=True)
         self.split = S.build_split(eps, launches, blocks=32, emulate=True)
-        self.split_slice = S.build_split(eps, launches, blocks=32, emulate=True, gather=False)
+        self.split_slice = S.build_split(
+            eps, launches, blocks=32, emulate=True, gather=False
+        )
         self.flat = N.build_moe(eps, launches, blocks=32, emulate=True)
-        self.bufs = [PeerBuffer(S.peer_bytes(), None, 0, 1, dev, init=S.arm) for _ in range(TP)]
-        self.table = torch.tensor([b.local for b in self.bufs], dtype=torch.int64, device=dev)
-        self.fbufs = [PeerBuffer(N.moe_peer_bytes(), None, 0, 1, dev, init=N.moe_arm) for _ in range(TP)]
-        self.ftable = torch.tensor([b.local for b in self.fbufs], dtype=torch.int64, device=dev)
+        self.bufs = [
+            PeerBuffer(S.peer_bytes(), None, 0, 1, dev, init=S.arm) for _ in range(TP)
+        ]
+        self.table = torch.tensor(
+            [b.local for b in self.bufs], dtype=torch.int64, device=dev
+        )
+        self.fbufs = [
+            PeerBuffer(N.moe_peer_bytes(), None, 0, 1, dev, init=N.moe_arm)
+            for _ in range(TP)
+        ]
+        self.ftable = torch.tensor(
+            [b.local for b in self.fbufs], dtype=torch.int64, device=dev
+        )
         self.ep = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
         self.ep[guard.GUARD_DEADLINE] = guard.deadline_ticks(deadline) & 0x7FFFFFFF
         self.fep = self.ep.clone()
 
     def layer(self, slot, m, io, w, which=("full", "slice")):
         s = torch.cuda.current_stream()
-        self.push(io["ps"].data_ptr(), m, self.table.data_ptr(), 0, self.ep.data_ptr(), slot, stream=s)
+        self.push(
+            io["ps"].data_ptr(),
+            m,
+            self.table.data_ptr(),
+            0,
+            self.ep.data_ptr(),
+            slot,
+            stream=s,
+        )
         if "full" in which:
             self.split(io["pl"].data_ptr(), io["ps"].data_ptr(), w.data_ptr(), io["ol"].data_ptr(),
                        io["os"].data_ptr(), io["on"].data_ptr(), m, self.table.data_ptr(), 0, self.ep.data_ptr(),
@@ -108,7 +127,9 @@ def inputs(m, s, li, dev):
 
 def check(args, emu, dev, w):
     """The mixed-width graph, replayed over the input sets; returns (ok, cases)."""
-    layers = [(slot, m) for slot, m in enumerate(r for r in GRAPH_ROWS if r in args.rows)]
+    layers = [
+        (slot, m) for slot, m in enumerate(r for r in GRAPH_ROWS if r in args.rows)
+    ]
     ios = [buffers(emu.mr, dev) for _ in layers]
 
     def body():
@@ -147,7 +168,11 @@ def check(args, emu, dev, w):
             al, as_ = rank_order(xl), rank_order(xs)
             n = norm(al.clone())
             a64 = xl.double().sum(0)
-            r64 = a64 / torch.sqrt((a64 * a64).mean(-1, keepdim=True) + args.eps) * w.double()
+            r64 = (
+                a64
+                / torch.sqrt((a64 * a64).mean(-1, keepdim=True) + args.eps)
+                * w.double()
+            )
             c = {
                 "rep": rep, "m": m, "slot": slot,
                 "shared_bad": bad(io["os"][:, :m], as_.expand(TP, -1, -1)),
@@ -167,7 +192,9 @@ def check(args, emu, dev, w):
             ok &= c["pass"]
             cases.append(c)
             print("EMU", json.dumps(c), flush=True)
-    print("EMU guard", emu.ep[:8].tolist(), "flat guard", emu.fep[:8].tolist(), flush=True)
+    print(
+        "EMU guard", emu.ep[:8].tolist(), "flat guard", emu.fep[:8].tolist(), flush=True
+    )
     return ok, cases
 
 
@@ -203,7 +230,15 @@ def time_launches(args, emu, dev, w):
         def push_only():
             emu.ep[0:1].add_(1)
             for slot in range(nl):
-                emu.push(io["ps"].data_ptr(), m, emu.table.data_ptr(), 0, emu.ep.data_ptr(), slot, stream=s())
+                emu.push(
+                    io["ps"].data_ptr(),
+                    m,
+                    emu.table.data_ptr(),
+                    0,
+                    emu.ep.data_ptr(),
+                    slot,
+                    stream=s(),
+                )
 
         def both():
             emu.ep[0:1].add_(1)
@@ -220,11 +255,22 @@ def time_launches(args, emu, dev, w):
             for slot in range(nl):
                 emu.flat_layer(slot, m, io, w)
 
-        r = {"m": m, "push": graph_us(push_only, nl), "push_split": graph_us(both, nl), "flat": graph_us(flat, nl),
-             "push_slice": graph_us(sliced, nl)}
+        r = {
+            "m": m,
+            "push": graph_us(push_only, nl),
+            "push_split": graph_us(both, nl),
+            "flat": graph_us(flat, nl),
+            "push_slice": graph_us(sliced, nl),
+        }
         r["split"] = r["push_split"] - r["push"]
         r["slice"] = r["push_slice"] - r["push"]
-        print("TIME", json.dumps({k: (round(v, 2) if isinstance(v, float) else v) for k, v in r.items()}), flush=True)
+        print(
+            "TIME",
+            json.dumps(
+                {k: (round(v, 2) if isinstance(v, float) else v) for k, v in r.items()}
+            ),
+            flush=True,
+        )
         out.append(r)
     return out
 
@@ -246,7 +292,9 @@ def push_sweep(args, emu, dev):
                            stream=torch.cuda.current_stream())  # fmt: skip
 
             us = graph_us(body, nl)
-            gbs = (TP - 1) * m * SHR * 2 / us / 1e3  # every rank sends 7 of its 8 column slices
+            gbs = (
+                (TP - 1) * m * SHR * 2 / us / 1e3
+            )  # every rank sends 7 of its 8 column slices
             print("PUSH", json.dumps({"blocks": blocks, "m": m, "us": round(us, 2), "GBps_total": round(gbs, 1),
                                       "GBps_cta": round(gbs / (TP * blocks), 2)}), flush=True)  # fmt: skip
 
@@ -264,7 +312,13 @@ def main():
     args.rows = [int(r) for r in args.rows.split(",")]
     args.push_blocks = [int(b) for b in args.push_blocks.split(",") if b]
     dev = torch.device("cuda", 0)
-    w = (1 + 0.1 * torch.randn(LAT, generator=torch.Generator(device=dev).manual_seed(5), device=dev)).to(BF)
+    w = (
+        1
+        + 0.1
+        * torch.randn(
+            LAT, generator=torch.Generator(device=dev).manual_seed(5), device=dev
+        )
+    ).to(BF)
     emu = Emu(args.eps, max(len(GRAPH_ROWS), args.layers), dev, args.deadline)
     ok, cases = check(args, emu, dev, w)
     times = time_launches(args, emu, dev, w) if args.time else []

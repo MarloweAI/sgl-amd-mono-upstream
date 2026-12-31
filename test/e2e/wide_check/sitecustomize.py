@@ -67,7 +67,9 @@ def _flat(x) -> list:
         return _flat(x.streams) + _flat(x.pre)
     if isinstance(x, (tuple, list)):
         return [t for v in x for t in _flat(v)]
-    if hasattr(x, "__struct_fields__"):  # a msgspec activation (e.g. wo_a's fp8-grid rows)
+    if hasattr(
+        x, "__struct_fields__"
+    ):  # a msgspec activation (e.g. wo_a's fp8-grid rows)
         return [t for f in x.__struct_fields__ for t in _flat(getattr(x, f))]
     return []
 
@@ -88,9 +90,8 @@ def _patch(mod):
 
 
 def _install(mod, backbone):
-    import torch
-
     import sglang.srt.models.deepseek_v4 as dv4
+    import torch
     from sglang.srt.models.deepseek_v4_platform_stage import NonCudaDecoderMixin
 
     # (width class, field) -> int64 [steps, differing, rerun differing, wide only, compared]
@@ -180,7 +181,10 @@ def _install(mod, backbone):
         record("moe_in", x)
         return tp_ffn(self, layer, x, *args, **kwargs)
 
-    mod.TokenParallelStages.wo_b, mod.TokenParallelStages.ffn = tp_stage_wo_b, tp_stage_ffn
+    mod.TokenParallelStages.wo_b, mod.TokenParallelStages.ffn = (
+        tp_stage_wo_b,
+        tp_stage_ffn,
+    )
     reduce_scatter = mod.Exchange.reduce_scatter
 
     def checked_reduce_scatter(self, x):
@@ -204,7 +208,11 @@ def _install(mod, backbone):
         r = attn.compress_ratio
         if not r or getattr(attn, "indexer", None) is None:
             return None
-        idx = get_attn_backend().forward_metadata.core_attn_metadata.sparse_page_indices(r)
+        idx = (
+            get_attn_backend().forward_metadata.core_attn_metadata.sparse_page_indices(
+                r
+            )
+        )
         big = torch.iinfo(torch.int32).max
         return torch.where(idx >= 0, idx, big).sort(dim=1).values
 
@@ -256,8 +264,12 @@ def _install(mod, backbone):
         if ref["index_sets"] is not None:
             counter = counters.get((c, "index_sets"))
             if counter is None:
-                assert not torch.cuda.is_current_stream_capturing(), "no eager step first"
-                counter = counters[c, "index_sets"] = torch.zeros(5, dtype=torch.int64, device=dev)
+                assert not torch.cuda.is_current_stream_capturing(), (
+                    "no eager step first"
+                )
+                counter = counters[c, "index_sets"] = torch.zeros(
+                    5, dtype=torch.int64, device=dev
+                )
             r, a, g = ref["index_sets"], again["index_sets"], got["index_sets"]
             wd, ad = (r != g).any(1), (r != a).any(1)
             counter += torch.stack(
@@ -303,7 +315,9 @@ def _install(mod, backbone):
         counter = counters.get((c, field))
         if counter is None:
             assert not torch.cuda.is_current_stream_capturing(), "no eager step first"
-            counter = counters[c, field] = torch.zeros(5, dtype=torch.int64, device=one.device)
+            counter = counters[c, field] = torch.zeros(
+                5, dtype=torch.int64, device=one.device
+            )
         if not counting[0]:
             return
         n = sum(x.numel() for x in a)
@@ -331,9 +345,13 @@ def _install(mod, backbone):
         counter = counters.get((c, field))
         if counter is None:
             assert not torch.cuda.is_current_stream_capturing(), "no eager step first"
-            counter = counters[c, field] = torch.zeros(5, dtype=torch.int64, device=one.device)
+            counter = counters[c, field] = torch.zeros(
+                5, dtype=torch.int64, device=one.device
+            )
         n = sum(x.numel() for x in ref)
-        if len(ref) != len(got) or any(x.shape != y.shape or x.dtype != y.dtype for x, y in zip(ref, got)):
+        if len(ref) != len(got) or any(
+            x.shape != y.shape or x.dtype != y.dtype for x, y in zip(ref, got)
+        ):
             counter += torch.stack([one, n * one, 0 * one, n * one, n * one])
             return
         diff = again_diff = wide_only = 0 * one
@@ -345,9 +363,15 @@ def _install(mod, backbone):
             # and each output on its own (``<field>_<k>``: the k-th of the stage's outputs)
             each = counters.get((c, f"{field}_{k}"))
             if each is None:
-                assert not torch.cuda.is_current_stream_capturing(), "no eager step first"
-                each = counters[c, f"{field}_{k}"] = torch.zeros(5, dtype=torch.int64, device=one.device)
-            each += torch.stack([one, wd.sum(), ad.sum(), (wd & ~ad).sum(), x.numel() * one])
+                assert not torch.cuda.is_current_stream_capturing(), (
+                    "no eager step first"
+                )
+                each = counters[c, f"{field}_{k}"] = torch.zeros(
+                    5, dtype=torch.int64, device=one.device
+                )
+            each += torch.stack(
+                [one, wd.sum(), ad.sum(), (wd & ~ad).sum(), x.numel() * one]
+            )
         counter += torch.stack([one, diff, again_diff, wide_only, n * one])
 
     def stage_reruns(wide, stages, c, model, i, state, kw, one):
@@ -364,13 +388,28 @@ def _install(mod, backbone):
 
         copies = [fresh(state) for _ in range(2)]
         seam = stages.seam_attn(layer, copies[0], pos, fb)
-        tally(c, "det_seam_attn", seam_out(seam), seam_out(stages.seam_attn(layer, copies[1], pos, fb)), one)
+        tally(
+            c,
+            "det_seam_attn",
+            seam_out(seam),
+            seam_out(stages.seam_attn(layer, copies[1], pos, fb)),
+            one,
+        )
         # a replaced seam against SGLang's on the same inputs (``field=seam_attn``)
         sgl = mod.Stages
         ref_seam = None
         if type(stages).seam_attn is not sgl.seam_attn:
-            refs = [sgl.seam_attn(stages, layer, fresh(state), pos, fb) for _ in range(2)]
-            versus(c, "seam_attn", seam_out(refs[0]), seam_out(refs[1]), seam_out(seam), one)
+            refs = [
+                sgl.seam_attn(stages, layer, fresh(state), pos, fb) for _ in range(2)
+            ]
+            versus(
+                c,
+                "seam_attn",
+                seam_out(refs[0]),
+                seam_out(refs[1]),
+                seam_out(seam),
+                one,
+            )
             ref_seam = refs[0]
         _, x, x_quant, _ = seam
         from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -414,9 +453,13 @@ def _install(mod, backbone):
 
     dv4.forward_layer_fused_boundary = checked_layer
 
-    def checked_backbone(self, stages, input_ids, positions, forward_batch, input_embeds):
+    def checked_backbone(
+        self, stages, input_ids, positions, forward_batch, input_embeds
+    ):
         if not counters:
-            threading.Thread(target=report, args=(input_ids.device,), daemon=True).start()
+            threading.Thread(
+                target=report, args=(input_ids.device,), daemon=True
+            ).start()
         from sglang.srt.distributed import get_tp_group
 
         ca = get_tp_group().ca_comm
@@ -464,7 +507,10 @@ def _next_sitecustomize():
     for d in sys.path:
         f = os.path.join(os.path.abspath(d or "."), "sitecustomize.py")
         if os.path.dirname(f) != here and os.path.isfile(f):
-            exec(compile(open(f).read(), f, "exec"), {"__name__": "sitecustomize", "__file__": f})
+            exec(
+                compile(open(f).read(), f, "exec"),
+                {"__name__": "sitecustomize", "__file__": f},
+            )
             return
 
 

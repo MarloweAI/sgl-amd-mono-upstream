@@ -40,7 +40,10 @@ def contexts(n, mode, ctx, seed):
     if mode == "uniform":
         return [ctx] * n
     rng = random.Random(seed)
-    lens = [int(min(250_000, max(512, 10_000 * math.exp(rng.gauss(0.0, 1.3))))) for _ in range(n)]
+    lens = [
+        int(min(250_000, max(512, 10_000 * math.exp(rng.gauss(0.0, 1.3)))))
+        for _ in range(n)
+    ]
     lens[rng.randrange(n)] = 250_000
     return lens
 
@@ -83,7 +86,9 @@ def refs(q8, b):
             # B300: fp32 scores, a 64-key tile's running max, e4m3 P <= 1
             t = (x.float() * c).double()
             nt = -(-v // 64)
-            tm = torch.full((NHA, nt * 64), -float("inf"), dtype=torch.float64, device=dev)
+            tm = torch.full(
+                (NHA, nt * 64), -float("inf"), dtype=torch.float64, device=dev
+            )
             tm[:, :v] = t
             run = tm.view(NHA, nt, 64).max(-1).values.cummax(-1).values  # [96, nt]
             mk = run.repeat_interleave(64, -1)[:, :v]
@@ -102,7 +107,11 @@ def merged(out_o, out_lse, bufs, s):
     in fp64 through the CSR maps."""
     o = out_o.double().clone()
     lse = out_lse.double().clone()
-    ip, fm, pm = bufs.indptr.tolist(), bufs.fmap.view(-1, 2).tolist(), bufs.pmap.tolist()
+    ip, fm, pm = (
+        bufs.indptr.tolist(),
+        bufs.fmap.view(-1, 2).tolist(),
+        bufs.pmap.tolist(),
+    )
     lg, pl = bufs.logits.double(), bufs.plse.double()
     for i in range(len(ip) - 1):
         if ip[i] == ip[-1]:
@@ -127,15 +136,39 @@ def timeline(q8, b, bufs, probe="tl"):
     go()
     torch.cuda.synchronize()
     t = tl.view(256, 8).double().cpu()
-    names = ["plan", "setup", "steps", "epilogue", "total", "real100MHz", "items", "nsteps"]
+    names = [
+        "plan",
+        "setup",
+        "steps",
+        "epilogue",
+        "total",
+        "real100MHz",
+        "items",
+        "nsteps",
+    ]
     if "ph" in probe.split(","):  # design b's block phases
-        names = ["qk+soft1", "barrierA", "soft2+kv", "barrierB", "pv", "-", "items", "nsteps"]
+        names = [
+            "qk+soft1",
+            "barrierA",
+            "soft2+kv",
+            "barrierB",
+            "pv",
+            "-",
+            "items",
+            "nsteps",
+        ]
     tot = t[:, 1] + t[:, 2] + t[:, 3]
     i = int(tot.argmax())
     if "ph" not in probe.split(","):
         mhz = (t[:, 4] / t[:, 5].clamp_min(1)).mean().item() * 100
         print(f"  shader clock {mhz:.0f} MHz (s_memtime / s_memrealtime)")
-    print(f"  timeline {probe} (ticks): " + ", ".join(f"{n} mean {t[:, k].mean():.0f} busiest-CTA {t[i, k]:.0f}" for k, n in enumerate(names)))
+    print(
+        f"  timeline {probe} (ticks): "
+        + ", ".join(
+            f"{n} mean {t[:, k].mean():.0f} busiest-CTA {t[i, k]:.0f}"
+            for k, n in enumerate(names)
+        )
+    )
 
 
 DESIGN = "a"
@@ -157,7 +190,9 @@ def run_ours(q8, b, bufs, probe="", tl=None):
     o = torch.zeros(s, NHA, KV, dtype=BF, device=q8.device)
     lse = torch.zeros(s, NHA, dtype=torch.float32, device=q8.device)
 
-    md.mla_decode_plan_launch(kv_ptr=b.kv_ptr, g_ptr=b.g_kv_ptr, nreq=len(b.reqs), bufs=bufs)
+    md.mla_decode_plan_launch(
+        kv_ptr=b.kv_ptr, g_ptr=b.g_kv_ptr, nreq=len(b.reqs), bufs=bufs
+    )
 
     def go():
         md.mla_decode_launch(
@@ -179,7 +214,12 @@ def aiter_decode(q8, b):
     dev = q8.device
     nreq = len(b.reqs)
     be = types.SimpleNamespace()
-    be.page_size, be.kv_cache_dtype, be.dcp_world_size, be.num_head = 1, F8, DCP, NHA // DCP
+    be.page_size, be.kv_cache_dtype, be.dcp_world_size, be.num_head = (
+        1,
+        F8,
+        DCP,
+        NHA // DCP,
+    )
     be.attn_dp_enabled, be.use_mla_auto_kv_splits = False, False
     be.max_split_per_batch = be.fix_max_split_per_batch = 32
     be.cprr_kernel_heads = ab._asm_cprr_kernel_heads(NHA, G)
@@ -241,7 +281,9 @@ def case(ps, args, dev, bufs):
             return 0.0, out
         if args.check:
             # design b merges its splits itself: every row in o / lse
-            mo, ml = (o.double(), lse.double()) if DESIGN == "b" else merged(o, lse, bufs, s)
+            mo, ml = (
+                (o.double(), lse.double()) if DESIGN == "b" else merged(o, lse, bufs, s)
+            )
             o64, l64, ob3 = refs(q8, b)
             has = l64 > -1e29
             e_ours, e_b3 = rel(mo[has], o64[has]), rel(ob3[has], o64[has])
@@ -260,13 +302,20 @@ def case(ps, args, dev, bufs):
                 for pr in args.probes:
                     timeline(q8, b, bufs, "tl," + pr)
             t_ours = ct.graph_us(go)
-            t_plan = ct.graph_us(lambda: md.mla_decode_plan_launch(kv_ptr=b.kv_ptr, g_ptr=b.g_kv_ptr, nreq=len(b.reqs), bufs=bufs))
+            t_plan = ct.graph_us(
+                lambda: md.mla_decode_plan_launch(
+                    kv_ptr=b.kv_ptr, g_ptr=b.g_kv_ptr, nreq=len(b.reqs), bufs=bufs
+                )
+            )
             print(f"  plan kernel {t_plan:.1f} us (once a step)", flush=True)
             ago, info = aiter_decode(q8, b)
             t_aiter = ct.graph_us(ago)
             out["time"] = (t_ours, t_aiter)
-            print(f"  time rank {r}: ours {t_ours:.1f} us, aiter decode {t_aiter:.1f} us "
-                  f"(aiter partial rows {info.get('partial_rows')}, ours {int(bufs.indptr[-1]) * G})", flush=True)
+            print(
+                f"  time rank {r}: ours {t_ours:.1f} us, aiter decode {t_aiter:.1f} us "
+                f"(aiter partial rows {info.get('partial_rows')}, ours {int(bufs.indptr[-1]) * G})",
+                flush=True,
+            )
     return worst, out
 
 
@@ -277,14 +326,33 @@ def main():
     ap.add_argument("--ctx", type=int, default=100000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--ranks", type=int, nargs="+", default=[0, 5])
-    ap.add_argument("--qstd", type=float, default=0.5, help="q's std (4: a peaky softmax)")
+    ap.add_argument(
+        "--qstd", type=float, default=0.5, help="q's std (4: a peaky softmax)"
+    )
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--timeline", action="store_true")
-    ap.add_argument("--probes", nargs="*", default=[], help="timing probes (mla_decode.MlaDecodeBuild.probe)")
+    ap.add_argument(
+        "--probes",
+        nargs="*",
+        default=[],
+        help="timing probes (mla_decode.MlaDecodeBuild.probe)",
+    )
     ap.add_argument("--time", action="store_true")
-    ap.add_argument("--compile", action="store_true", help="compile-only build (no GPU)")
-    ap.add_argument("--launches", type=int, default=0, help="only launch the decode this many times (profilers)")
-    ap.add_argument("--design", default="a", choices=["a", "b"], help="a: mla_decode, b: mla_decode_b")
+    ap.add_argument(
+        "--compile", action="store_true", help="compile-only build (no GPU)"
+    )
+    ap.add_argument(
+        "--launches",
+        type=int,
+        default=0,
+        help="only launch the decode this many times (profilers)",
+    )
+    ap.add_argument(
+        "--design",
+        default="a",
+        choices=["a", "b"],
+        help="a: mla_decode, b: mla_decode_b",
+    )
     args = ap.parse_args()
     global DESIGN
     DESIGN = args.design
@@ -304,11 +372,16 @@ def main():
     worst = 0.0
     for n in args.reqs:
         ps = contexts(n, args.mode, args.ctx, args.seed)
-        print(f"case {args.mode} {n} requests (keys a rank ~{sum(math.ceil(p / 8) for p in ps)}), q std {args.qstd}", flush=True)
+        print(
+            f"case {args.mode} {n} requests (keys a rank ~{sum(math.ceil(p / 8) for p in ps)}), q std {args.qstd}",
+            flush=True,
+        )
         w, _ = case(ps, args, dev, bufs)
         worst = max(worst, w)
     if args.check:
-        print(f"numerics: worst ours / B300-numerics rel-L2 {worst:.3f} {'OK' if worst <= 1.0 else 'ABOVE'}")
+        print(
+            f"numerics: worst ours / B300-numerics rel-L2 {worst:.3f} {'OK' if worst <= 1.0 else 'ABOVE'}"
+        )
 
 
 if __name__ == "__main__":

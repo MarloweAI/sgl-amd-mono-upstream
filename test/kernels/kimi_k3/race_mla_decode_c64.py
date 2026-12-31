@@ -43,7 +43,11 @@ def build_race(md, key):
         for r in range(nreq):
             if tid < WORDS:
                 row = md._ld(kv_idx, md._ld(kv_ptr, r + 1) - 1)
-                w = fx.Int32(bo.buffer_load(rsrc(fresh), r * WORDS + tid, vec_width=1, dtype=T.i32))
+                w = fx.Int32(
+                    bo.buffer_load(
+                        rsrc(fresh), r * WORDS + tid, vec_width=1, dtype=T.i32
+                    )
+                )
                 bo.buffer_store(w, rsrc(kv), row * WORDS + tid, cache_modifier=CM_DEV)
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
@@ -53,10 +57,18 @@ def build_race(md, key):
     @flyc.jit
     def poll_flag(flag, rq, tid):
         if tid % 64 == 0:
-            v = fx.Int32(bo.buffer_load(rsrc(flag), rq, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+            v = fx.Int32(
+                bo.buffer_load(
+                    rsrc(flag), rq, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+                )
+            )
             while v == 0:
                 rocdl.s_sleep(1)
-                v = fx.Int32(bo.buffer_load(rsrc(flag), rq, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV))
+                v = fx.Int32(
+                    bo.buffer_load(
+                        rsrc(flag), rq, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+                    )
+                )
 
     @flyc.kernel(name="k3_mla_decode_c64_race", known_block_size=[md.THREADS, 1, 1])
     def race(
@@ -90,15 +102,24 @@ def build_race(md, key):
              wcta).launch(grid=(md.BLOCKS,), block=(md.THREADS,), stream=stream)  # fmt: skip
 
     md._agpr_hint_lowering()
-    return flyc.compile[{"agpr_alloc": 0, "llvm_options": {"slp-threshold": 100000}}](launch)
+    return flyc.compile[{"agpr_alloc": 0, "llvm_options": {"slp-threshold": 100000}}](
+        launch
+    )
 
 
 def case(name, ps, r, args, dev, bufs, wuv, md, race):
     reqs = [ct.Req(p, args.seed * 1000 + 7 * i, dev) for i, p in enumerate(ps)]
-    assert all((r - p) % DCP < G for p in ps), f"rank {r} owns no new row of some request in {ps}"
+    assert all((r - p) % DCP < G for p in ps), (
+        f"rank {r} owns no new row of some request in {ps}"
+    )
     s = G * len(ps)
     g = torch.Generator(device=dev).manual_seed(args.seed + 5)
-    q8 = (torch.randn(s, NHA, DQK, generator=g, device=dev) * args.qstd).clamp(-448, 448).to(F8).contiguous()
+    q8 = (
+        (torch.randn(s, NHA, DQK, generator=g, device=dev) * args.qstd)
+        .clamp(-448, 448)
+        .to(F8)
+        .contiguous()
+    )
     b = ct.RankBatch(reqs, r, dev)
     key = md.MlaDecodeBuild(scale=cd.SCALE)
     o = torch.zeros(s, NHA, KV, dtype=BF, device=dev)
@@ -106,7 +127,9 @@ def case(name, ps, r, args, dev, bufs, wuv, md, race):
     wout = torch.zeros(s * NHA * 2 * WO, dtype=torch.float32, device=dev)
 
     def plan():
-        md.mla_decode_plan_launch(kv_ptr=b.kv_ptr, g_ptr=b.g_kv_ptr, nreq=len(ps), bufs=bufs)
+        md.mla_decode_plan_launch(
+            kv_ptr=b.kv_ptr, g_ptr=b.g_kv_ptr, nreq=len(ps), bufs=bufs
+        )
 
     plan()
     md.mla_decode_launch(key, q8=q8, kv=b.pool, kv_idx=b.kv_idx, kv_ptr=b.kv_ptr, g_ptr=b.g_kv_ptr, rank=b.r, o=o,
@@ -144,13 +167,25 @@ def case(name, ps, r, args, dev, bufs, wuv, md, race):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cases", default="", help="a JSON of {name: {lens: [...]}}")
-    ap.add_argument("--uniform", type=int, nargs="*", default=[1, 2, 3, 4, 5], help="requests at --ctx each")
+    ap.add_argument(
+        "--uniform",
+        type=int,
+        nargs="*",
+        default=[1, 2, 3, 4, 5],
+        help="requests at --ctx each",
+    )
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--ranks", type=int, nargs="+", default=[0])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--qstd", type=float, default=0.5)
     ap.add_argument("--trials", type=int, default=20)
-    ap.add_argument("--delays", type=int, nargs="+", default=[0, 2000], help="the writer's delay (100 MHz ticks)")
+    ap.add_argument(
+        "--delays",
+        type=int,
+        nargs="+",
+        default=[0, 2000],
+        help="the writer's delay (100 MHz ticks)",
+    )
     args = ap.parse_args()
     from sgl_amd_mono.kimi_k3.gfx950.attention import mla_decode_c64 as md
 

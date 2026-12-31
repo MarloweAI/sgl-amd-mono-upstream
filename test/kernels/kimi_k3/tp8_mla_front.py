@@ -29,10 +29,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from check_mla_front import (  # noqa: E402
     BF,
     DCP,
-    G,
     NHL,
     NVB,
     VD,
+    G,
     Rank,
     layer_weights,
     make_keys,
@@ -55,7 +55,17 @@ def _hop_kernel():
     def wait_word(base, i, want):
         def load_all():
             return fx.Vector.from_elements(
-                [fx.Int32(bo.buffer_load(rsrc(base), fx.Int32(i), vec_width=1, dtype=T.i32, cache_modifier=CM_SYS))],
+                [
+                    fx.Int32(
+                        bo.buffer_load(
+                            rsrc(base),
+                            fx.Int32(i),
+                            vec_width=1,
+                            dtype=T.i32,
+                            cache_modifier=CM_SYS,
+                        )
+                    )
+                ],
                 fx.Int32,
             )
 
@@ -71,15 +81,25 @@ def _hop_kernel():
             put_word(dst, 0, v)
             wait_word(own, 1, v)
             t1 = clock()
-            bo.buffer_store(fx.Vector.from_elements([t0, t1], fx.Int64).bitcast(fx.Int32), rsrc(out), i * 4)
+            bo.buffer_store(
+                fx.Vector.from_elements([t0, t1], fx.Int64).bitcast(fx.Int32),
+                rsrc(out),
+                i * 4,
+            )
         else:
             wait_word(own, 0, v)
             t = clock()
             put_word(dst, 1, v)
-            bo.buffer_store(fx.Vector.from_elements([t, t], fx.Int64).bitcast(fx.Int32), rsrc(out), i * 4)
+            bo.buffer_store(
+                fx.Vector.from_elements([t, t], fx.Int64).bitcast(fx.Int32),
+                rsrc(out),
+                i * 4,
+            )
 
     @flyc.kernel(name="k3_hop_pingpong", known_block_size=[64, 1, 1])
-    def hop(peers: Int64, rank: Int32, partner: Int32, iters: Int32, base: Int32, out: Int64):
+    def hop(
+        peers: Int64, rank: Int32, partner: Int32, iters: Int32, base: Int32, out: Int64
+    ):
         own = load_ptr64(peers, rank)
         first = rank == 0
         dst = load_ptr64(peers, first.select(partner, fx.Int32(0)))
@@ -88,9 +108,18 @@ def _hop_kernel():
                 ping(own, dst, out, i, base + i + 1, first)
 
     @flyc.jit
-    def launch(peers: Int64, rank: Int32, partner: Int32, iters: Int32, base: Int32, out: Int64,
-               stream: fx.Stream = fx.Stream(None)):  # noqa: B008
-        hop(peers, rank, partner, iters, base, out).launch(grid=(1,), block=(64,), stream=stream)
+    def launch(
+        peers: Int64,
+        rank: Int32,
+        partner: Int32,
+        iters: Int32,
+        base: Int32,
+        out: Int64,
+        stream: fx.Stream = fx.Stream(None),
+    ):  # noqa: B008
+        hop(peers, rank, partner, iters, base, out).launch(
+            grid=(1,), block=(64,), stream=stream
+        )
 
     return launch
 
@@ -108,8 +137,15 @@ def run_hop(rank, device, group):
     for partner in range(1, DCP):
         dist.barrier(group)
         if rank in (0, partner):
-            launch(buf.addresses.data_ptr(), rank, partner, HOP_ITERS, base, out.data_ptr(),
-                   stream=torch.cuda.current_stream())
+            launch(
+                buf.addresses.data_ptr(),
+                rank,
+                partner,
+                HOP_ITERS,
+                base,
+                out.data_ptr(),
+                stream=torch.cuda.current_stream(),
+            )
         torch.cuda.synchronize()
         base += HOP_ITERS
         mine = out.clone().cpu()
@@ -125,7 +161,9 @@ def run_hop(rank, device, group):
                 "one_way_us_p10": rtt.quantile(0.1).item() / 2,
                 "one_way_us_p90": rtt.quantile(0.9).item() / 2,
                 "clock_offset_ticks": off.median().item(),
-                "clock_offset_spread_ticks": (off.quantile(0.9) - off.quantile(0.1)).item(),
+                "clock_offset_spread_ticks": (
+                    off.quantile(0.9) - off.quantile(0.1)
+                ).item(),
             }
     buf.close()
     return res
@@ -151,7 +189,10 @@ def graph_time(fn, group, sets, reps, warmup):
     out = []
     for _ in range(sets):
         dist.barrier(group)
-        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        a, b = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
         a.record()
         g.replay()
         b.record()
@@ -173,7 +214,9 @@ def set_deadline(epoch, seconds=20.0):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ctx", type=int, nargs="+", default=[10000])
-    ap.add_argument("--m2", action="store_true", help="the tree's front ends at the send records")
+    ap.add_argument(
+        "--m2", action="store_true", help="the tree's front ends at the send records"
+    )
     ap.add_argument("--hop", action="store_true")
     ap.add_argument("--sets", type=int, default=9)
     ap.add_argument("--reps", type=int, default=20)
@@ -236,9 +279,17 @@ def main():
             def step():
                 epoch[0].add_(1)
                 mf.mla_front_launch(key, gate=gate, send=send, **common)
-                dist.all_to_all_single(recv.view(-1).view(torch.uint8), send.view(-1).view(torch.uint8))
-                comb, _ = dcp_lse_combine_triton(recv[..., :VD], recv.view(torch.float32)[..., VD // 2], is_lse_base_on_e=True)
-                core.copy_(mla_output_gate.kimi_k3_mla_output_gate(comb.flatten(1, 2), gate))
+                dist.all_to_all_single(
+                    recv.view(-1).view(torch.uint8), send.view(-1).view(torch.uint8)
+                )
+                comb, _ = dcp_lse_combine_triton(
+                    recv[..., :VD],
+                    recv.view(torch.float32)[..., VD // 2],
+                    is_lse_base_on_e=True,
+                )
+                core.copy_(
+                    mla_output_gate.kimi_k3_mla_output_gate(comb.flatten(1, 2), gate)
+                )
 
             def front_only():
                 epoch[0].add_(1)
@@ -247,20 +298,33 @@ def main():
 
             def step():
                 epoch[0].add_(1)
-                mf.mla_front_launch(key, core=core, peers=peers.addresses, a2a_par=0, **common)
+                mf.mla_front_launch(
+                    key, core=core, peers=peers.addresses, a2a_par=0, **common
+                )
 
             front_only = None
         t = graph_time(step, cpu, args.sets, args.reps, args.warmup)
-        t_front = graph_time(front_only, cpu, args.sets, args.reps, args.warmup) if front_only else None
+        t_front = (
+            graph_time(front_only, cpu, args.sets, args.reps, args.warmup)
+            if front_only
+            else None
+        )
         cell = {"us": t, "front_only_us": t_front}
         if not args.m2:
-            tkey = mf.MlaFrontBuild(**{**{f: getattr(key, f) for f in key.__dataclass_fields__}, "timeline": True})
+            tkey = mf.MlaFrontBuild(
+                **{
+                    **{f: getattr(key, f) for f in key.__dataclass_fields__},
+                    "timeline": True,
+                }
+            )
             tls = []
             for _ in range(5):
                 tl = torch.zeros(256, mf.TL_POINTS, dtype=torch.int64, device=device)
                 dist.barrier(cpu)
                 epoch[0].add_(1)
-                mf.mla_front_launch(tkey, core=core, peers=peers.addresses, a2a_par=0, tl=tl, **common)
+                mf.mla_front_launch(
+                    tkey, core=core, peers=peers.addresses, a2a_par=0, tl=tl, **common
+                )
                 torch.cuda.synchronize()
                 tls.append(tl.cpu())
             cell["tl"] = [x.tolist() for x in tls]
@@ -268,8 +332,15 @@ def main():
         dist.all_gather_object(allc, cell, group=cpu)
         if rank == 0:
             result["cells"][p] = allc
-            print(f"CELL P={p}: us per rank {[round(c['us'], 2) for c in allc]}"
-                  + (f"; front only {[round(c['front_only_us'], 2) for c in allc]}" if args.m2 else ""), flush=True)
+            print(
+                f"CELL P={p}: us per rank {[round(c['us'], 2) for c in allc]}"
+                + (
+                    f"; front only {[round(c['front_only_us'], 2) for c in allc]}"
+                    if args.m2
+                    else ""
+                ),
+                flush=True,
+            )
     if rank == 0:
         with open(args.out, "w") as fh:
             json.dump(result, fh)

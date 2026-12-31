@@ -149,7 +149,7 @@ class FlashKdaState(msgspec.Struct, frozen=True):
     inter_conv: Optional[torch.Tensor] = None
     # fold-in-verify (``FlashBuild.fold``): the layer's fold table, in place of
     # the verify scratch
-    fold: Optional["FlashKdaFold"] = None
+    fold: Optional[FlashKdaFold] = None
 
 
 class FlashKdaFold(msgspec.Struct, frozen=True):
@@ -165,7 +165,7 @@ class FlashKdaFold(msgspec.Struct, frozen=True):
     buffers: tuple = ()
 
     @staticmethod
-    def make(ring_x, ring_a, ring_b, ring_half, fold_len, ring_rows) -> "FlashKdaFold":
+    def make(ring_x, ring_a, ring_b, ring_half, fold_len, ring_rows) -> FlashKdaFold:
         R = ring_x.shape[0]
         for name, t, dt, shape in (
             ("ring_x", ring_x, torch.bfloat16, (R, 4, ring_x.shape[2])),

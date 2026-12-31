@@ -70,7 +70,10 @@ def graph_time(fn, group, sets, reps, warmup):
     out = []
     for _ in range(sets):
         dist.barrier(group)
-        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        a, b = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
         a.record()
         g.replay()
         b.record()
@@ -82,7 +85,11 @@ def graph_time(fn, group, sets, reps, warmup):
 
 def phase(rank, what):
     """A progress line, and every thread's stack on this rank if the phase is still running in 5 minutes."""
-    print(f"PHASE {time.strftime('%H:%M:%S')} rank {rank} {what}", file=sys.stderr, flush=True)
+    print(
+        f"PHASE {time.strftime('%H:%M:%S')} rank {rank} {what}",
+        file=sys.stderr,
+        flush=True,
+    )
     faulthandler.dump_traceback_later(300, exit=True)
 
 
@@ -94,7 +101,10 @@ def main():
     ap.add_argument("--warmup", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--tl-dir", help="each rank's stamped launch, every CTA's points (us from its first): <cell>-r<rank>.pt")
+    ap.add_argument(
+        "--tl-dir",
+        help="each rank's stamped launch, every CTA's points (us from its first): <cell>-r<rank>.pt",
+    )
     args = ap.parse_args()
     args.copy, args.layer = None, 3
     rank = int(os.environ["RANK"])
@@ -102,8 +112,6 @@ def main():
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
     cpu = dist.new_group(backend="gloo")
-    from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
-    from sglang.kernels.ops.elementwise import mla_output_gate
 
     from sgl_amd_mono.common.peer import PeerBuffer
     from sgl_amd_mono.kimi_k3.gfx950.attention import mla_front as mf
@@ -127,12 +135,23 @@ def main():
     result = {"gathered": gathered, "cells": {}}
     for name in args.cells:
         ctxs = CELLS[name]
-        b = Batch([(p, bank[997 * i : 997 * i + p], args.seed + 13 * i) for i, p in enumerate(ctxs)], rank, device)
+        b = Batch(
+            [
+                (p, bank[997 * i : 997 * i + p], args.seed + 13 * i)
+                for i, p in enumerate(ctxs)
+            ],
+            rank,
+            device,
+        )
         st = batch_stream(range(len(ctxs)), args.seed, device)
         s = b.s
         key = front_key(w, s, records=False)
         # consecutive fronts (MLA layers) take alternate QG copies, where the tree has them
-        keys = [dataclasses.replace(key, qg_par=q) for q in (0, 1)] if hasattr(key, "qg_par") else [key]
+        keys = (
+            [dataclasses.replace(key, qg_par=q) for q in (0, 1)]
+            if hasattr(key, "qg_par")
+            else [key]
+        )
         scratch = scratch_for(key, device)
         core = torch.zeros(s, NHL * VD, dtype=BF, device=device)
         common = dict(
@@ -173,33 +192,55 @@ def main():
             torch.cuda._sleep(4_000_000)
             dist.all_reduce(align)
             epoch[0].add_(1)
-            mf.mla_front_launch(tkey, tl=tl, **{**common, "scratch": scratch_for(tkey, device)})
+            mf.mla_front_launch(
+                tkey, tl=tl, **{**common, "scratch": scratch_for(tkey, device)}
+            )
             torch.cuda.synchronize()
         t0 = tl[:, 0][tl[:, 0] > 0].min()
 
         if args.tl_dir:
             os.makedirs(args.tl_dir, exist_ok=True)
-            us = torch.where(tl > 0, (tl - t0).double() / 100.0, torch.full_like(tl, float("nan"), dtype=torch.double))
+            us = torch.where(
+                tl > 0,
+                (tl - t0).double() / 100.0,
+                torch.full_like(tl, float("nan"), dtype=torch.double),
+            )
             torch.save(us.cpu(), os.path.join(args.tl_dir, f"{name}-r{rank}.pt"))
 
         def lat(k, tl=tl, t0=t0):  # a point no CTA stamped: nan
             v = tl[:, k][tl[:, k] > 0]
-            return ((v.max() - t0).double() / 100.0).item() if v.numel() else float("nan")
+            return (
+                ((v.max() - t0).double() / 100.0).item() if v.numel() else float("nan")
+            )
 
-        cell = {"us": t, "front_us": t_front, "x_seen_us": lat(TL_X), "q_seen_us": lat(TL_Q),
-                "stamps_us": [lat(k) for k in range(len(STAMP_NAMES))]}
+        cell = {
+            "us": t,
+            "front_us": t_front,
+            "x_seen_us": lat(TL_X),
+            "q_seen_us": lat(TL_Q),
+            "stamps_us": [lat(k) for k in range(len(STAMP_NAMES))],
+        }
         allc = [None] * DCP
         phase(rank, f"{name} gather")
         dist.all_gather_object(allc, cell, group=cpu)
         if rank == 0:
             result["cells"][name] = allc
             slow = max(c["us"] for c in allc)
-            print(f"CELL {name}: step slowest {slow:.1f} us (ranks {[round(c['us'], 1) for c in allc]}); "
-                  f"front slowest {max(c['front_us'] for c in allc):.1f}; q chain (x seen -> q seen, latest CTA) "
-                  f"{[round(c['q_seen_us'] - c['x_seen_us'], 1) for c in allc]}", flush=True)
-            mid = [sorted(c["stamps_us"][k] for c in allc)[DCP // 2] for k in range(len(STAMP_NAMES))]
-            print(f"  STAMPS {name} (latest CTA from the first, the ranks' median, us): "
-                  + ", ".join(f"{n} {v:.1f}" for n, v in zip(STAMP_NAMES, mid)), flush=True)
+            print(
+                f"CELL {name}: step slowest {slow:.1f} us (ranks {[round(c['us'], 1) for c in allc]}); "
+                f"front slowest {max(c['front_us'] for c in allc):.1f}; q chain (x seen -> q seen, latest CTA) "
+                f"{[round(c['q_seen_us'] - c['x_seen_us'], 1) for c in allc]}",
+                flush=True,
+            )
+            mid = [
+                sorted(c["stamps_us"][k] for c in allc)[DCP // 2]
+                for k in range(len(STAMP_NAMES))
+            ]
+            print(
+                f"  STAMPS {name} (latest CTA from the first, the ranks' median, us): "
+                + ", ".join(f"{n} {v:.1f}" for n, v in zip(STAMP_NAMES, mid)),
+                flush=True,
+            )
         del b, scratch
     faulthandler.cancel_dump_traceback_later()
     if rank == 0:

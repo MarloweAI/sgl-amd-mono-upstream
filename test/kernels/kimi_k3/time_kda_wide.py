@@ -46,7 +46,10 @@ def time_graph(g, warmup, reps):
     torch.cuda.synchronize()
     ts = []
     for _ in range(reps):
-        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        a, b = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
         a.record()
         g.replay()
         b.record()
@@ -64,7 +67,10 @@ def width(R, base_w, args, device):
         x = (torch.randn(S, kc.H, generator=gen, device=device)).to(kc.BF)
         sets.append((w, x, kc.Pools(R, gen, device), kc.Pools(R, gen, device)))
     stocks = [kc.Stock(w) for w, *_ in sets]
-    wides = [kc.Wide(w, S, device, depth=args.depth, layer=1 + i) for i, (w, *_) in enumerate(sets)]
+    wides = [
+        kc.Wide(w, S, device, depth=args.depth, layer=1 + i)
+        for i, (w, *_) in enumerate(sets)
+    ]
     epoch = torch.ones(1, dtype=torch.int32, device=device)
     cores = [torch.empty(S, kc.PROJ, dtype=kc.BF, device=device) for _ in sets]
 
@@ -84,7 +90,12 @@ def width(R, base_w, args, device):
         for st, (w, x, ps, _) in zip(stocks, sets):
             st.proj(x)
 
-    gs, gw, ge, gg = graph(run_stock), graph(run_wide), graph(run_epoch), graph(run_gemm)
+    gs, gw, ge, gg = (
+        graph(run_stock),
+        graph(run_wide),
+        graph(run_epoch),
+        graph(run_gemm),
+    )
     graphs = {"stock": gs, "wide": gw}
     if args.front:
         # the front build: the seam and input_layernorm in front, from a bank of
@@ -95,7 +106,14 @@ def width(R, base_w, args, device):
         for i, (w, x, _, pw) in enumerate(sets):
             sw = ckl.seam_weights(args.copy, args.layer, device, gen)
             prefix, blocks = ckl.inputs(S, args.front, gen, device)
-            fsets.append((ckl.Front(w, sw, S, args.front, -1, device, layer=1 + i), prefix, blocks, pw))
+            fsets.append(
+                (
+                    ckl.Front(w, sw, S, args.front, -1, device, layer=1 + i),
+                    prefix,
+                    blocks,
+                    pw,
+                )
+            )
 
         def run_front():
             epoch.add_(1)
@@ -107,16 +125,28 @@ def width(R, base_w, args, device):
     for k in range(args.arms):
         order = list(graphs) if k % 2 == 0 else list(graphs)[::-1]
         for side in order:
-            arms[side].append(time_graph(graphs[side], args.warmup, args.reps) / args.sets)
+            arms[side].append(
+                time_graph(graphs[side], args.warmup, args.reps) / args.sets
+            )
     t_epoch = time_graph(ge, args.warmup, args.reps)
     t_gemm = time_graph(gg, args.warmup, args.reps) / args.sets
     floor = kc.floor_bytes(R) / (args.bw * 1e6)
-    out = {"R": R, "rows": S, "sets": args.sets, "warmup": args.warmup, "reps": args.reps,
-           "floor_us": round(floor, 2), "epoch_graph_us": round(t_epoch, 2),
-           "stock_inproj_us": round(t_gemm, 2)}
+    out = {
+        "R": R,
+        "rows": S,
+        "sets": args.sets,
+        "warmup": args.warmup,
+        "reps": args.reps,
+        "floor_us": round(floor, 2),
+        "epoch_graph_us": round(t_epoch, 2),
+        "stock_inproj_us": round(t_gemm, 2),
+    }
     for side, v in arms.items():
-        out[side] = {"us": round(statistics.median(v), 2), "arms": [round(a, 2) for a in v],
-                     "aa_spread": round(max(v) - min(v), 2)}
+        out[side] = {
+            "us": round(statistics.median(v), 2),
+            "arms": [round(a, 2) for a in v],
+            "aa_spread": round(max(v) - min(v), 2),
+        }
     out["speedup"] = round(out["stock"]["us"] / out["wide"]["us"], 3)
     del gs, gw, ge, gg, graphs
     return out
@@ -132,7 +162,9 @@ def main():
     ap.add_argument("--reps", type=int, default=40)
     ap.add_argument("--arms", type=int, default=4)
     ap.add_argument("--depth", type=int, default=0)
-    ap.add_argument("--front", type=int, default=0, help="also the front build at this bank depth")
+    ap.add_argument(
+        "--front", type=int, default=0, help="also the front build at this bank depth"
+    )
     ap.add_argument("--bw", type=float, default=7.4, help="TB/s of the paper floor")
     ap.add_argument("--out", default="")
     args = ap.parse_args()

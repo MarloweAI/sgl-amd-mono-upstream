@@ -12,7 +12,6 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-
 from sglang.kernels.ops.kvcache.cache_move import _saturate_to_fp8_range
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -34,7 +33,13 @@ def _tree32(x):
 
 
 @triton.jit
-def _fp8(val, scale, SCALE_IS_TENSOR: tl.constexpr, FP8_MAX: tl.constexpr, OUT_DTYPE: tl.constexpr):
+def _fp8(
+    val,
+    scale,
+    SCALE_IS_TENSOR: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+):
     """An FP32 value of a bf16 row to the pool's FP8, as set_kv_buffer_prefix_valid_tiled_fp8 converts."""
     if SCALE_IS_TENSOR:
         val = tl.div_rn(val, scale.to(tl.bfloat16).to(tl.float32))
@@ -117,19 +122,39 @@ class DraftKvStore:
     scales as the FP8 store takes them (a float; ``scale_is_tensor``: the layer's scale is a device
     tensor, so the store divides by its bf16 value)."""
 
-    def __init__(self, k_bufs, v_bufs, k_norm_weight, eps, cos_sin_cache, k_scale, v_scale, scale_is_tensor):
+    def __init__(
+        self,
+        k_bufs,
+        v_bufs,
+        k_norm_weight,
+        eps,
+        cos_sin_cache,
+        k_scale,
+        v_scale,
+        scale_is_tensor,
+    ):
         dev = k_norm_weight.device
         self.layers = len(k_bufs)
         self.heads, self.dim = k_bufs[0].shape[1], k_bufs[0].shape[2]
-        assert self.dim == HEAD_DIM and all(b.dtype == torch.float8_e4m3fn for b in (*k_bufs, *v_bufs))
-        assert all(b.stride(1) == self.dim and b.stride(2) == 1 for b in (*k_bufs, *v_bufs))
+        assert self.dim == HEAD_DIM and all(
+            b.dtype == torch.float8_e4m3fn for b in (*k_bufs, *v_bufs)
+        )
+        assert all(
+            b.stride(1) == self.dim and b.stride(2) == 1 for b in (*k_bufs, *v_bufs)
+        )
         self.k_row_stride = k_bufs[0].stride(0)
         self.v_row_stride = v_bufs[0].stride(0)
         assert all(b.stride(0) == self.k_row_stride for b in k_bufs)
         assert all(b.stride(0) == self.v_row_stride for b in v_bufs)
-        self.k_ptrs = torch.tensor([b.data_ptr() for b in k_bufs], dtype=torch.int64, device=dev)
-        self.v_ptrs = torch.tensor([b.data_ptr() for b in v_bufs], dtype=torch.int64, device=dev)
-        self.knw = k_norm_weight.to(torch.float32).reshape(self.layers, self.dim).contiguous()
+        self.k_ptrs = torch.tensor(
+            [b.data_ptr() for b in k_bufs], dtype=torch.int64, device=dev
+        )
+        self.v_ptrs = torch.tensor(
+            [b.data_ptr() for b in v_bufs], dtype=torch.int64, device=dev
+        )
+        self.knw = (
+            k_norm_weight.to(torch.float32).reshape(self.layers, self.dim).contiguous()
+        )
         self.eps = float(eps)
         assert cos_sin_cache.shape[1] == self.dim
         # the rotary kernel reads cos and sin as the bf16 K's dtype
@@ -137,16 +162,48 @@ class DraftKvStore:
         self.k_scale, self.v_scale = float(k_scale), float(v_scale)
         self.scale_is_tensor = bool(scale_is_tensor)
 
-    def store(self, kv: torch.Tensor, positions: torch.Tensor, loc_2d: torch.Tensor, commit_lens: torch.Tensor):
+    def store(
+        self,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ):
         """kv [rows, L * 2 * H * D] bf16 (the stacked projection), positions [rows] int64, loc_2d
         [bs, W] int64 pool rows, commit_lens [bs] int32: rows ``col < commit_lens[req]`` stored."""
         rows = kv.shape[0]
         bs, w = loc_2d.shape
-        assert rows == bs * w and kv.shape[1] == self.layers * 2 * self.heads * self.dim and kv.stride(1) == 1
-        assert positions.dtype == torch.int64 and loc_2d.dtype == torch.int64 and commit_lens.dtype == torch.int32
+        assert (
+            rows == bs * w
+            and kv.shape[1] == self.layers * 2 * self.heads * self.dim
+            and kv.stride(1) == 1
+        )
+        assert (
+            positions.dtype == torch.int64
+            and loc_2d.dtype == torch.int64
+            and commit_lens.dtype == torch.int32
+        )
         _draft_kv_store_kernel[(rows, self.layers)](
-            kv, kv.stride(0), positions, loc_2d, commit_lens, self.knw, self.cos_sin, self.k_ptrs, self.v_ptrs,
-            self.k_scale, self.v_scale, self.k_row_stride, self.v_row_stride,
-            self.eps, W=w, H=self.heads, D=self.dim, L=self.layers, FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
-            SCALE_IS_TENSOR=self.scale_is_tensor, num_warps=1, enable_fp_fusion=False,
+            kv,
+            kv.stride(0),
+            positions,
+            loc_2d,
+            commit_lens,
+            self.knw,
+            self.cos_sin,
+            self.k_ptrs,
+            self.v_ptrs,
+            self.k_scale,
+            self.v_scale,
+            self.k_row_stride,
+            self.v_row_stride,
+            self.eps,
+            W=w,
+            H=self.heads,
+            D=self.dim,
+            L=self.layers,
+            FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
+            SCALE_IS_TENSOR=self.scale_is_tensor,
+            num_warps=1,
+            enable_fp_fusion=False,
         )

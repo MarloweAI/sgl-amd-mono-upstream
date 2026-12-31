@@ -49,8 +49,8 @@ from sgl_amd_mono.kimi_k3 import CORE, FRONT_MAX_ROWS, K2_MAX_ROWS, MAX_BLOCKS, 
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages import moe as k2b
 from sgl_amd_mono.kimi_k3.gfx950.stages import oproj as k2a
-from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, NA
 from sgl_amd_mono.kimi_k3.gfx950.stages import seam as tail_seam
+from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, NA
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     slice_blocks,
     slice_prefix,
@@ -117,9 +117,7 @@ OPT_SDOWN_FIRST = 64  # the shared-down tasks up waits on before the others
 OPT_RLOG_PARTS = 256  # every router part pushes its partial: no part-0 sum hop
 OPT_BATCH = 512  # the route's, down's and up's polls in one batch each
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
-K2_OPT = (
-    OPT_SENTS | OPT_TAG_X | OPT_SDOWN_FIRST | OPT_RLOG_PARTS | OPT_BATCH
-)
+K2_OPT = OPT_SENTS | OPT_TAG_X | OPT_SDOWN_FIRST | OPT_RLOG_PARTS | OPT_BATCH
 NARROW_ROWS = (
     K2_MAX_ROWS  # this launch's widest step: the sentinel and tagged rows' size
 )
@@ -277,25 +275,35 @@ def scratch_regions(
     from sgl_amd_mono.kimi_k3.gfx950 import k1, kda_layer
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda_wide as kw
     from sgl_amd_mono.kimi_k3.gfx950.attention import mla_front as mf
-    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre
-    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_tail
+    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre, mla_tail
 
     widths = range(1, rows + 1)
     sizes = {
         "k2": max(
             k2b.scratch_bytes(k2b.MoeBuild(tokens=MAX_ROWS)),
-            *(scratch_bytes(K2Build(tokens=s, nblocks=MAX_BLOCKS, core_box=True)) for s in widths),
+            *(
+                scratch_bytes(K2Build(tokens=s, nblocks=MAX_BLOCKS, core_box=True))
+                for s in widths
+            ),
         ),
         "xt": rows * HIDDEN // 2 * 8,
         "k1": k1.scratch_bytes(rows),
-        "mla_pre": mla_pre.scratch_bytes(mla_pre.MlaPreBuild(tokens=MAX_ROWS, nblocks=MAX_BLOCKS)),
+        "mla_pre": mla_pre.scratch_bytes(
+            mla_pre.MlaPreBuild(tokens=MAX_ROWS, nblocks=MAX_BLOCKS)
+        ),
         "front": max(
-            mf.scratch_bytes(mf.MlaFrontBuild(tokens=s, nblocks=nb, scale=1.0, x_in=x_in))
-            for s in range(mf.G_ROWS, min(front_rows, mf.G_ROWS * mf.MAX_REQS) + 1, mf.G_ROWS)
+            mf.scratch_bytes(
+                mf.MlaFrontBuild(tokens=s, nblocks=nb, scale=1.0, x_in=x_in)
+            )
+            for s in range(
+                mf.G_ROWS, min(front_rows, mf.G_ROWS * mf.MAX_REQS) + 1, mf.G_ROWS
+            )
             for nb, x_in in ((MAX_BLOCKS, False), (0, True))
         ),
         "attn": max(
-            kda_layer.region_bytes(kw.KdaWideBuild(tokens=s, qlen=kw.WT, front=True, nblocks=MAX_BLOCKS))
+            kda_layer.region_bytes(
+                kw.KdaWideBuild(tokens=s, qlen=kw.WT, front=True, nblocks=MAX_BLOCKS)
+            )
             for s in range(k1.WIDE_FROM_REQS * kw.WT, rows + 1, kw.WT)
         ),
         # K2's tail seam (``TailSeam``): the slices' partials and the stream rows
@@ -447,7 +455,9 @@ def lds_types(key: K2Build) -> K2LdsTypes:
 
         @fx.struct
         class UgLds:  # a unit's rows, or every token's (``k2b.wave_ug``)
-            latq: fx.Array[fx.Int32, max(gemv.ROWS, s if k2b.wave_ug(s) else 0) * k2b.LQ_WORDS, 16]
+            latq: fx.Array[
+                fx.Int32, max(gemv.ROWS, s if k2b.wave_ug(s) else 0) * k2b.LQ_WORDS, 16
+            ]
             av: fx.Array[fx.Float32, THREADS, 16]
 
         @fx.struct
@@ -731,7 +741,9 @@ def k2_body(key: K2Build, k2_lds: K2Lds, scratch_base, args: dict) -> None:
                 # the rank that owns this CTA's latent rows (``k2b.latr_reduce``)
                 owner = fx.min(bid, k2b.DOWN_TASKS - 1) // k2b.LR_GROUPS
                 off = sent_offset() + sent_layout()["latrs"][0]
-                c["latrs_to"] = shift(preg(load_ptr64(peers, owner), off, "latrs"), lpar)
+                c["latrs_to"] = shift(
+                    preg(load_ptr64(peers, owner), off, "latrs"), lpar
+                )
         for region in (
             "part",
             "wgt",
@@ -894,7 +906,9 @@ def k2_body(key: K2Build, k2_lds: K2Lds, scratch_base, args: dict) -> None:
             row = bid - tail_seam.TAIL_ROW0
             if (row >= 0) & (row < s):
                 rld = tail_seam.row_loads(tc, row)
-                tail_seam.tail_row(tc, row, rld, lambda: stamp(on, tls, tid, TL_TAIL_GATE))
+                tail_seam.tail_row(
+                    tc, row, rld, lambda: stamp(on, tls, tid, TL_TAIL_GATE)
+                )
                 stamp(on, tls, tid, TL_TAIL_X)
         if const_expr(key.tail is None):
             stamp(on, tls, tid, 7)
@@ -1133,10 +1147,18 @@ def k2_launch(
     assert not key.opt & OPT_TAG_X or scratch.numel() >= scratch_alloc_bytes(), (
         "OPT_TAG_X without scratch_alloc_bytes of scratch"
     )
-    assert (key.tail is None) == (tail is None), "a tail build takes its table, and only it"
+    assert (key.tail is None) == (tail is None), (
+        "a tail build takes its table, and only it"
+    )
     if tail is not None:
-        assert tail.dtype == torch.int64 and tail.numel() == len(TAIL_ARGS) and tail.is_cuda
-        assert key.reduce and key.fold, "the tail seam slices the stream the fold writes"
+        assert (
+            tail.dtype == torch.int64
+            and tail.numel() == len(TAIL_ARGS)
+            and tail.is_cuda
+        )
+        assert key.reduce and key.fold, (
+            "the tail seam slices the stream the fold writes"
+        )
     vals = (
         core.data_ptr(),
         core.stride(0),

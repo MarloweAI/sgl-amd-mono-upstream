@@ -69,7 +69,9 @@ def install(model, group, deadline_s: float = 20.0) -> None:
     TP GroupCoordinator (its ``cpu_group``, ``rank_in_group`` and ``world_size``)."""
     if "_megakernel" in model.__dict__:
         return
-    model.__dict__["_megakernel"] = _Entries(functools.partial(_factory, model, group, deadline_s))
+    model.__dict__["_megakernel"] = _Entries(
+        functools.partial(_factory, model, group, deadline_s)
+    )
 
 
 def why_not(model, group, step_logits) -> str | None:
@@ -91,20 +93,33 @@ def why_not(model, group, step_logits) -> str | None:
     if head.step_logits_dtype(torch.bfloat16) != torch.bfloat16:
         return "step logits not bf16"
     w = getattr(lm, "weight", None)
-    if w is None or w.dtype != torch.bfloat16 or getattr(lm, "quant_method", None) is not None and type(
-        lm.quant_method
-    ).__name__ != "UnquantizedEmbeddingMethod":
+    if (
+        w is None
+        or w.dtype != torch.bfloat16
+        or getattr(lm, "quant_method", None) is not None
+        and type(lm.quant_method).__name__ != "UnquantizedEmbeddingMethod"
+    ):
         return "lm_head not an unquantized bf16 weight"
     part = int(lm.num_embeddings_per_partition)
-    start, end = int(lm.shard_indices.org_vocab_start_index), int(lm.shard_indices.org_vocab_end_index)
+    start, end = (
+        int(lm.shard_indices.org_vocab_start_index),
+        int(lm.shard_indices.org_vocab_end_index),
+    )
     vocab = int(lm.org_vocab_size)
-    if vocab != head.vocab_size or start != group.rank_in_group * part or part % 8 or vocab % 8:
+    if (
+        vocab != head.vocab_size
+        or start != group.rank_in_group * part
+        or part % 8
+        or vocab % 8
+    ):
         return f"vocab {vocab} / {head.vocab_size} in shards of {part} at {start}"
     if end - start > part or markov.blocks(part) > markov.MAX_BLOCKS:
         return f"shard [{start}, {end}) of {part}"
     vs = head.vocab_shard
     if vs is not None and (vs.start != start or vs.width != end - start):
-        return f"SGLang's markov_w2 shard [{vs.start}, +{vs.width}) is not the lm_head's"
+        return (
+            f"SGLang's markov_w2 shard [{vs.start}, +{vs.width}) is not the lm_head's"
+        )
     if step_logits is None or step_logits.dtype != torch.bfloat16:
         return "no bf16 step logits"
     if step_logits.shape[1] > markov.MAX_STEPS:
@@ -118,7 +133,19 @@ class Sampler:
     """The sharded tail of one draft: ``step(hidden, anchor)`` is SGLang's base logits and Markov
     block of a bs-row draft block. ``exchange`` builds the TP group's ``markov.Exchange``."""
 
-    def __init__(self, model, group, deadline_s, gamma, noise, draft_tokens, step_logits, temps, ops, exchange):
+    def __init__(
+        self,
+        model,
+        group,
+        deadline_s,
+        gamma,
+        noise,
+        draft_tokens,
+        step_logits,
+        temps,
+        ops,
+        exchange,
+    ):
         from sgl_amd_mono.kimi_k3.gfx950 import markov
 
         head, lm = model.markov_head, model.lm_head
@@ -163,7 +190,9 @@ class Sampler:
         out = self.out[: bs * self.gamma]
         logits = self.step_logits[:bs]
         self.walk(base, anchor_tokens.long(), self.temps[:bs], out, logits)
-        if self.whole_rows:  # the walk wrote the slab; a shard-wide buffer it wrote itself
+        if (
+            self.whole_rows
+        ):  # the walk wrote the slab; a shard-wide buffer it wrote itself
             self.gather(logits)
         return out.view(bs, self.gamma), hidden_states
 
@@ -171,7 +200,9 @@ class Sampler:
 def peer_exchange(group, device, gamma, part):
     from sgl_amd_mono.kimi_k3.gfx950 import markov
 
-    return markov.Exchange(group.cpu_group, group.rank_in_group, group.world_size, device, gamma, part)
+    return markov.Exchange(
+        group.cpu_group, group.rank_in_group, group.world_size, device, gamma, part
+    )
 
 
 def _factory(model, group, deadline_s, *, gamma, max_bs, greedy_draft, noise, draft_tokens, step_logits,
@@ -187,7 +218,9 @@ def _factory(model, group, deadline_s, *, gamma, max_bs, greedy_draft, noise, dr
                       markov.ops(), peer_exchange)  # fmt: skip
     top = min(max_bs, markov.MAX_SEQUENCES)
     if group.rank_in_group == 0:
-        _LOGGER.info("DSpark draft: the sharded sampled tail at batch sizes 1 to %d", top)
+        _LOGGER.info(
+            "DSpark draft: the sharded sampled tail at batch sizes 1 to %d", top
+        )
 
     def steps(bs):
         return sampler.step if 1 <= bs <= top else None

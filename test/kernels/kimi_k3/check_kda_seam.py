@@ -38,12 +38,13 @@ class Env:
     def __init__(self, device):
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
-        from sgl_amd_mono.kimi_k3.gfx950 import kda_layer as kl
         from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
 
         self.peers = PeerBuffer(k2.peer_alloc_bytes(), None, 0, 1, device)
         k2.init_peer(self.peers.bytes)
-        self.addresses = torch.tensor([self.peers.local] * k2.TP_, dtype=torch.int64, device=device)
+        self.addresses = torch.tensor(
+            [self.peers.local] * k2.TP_, dtype=torch.int64, device=device
+        )
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
         ticks = guard.deadline_ticks(DEADLINE_S)
         lo = ticks & 0xFFFFFFFF
@@ -68,7 +69,12 @@ class Chain:
         self.prev, self.nxt = prev, nxt
         self.k2w, self.w, self.sw, self.k2w_next = k2w, kw_, sw, k2w_next
         self.base_key = k2.K2Build(
-            tokens=S, nblocks=nb, eps=k2w["eps"], out_eps=k2w["out_eps"], guint=True, opt=k2.K2_OPT
+            tokens=S,
+            nblocks=nb,
+            eps=k2w["eps"],
+            out_eps=k2w["out_eps"],
+            guint=True,
+            opt=k2.K2_OPT,
         )
         tiles = kw.tiles(kw.KdaWideBuild(tokens=S, qlen=kc.L))
         self.tail_key = k2.K2Build(
@@ -90,7 +96,9 @@ class Chain:
             dtype=torch.int64, device=device,
         )  # fmt: skip
 
-    def run_k2(self, key, w, core, kprefix, stream, blocks, out, layer, tail=None, attn=None):
+    def run_k2(
+        self, key, w, core, kprefix, stream, blocks, out, layer, tail=None, attn=None
+    ):
         e = self.env
         self.k2.k2_launch(
             key, core=core, w_o=w["w_o"], prefix=kprefix, blocks=blocks,
@@ -160,7 +168,9 @@ class Chain:
 def inputs(S, nb, gen, device):
     core = (torch.randn(S, kc.PROJ, generator=gen, device=device) * 0.3).to(kc.BF)
     stream = (torch.randn(S, kc.H, generator=gen, device=device) * 0.3).to(kc.BF)
-    blocks = (torch.randn(S, nb + 1, kc.H, generator=gen, device=device) * 0.3).to(kc.BF)
+    blocks = (torch.randn(S, nb + 1, kc.H, generator=gen, device=device) * 0.3).to(
+        kc.BF
+    )
     return core, stream, blocks
 
 
@@ -176,8 +186,15 @@ def run_case(ch, gen):
     res["k2_prefix"] = bool(torch.equal(pt, pb))
     res["next"] = {k: bool(torch.equal(nt[k], nb_[k])) for k in nb_}
     res["x_vs_front"] = kc.cmp(nt["x"], nb_["x"])
-    res["repeatable"] = bool(torch.equal(ot2, ot)) and all(torch.equal(nt2[k], nt[k]) for k in nt)
-    res["ok"] = res["k2_out"] and res["k2_prefix"] and all(res["next"].values()) and res["repeatable"]
+    res["repeatable"] = bool(torch.equal(ot2, ot)) and all(
+        torch.equal(nt2[k], nt[k]) for k in nt
+    )
+    res["ok"] = (
+        res["k2_out"]
+        and res["k2_prefix"]
+        and all(res["next"].values())
+        and res["repeatable"]
+    )
     return res
 
 
@@ -212,12 +229,30 @@ def time_parts(ch, gen, sets=8, reps=20):
     for _ in range(sets):
         core, stream, blocks = inputs(S, ch.nb, gen, dev)
         pools = kc.Pools(S // kc.L, gen, dev)
-        data.append((core, stream, blocks, pools, None, torch.zeros(S, kc.H, dtype=kc.BF, device=dev)))
+        data.append(
+            (
+                core,
+                stream,
+                blocks,
+                pools,
+                None,
+                torch.zeros(S, kc.H, dtype=kc.BF, device=dev),
+            )
+        )
     out = torch.empty(S, kc.H, dtype=kc.BF, device=dev)
 
     def k2(d, tail):
-        ch.run_k2(ch.tail_key if tail else ch.base_key, ch.k2w, d[0], d[5], d[1], d[2], out,
-                  ch.prev, tail=ch.table if tail else None)
+        ch.run_k2(
+            ch.tail_key if tail else ch.base_key,
+            ch.k2w,
+            d[0],
+            d[5],
+            d[1],
+            d[2],
+            out,
+            ch.prev,
+            tail=ch.table if tail else None,
+        )
 
     def k1(d, front):
         akey = ch.akey if front else dataclasses.replace(ch.akey, front=False)
@@ -231,8 +266,17 @@ def time_parts(ch, gen, sets=8, reps=20):
             scratch=kl.attn_scratch(akey, e.scratch), layer=ch.nxt, epoch=e.epoch,
             prefix=d[1] if front else None, blocks=d[2] if front else None, **ch.sw,
         )  # fmt: skip
-        ch.run_k2(ch.next_key, ch.k2w_next, core, d[5], d[1], d[2], out, ch.nxt,
-                  attn=kl.Attn(key=akey, vals=vals))
+        ch.run_k2(
+            ch.next_key,
+            ch.k2w_next,
+            core,
+            d[5],
+            d[1],
+            d[2],
+            out,
+            ch.nxt,
+            attn=kl.Attn(key=akey, vals=vals),
+        )
 
     def graph_us(fn):
         for d in data:
@@ -246,7 +290,10 @@ def time_parts(ch, gen, sets=8, reps=20):
                 fn(d)
         ts = []
         for _ in range(reps):
-            a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            a, b = (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
             a.record()
             g.replay()
             b.record()
@@ -291,17 +338,23 @@ def main():
         for nb in map(int, args.nbs.split(",")):
             ch = Chain(S, nb, k2w, w, sw, k2w_next, env, device, args.prev, args.next)
             if args.time:
-                t = time_parts(ch, torch.Generator(device=device).manual_seed(2000 + nb))
+                t = time_parts(
+                    ch, torch.Generator(device=device).manual_seed(2000 + nb)
+                )
                 res.setdefault("time", []).append(t)
                 print("KDA_SEAM_TIME", json.dumps(t), flush=True)
             if args.no_check:
                 continue
-            r = run_case(ch, torch.Generator(device=device).manual_seed(1000 + 10 * S + nb))
+            r = run_case(
+                ch, torch.Generator(device=device).manual_seed(1000 + 10 * S + nb)
+            )
             res["cases"].append(r)
             bad += not r["ok"]
             print("KDA_SEAM_CHECK", json.dumps(r), flush=True)
             if S > kc.L:  # a request alone against first / last of two
-                r = run_invariance(ch, torch.Generator(device=device).manual_seed(77 + nb))
+                r = run_invariance(
+                    ch, torch.Generator(device=device).manual_seed(77 + nb)
+                )
                 res["invariance"].append(r)
                 bad += not r["equal"]
                 print("KDA_SEAM_INVARIANCE", json.dumps(r), flush=True)

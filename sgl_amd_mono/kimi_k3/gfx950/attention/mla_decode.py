@@ -103,7 +103,9 @@ def partials(device):
     width, so one of the two; launches are stream-ordered, and each core reads
     only what its own launch wrote first, so they share it."""
     if device not in _PARTIALS:
-        _PARTIALS[device] = torch.empty(PARTIAL_WORDS, dtype=torch.float32, device=device)
+        _PARTIALS[device] = torch.empty(
+            PARTIAL_WORDS, dtype=torch.float32, device=device
+        )
     return _PARTIALS[device]
 
 
@@ -132,16 +134,24 @@ def _lds16(ptr):
 
 def _tr8(ptr):
     """ds_read_b64_tr_b8 at a lane's 8-byte aligned LDS ``ptr``."""
-    return fx.Vector(rocdl.ds_read_tr8_b64(fx.Vector.make_type(2, fx.Int32), ptr.llvm_ptr).result)
+    return fx.Vector(
+        rocdl.ds_read_tr8_b64(fx.Vector.make_type(2, fx.Int32), ptr.llvm_ptr).result
+    )
 
 
 def _cat8(a, b):
-    return fx.Vector.from_elements([a[e] for e in range(len(a))] + [b[e] for e in range(len(b))], fx.Int32)
+    return fx.Vector.from_elements(
+        [a[e] for e in range(len(a))] + [b[e] for e in range(len(b))], fx.Int32
+    )
 
 
 def _mfma(a, b, c):
     one = fx.Int32(127)
-    return fx.Vector(rocdl.mfma_scale_f32_32x32x64_f8f6f4(T.vec(16, T.f32), [a, b, c, 0, 0, 0, one, 0, one]))
+    return fx.Vector(
+        rocdl.mfma_scale_f32_32x32x64_f8f6f4(
+            T.vec(16, T.f32), [a, b, c, 0, 0, 0, one, 0, one]
+        )
+    )
 
 
 def _e4m3x4(v):
@@ -153,7 +163,14 @@ def _dma1(rs, lds_ptr, voff):
     """One wave-wide 16-byte-a-lane LDS DMA (lane i's 16 bytes at ``lds_ptr``
     + 16 i), async: its LDS writes are waited for by ``wait_asyncmark`` only."""
     z = as_ir_value(fx.Int32(0))
-    rocdl.raw_ptr_buffer_load_async_lds(rs, lds_ptr.llvm_ptr, as_ir_value(fx.Int32(16)), as_ir_value(fx.Int32(voff)), z, z)
+    rocdl.raw_ptr_buffer_load_async_lds(
+        rs,
+        lds_ptr.llvm_ptr,
+        as_ir_value(fx.Int32(16)),
+        as_ir_value(fx.Int32(voff)),
+        z,
+        z,
+    )
 
 
 def _memtime():
@@ -209,7 +226,9 @@ def _v_op(kb, lane, hb, d):
         ke = 16 * rho + 8 * (grp // 8) + (grp // 2) % 4 + 4 * hb
         byte = ke * (ROWW * 4) + 32 * d + 16 * ((lane // 16) % 2) + 8 * (grp % 2)
         vs.append(_tr8(kb + byte // 4))
-    return fx.Vector.from_elements([vs[r_][w_] for r_ in range(4) for w_ in range(2)], fx.Int32)
+    return fx.Vector.from_elements(
+        [vs[r_][w_] for r_ in range(4) for w_ in range(2)], fx.Int32
+    )
 
 
 @flyc.jit
@@ -247,7 +266,9 @@ def _dma(c, i, rows):
                 kq = fx.min(pc // PIECES, BK - 1)
                 part = pc % PIECES
                 off = fx.Int32(rocdl.ds_bpermute(T.i32, kq * 4, rows[sl]))
-                voffs.append((part < PIECES - 1).select(off * DQK + part * 16, fx.Int32(0)))
+                voffs.append(
+                    (part < PIECES - 1).select(off * DQK + part * 16, fx.Int32(0))
+                )
             for dj in range_constexpr(nd):
                 d = wave + WAVES * dj
                 if const_expr(WAVES * (dj + 1) <= DMA_N):
@@ -276,7 +297,9 @@ def plan(c, tbl, kv_ptr, g_ptr, nreq, rank, indptr, fmap, pmap, bid, tid):
         P = _ld(g_ptr, r + 1) - _ld(g_ptr, r) - G
         nb = (L + BK - 1) // BK
         w9 = _wave_sum(9 * nb)
-        w = fx.max(fx.Int32(1), (w9 * W_NUM + 2 * BLOCKS * W_DEN - 1) // (2 * BLOCKS * W_DEN))
+        w = fx.max(
+            fx.Int32(1), (w9 * W_NUM + 2 * BLOCKS * W_DEN - 1) // (2 * BLOCKS * W_DEN)
+        )
         n = fx.max(fx.Int32(1), (nb + w - 1) // w)
         wr = (n > MAX_SPLITS).select((nb + MAX_SPLITS - 1) // MAX_SPLITS, w)
         n = fx.max(fx.Int32(1), (nb + wr - 1) // wr)
@@ -379,14 +402,18 @@ def build(key: MlaDecodeBuild):
         place = (bid % 8) * (BLOCKS // 8) + bid // 8
         full_rounds = nitems // BLOCKS
         last_place = (full_rounds % 2 == 0).select(place, BLOCKS - 1 - place)
-        nrounds = full_rounds + (last_place < nitems % BLOCKS).select(fx.Int32(1), fx.Int32(0))
+        nrounds = full_rounds + (last_place < nitems % BLOCKS).select(
+            fx.Int32(1), fx.Int32(0)
+        )
         for rnd in range(nrounds):
             ta = _memtime() if const_expr(tlon) else z
             k = rnd * BLOCKS + (rnd % 2 == 0).select(place, BLOCKS - 1 - place)
             # the item's class: the last table row whose first item is <= k
             rk = fx.Int32(0)
             for r2 in range(2 * nreq):
-                rk = (fx.Int32(fx.ptr_load(tbl + r2 * TBL + T_IPRE)) <= k).select(r2, rk)
+                rk = (fx.Int32(fx.ptr_load(tbl + r2 * TBL + T_IPRE)) <= k).select(
+                    r2, rk
+                )
             row = tbl + rk * TBL
             rq = uniform(fx.ptr_load(row + T_R))
             kind = uniform(fx.ptr_load(row + T_KIND))
@@ -425,10 +452,14 @@ def build(key: MlaDecodeBuild):
             en0 = a1
             en1 = full.select(a1, lone.select(b0, b1))
             stride = full.select(fx.Int32(2), fx.Int32(1))
-            nsteps = full.select((a1 - a0 + 1) // 2, fx.max(a1 - a0, lone.select(fx.Int32(0), b1 - b0)))
+            nsteps = full.select(
+                (a1 - a0 + 1) // 2, fx.max(a1 - a0, lone.select(fx.Int32(0), b1 - b0))
+            )
             kvp = _ld(kv_ptr, rq)
             # the keys this wave's row sees in its split
-            vis = fx.max(fx.Int32(0), fx.min(L, (P + j - rank + 8 * DCP) // 8 - DCP + 1))
+            vis = fx.max(
+                fx.Int32(0), fx.min(L, (P + j - rank + 8 * DCP) // 8 - DCP + 1)
+            )
             sw_end = fx.min((s_w + 1) * wr, nb)
             lim = fx.min(vis, fx.min(L, sw_end * BK))
 
@@ -495,7 +526,11 @@ def build(key: MlaDecodeBuild):
                         for t in range_constexpr(2):
                             for e in range_constexpr(16):
                                 ok = fx.Int32(_key(t, e, 0)) + 4 * hb < lim_b
-                                xs.append(ok.select(fx.Float32(sacc[t][e]) * qk_c, fx.Float32(NEG)))
+                                xs.append(
+                                    ok.select(
+                                        fx.Float32(sacc[t][e]) * qk_c, fx.Float32(NEG)
+                                    )
+                                )
                         mb = xs[0]
                         for e in range_constexpr(1, 32):
                             mb = fx.max(mb, xs[e])
@@ -507,17 +542,30 @@ def build(key: MlaDecodeBuild):
                             resc = fx.Int32(0) != fx.Int32(0)
                         if resc:
                             a = need.select(hw_exp2(m - mb), fx.Float32(1.0))
-                            acc = [fx.Vector.from_elements([fx.Float32(v[e]) * a for e in range(16)], fx.Float32) for v in acc]
+                            acc = [
+                                fx.Vector.from_elements(
+                                    [fx.Float32(v[e]) * a for e in range(16)],
+                                    fx.Float32,
+                                )
+                                for v in acc
+                            ]
                             l = l * a
                         m = need.select(mb, m)
                         ps = []
                         for e in range_constexpr(32):
-                            ps.append((xs[e] > fx.Float32(NEG * 0.5)).select(hw_exp2(xs[e] - m + PRE), fx.Float32(0.0)))
+                            ps.append(
+                                (xs[e] > fx.Float32(NEG * 0.5)).select(
+                                    hw_exp2(xs[e] - m + PRE), fx.Float32(0.0)
+                                )
+                            )
                         tot = ps[0]
                         for e in range_constexpr(1, 32):
                             tot = tot + ps[e]
                         l = l + tot
-                        pw = fx.Vector.from_elements([_e4m3x4(ps[4 * w_ : 4 * w_ + 4]) for w_ in range(8)], fx.Int32)
+                        pw = fx.Vector.from_elements(
+                            [_e4m3x4(ps[4 * w_ : 4 * w_ + 4]) for w_ in range(8)],
+                            fx.Int32,
+                        )
                         # O^T += V^T P^T: dim tile d, the lanes' dims 32 d + n32;
                         # read rho's bytes = keys _vt_key(rho, e, hb)
                         # the next dim tile's V^T read under each MFMA
@@ -535,7 +583,11 @@ def build(key: MlaDecodeBuild):
             lt = xred(fx.Float32(l), 32, lambda x, y: x + y)
             okl = lt > fx.Float32(0.0)
             inv = okl.select(fx.Float32(1.0) / lt, fx.Float32(0.0))
-            lval = okl.select((m - PRE + fx.Float32(rocdl.log(T.f32, fx.Float32(lt).ir_value()))) * LN2, fx.Float32(NEG))
+            lval = okl.select(
+                (m - PRE + fx.Float32(rocdl.log(T.f32, fx.Float32(lt).ir_value())))
+                * LN2,
+                fx.Float32(NEG),
+            )
             direct = n == 1
             prow = direct.select(G * rq + j, pb + G * s_w + j)
             if const_expr("nostore" in probe):
@@ -551,10 +603,20 @@ def build(key: MlaDecodeBuild):
                         dim = 32 * d + 8 * qd + 4 * hb
                         vals = [fx.Float32(acc[d][4 * qd + e]) * inv for e in range(4)]
                         if direct:
-                            ob = fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-                            bo.buffer_store(ob, rsrc(o), ((prow * NHA + head) * KV + dim) // 2)
+                            ob = (
+                                fx.Vector.from_elements(vals, fx.Float32)
+                                .to(fx.BFloat16)
+                                .bitcast(fx.Int32)
+                            )
+                            bo.buffer_store(
+                                ob, rsrc(o), ((prow * NHA + head) * KV + dim) // 2
+                            )
                         else:
-                            bo.buffer_store(fx.Vector.from_elements(vals, fx.Float32), rsrc(logits), (prow * NHA + head) * KV + dim)
+                            bo.buffer_store(
+                                fx.Vector.from_elements(vals, fx.Float32),
+                                rsrc(logits),
+                                (prow * NHA + head) * KV + dim,
+                            )
                 if hb == 0:
                     if direct:
                         bo.buffer_store(lval, rsrc(lse), prow * NHA + head)
@@ -566,7 +628,16 @@ def build(key: MlaDecodeBuild):
                 t_epi = t_epi + (td - tc)
         if const_expr(tlon):
             if tid == 0:
-                vals = [t_plan, t_set, t_loop, t_epi, _memtime() - tk0, _realtime() - rk0, n_it, n_st]
+                vals = [
+                    t_plan,
+                    t_set,
+                    t_loop,
+                    t_epi,
+                    _memtime() - tk0,
+                    _realtime() - rk0,
+                    n_it,
+                    n_st,
+                ]
                 for f in range_constexpr(8):
                     bo.buffer_store(fx.Int32(vals[f]), rsrc(tl), bid * 8 + f)
 
@@ -577,9 +648,9 @@ def build(key: MlaDecodeBuild):
         stream: fx.Stream = _STREAM,
     ):  # fmt: skip
         _ = keyed
-        mla_decode(q8, kv, kv_idx, kv_ptr, g_ptr, nreq, rank, o, lse, logits, plse, ptbl, tl).launch(
-            grid=(BLOCKS,), block=(THREADS,), stream=stream
-        )
+        mla_decode(
+            q8, kv, kv_idx, kv_ptr, g_ptr, nreq, rank, o, lse, logits, plse, ptbl, tl
+        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     _BUILDS[key] = launch
     return launch
@@ -598,11 +669,31 @@ def build_plan():
         tbl: fx.Array[fx.Int32, TBL_WORDS, 16]
 
     @flyc.kernel(name="k3_mono_mla_decode_plan", known_block_size=[64, 1, 1])
-    def mla_decode_plan(kv_ptr: Int64, g_ptr: Int64, nreq: Int32, indptr: Int64, fmap: Int64, pmap: Int64, ptbl: Int64):
+    def mla_decode_plan(
+        kv_ptr: Int64,
+        g_ptr: Int64,
+        nreq: Int32,
+        indptr: Int64,
+        fmap: Int64,
+        pmap: Int64,
+        ptbl: Int64,
+    ):
         _ = keyed
         tid = fx.thread_idx.x
         tbl = fx.SharedAllocator().allocate(Smem).peek().tbl.ptr
-        plan(None, tbl, kv_ptr, g_ptr, nreq, fx.Int32(0), indptr, fmap, pmap, fx.Int32(0), tid)
+        plan(
+            None,
+            tbl,
+            kv_ptr,
+            g_ptr,
+            nreq,
+            fx.Int32(0),
+            indptr,
+            fmap,
+            pmap,
+            fx.Int32(0),
+            tid,
+        )
         for k_ in range_constexpr(-(-TBL_WORDS // 64)):
             w_ = tid + 64 * k_
             if w_ < TBL_WORDS:
@@ -612,7 +703,9 @@ def build_plan():
     def launch(kv_ptr: Int64, g_ptr: Int64, nreq: Int32, indptr: Int64, fmap: Int64, pmap: Int64, ptbl: Int64,
                stream: fx.Stream = _STREAM):  # fmt: skip
         _ = keyed
-        mla_decode_plan(kv_ptr, g_ptr, nreq, indptr, fmap, pmap, ptbl).launch(grid=(1,), block=(64,), stream=stream)
+        mla_decode_plan(kv_ptr, g_ptr, nreq, indptr, fmap, pmap, ptbl).launch(
+            grid=(1,), block=(64,), stream=stream
+        )
 
     _BUILDS["plan"] = launch
     return launch
@@ -643,7 +736,9 @@ def mla_decode_plan_launch(*, kv_ptr, g_ptr, nreq, bufs):
     )  # fmt: skip
 
 
-def mla_decode_launch(key: MlaDecodeBuild, *, q8, kv, kv_idx, kv_ptr, g_ptr, rank, o, lse, bufs, tl=None):
+def mla_decode_launch(
+    key: MlaDecodeBuild, *, q8, kv, kv_idx, kv_ptr, g_ptr, rank, o, lse, bufs, tl=None
+):
     """Host launcher. ``q8`` e4m3 [S, 96, 576] (S = 6 a request); ``kv`` this
     rank's pool rows [., 576] e4m3; ``kv_idx`` int32 the requests' local key
     rows, ``kv_ptr`` int32 [R + 1] their offsets; ``g_ptr`` int32 [R + 1] the

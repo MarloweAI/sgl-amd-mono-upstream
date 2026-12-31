@@ -43,17 +43,26 @@ def check_topk(rows):
                 lg = torch.randn(m, E, generator=g, device=dev).to(torch.bfloat16)
                 b = bias
             elif kind == "ties":
-                lg = (torch.randint(-3, 4, (m, E), generator=g, device=dev).float() * 0.5).to(torch.bfloat16)
+                lg = (
+                    torch.randint(-3, 4, (m, E), generator=g, device=dev).float() * 0.5
+                ).to(torch.bfloat16)
                 b = bias
             else:
-                lg = (torch.randint(-2, 3, (m, E), generator=g, device=dev).float()).to(torch.bfloat16)
+                lg = (torch.randint(-2, 3, (m, E), generator=g, device=dev).float()).to(
+                    torch.bfloat16
+                )
                 b = torch.zeros(E, dtype=torch.bfloat16, device=dev)
             w0, i0 = stock_topk(lg, b)
             w1, i1 = fm.topk(lg, b, SCALE)
-            ok = torch.equal(i0, i1) and torch.equal(w0.view(torch.int32), w1.view(torch.int32))
+            ok = torch.equal(i0, i1) and torch.equal(
+                w0.view(torch.int32), w1.view(torch.int32)
+            )
             if not ok:
                 bad += 1
-                print(f"TOPK MISMATCH m={m} {kind}: ids rows differ {(i0 != i1).any(1).sum().item()}", flush=True)
+                print(
+                    f"TOPK MISMATCH m={m} {kind}: ids rows differ {(i0 != i1).any(1).sum().item()}",
+                    flush=True,
+                )
     print(f"topk bitwise: {'OK' if bad == 0 else f'{bad} FAILED'}", flush=True)
     return bad == 0
 
@@ -66,7 +75,6 @@ def inputs(m, g):
 
 
 def check_front(rows, shared=False):
-    from aiter import dtypes
     from aiter.ops.quant import fused_dynamic_mxfp4_quant_moe_sort
 
     g = torch.Generator(device=dev).manual_seed(2)
@@ -74,11 +82,17 @@ def check_front(rows, shared=False):
     ok_all = True
     for m in rows:
         x, gw, bias = inputs(m, g)
-        valid = torch.tensor([max(1, m - 1)], dtype=torch.int32, device=dev) if m > 2 else None
+        valid = (
+            torch.tensor([max(1, m - 1)], dtype=torch.int32, device=dev)
+            if m > 2
+            else None
+        )
         nvalid = int(valid.item()) if valid is not None else m
         # twice: the second run checks the counters came back to 0
         for _ in range(2):
-            f = fm.front(x, gw, bias, SCALE, valid=valid, shared=shared, sorted_scale=True)
+            f = fm.front(
+                x, gw, bias, SCALE, valid=valid, shared=shared, sorted_scale=True
+            )
         torch.cuda.synchronize()
         msgs = []
         ref = (x.float() @ gw.float().t())[:nvalid]
@@ -88,12 +102,20 @@ def check_front(rows, shared=False):
             msgs.append(f"logits rel-L2 {err:.2e}")
         lb = lg.to(torch.bfloat16)
         w0, i0 = stock_topk(lb[:nvalid], bias)
-        if not (torch.equal(f["topk_ids"][:nvalid, :TOPK], i0)
-                and torch.equal(f["topk_weights"][:nvalid, :TOPK].view(torch.int32), w0.view(torch.int32))):
+        if not (
+            torch.equal(f["topk_ids"][:nvalid, :TOPK], i0)
+            and torch.equal(
+                f["topk_weights"][:nvalid, :TOPK].view(torch.int32),
+                w0.view(torch.int32),
+            )
+        ):
             msgs.append("top-k differs from aiter on the front's logits")
         if nvalid < m and not (f["topk_ids"][nvalid:] == -1).all():
             msgs.append("padded rows routed")
-        if shared and not ((f["topk_ids"][:nvalid, TOPK] == E).all() and (f["topk_weights"][:nvalid, TOPK] == 1).all()):
+        if shared and not (
+            (f["topk_ids"][:nvalid, TOPK] == E).all()
+            and (f["topk_weights"][:nvalid, TOPK] == 1).all()
+        ):
             msgs.append("shared slot")
         # the sort: every route once, experts ascending, token order within an expert, BM blocks
         nv = int(f["num_valid_ids"][0].item())
@@ -129,8 +151,14 @@ def check_front(rows, shared=False):
             msgs.append(f"routes {len(seen)} vs {len(want)}")
         # a1 + sorted scales vs aiter's quant on the same sorted rows
         a1r, sr = fused_dynamic_mxfp4_quant_moe_sort(
-            x, sorted_ids=f["sorted_ids"], num_valid_ids=f["num_valid_ids"], token_num=m, topk=k, block_size=fm.BM,
-            sorted_weights=f["sorted_weights"], num_experts_upper_bound=E + int(shared),
+            x,
+            sorted_ids=f["sorted_ids"],
+            num_valid_ids=f["num_valid_ids"],
+            token_num=m,
+            topk=k,
+            block_size=fm.BM,
+            sorted_weights=f["sorted_weights"],
+            num_experts_upper_bound=E + int(shared),
         )
         a1r = a1r.view(torch.uint8).view(m, -1)[:nvalid]
         if not torch.equal(a1r, f["a1"][:nvalid]):
@@ -145,26 +173,43 @@ def check_front(rows, shared=False):
         idx = []
         for x_ in torch.nonzero(real).flatten().tolist():
             for y in range(fm.SCALE_COLS):
-                idx.append((x_ // 32 * 128) * 32 + (y // 8) * 256 + (y % 4) * 64 + (x_ % 16) * 4 + (y % 8) // 4 * 2
-                           + (x_ % 32) // 16)
+                idx.append(
+                    (x_ // 32 * 128) * 32
+                    + (y // 8) * 256
+                    + (y % 4) * 64
+                    + (x_ % 16) * 4
+                    + (y % 8) // 4 * 2
+                    + (x_ % 32) // 16
+                )
         idx = torch.tensor(idx, dtype=torch.long)
         if not torch.equal(sr_b[idx], mine[idx]):
-            msgs.append(f"sorted scales differ: {(sr_b[idx] != mine[idx]).sum().item()} of {len(idx)}")
+            msgs.append(
+                f"sorted scales differ: {(sr_b[idx] != mine[idx]).sum().item()} of {len(idx)}"
+            )
         from sgl_amd_mono.glm53_flash_moe.experts import tile_targets
 
-        if not torch.equal(f["tile_target"], tile_targets(f["sorted_ids"], f["num_valid_ids"], m)):
+        if not torch.equal(
+            f["tile_target"], tile_targets(f["sorted_ids"], f["num_valid_ids"], m)
+        ):
             msgs.append(f"tile_target {f['tile_target'].tolist()}")
         if shared:
             from aiter.ops.triton.quant import dynamic_mxfp4_quant
 
             q, sc = dynamic_mxfp4_quant(x)
             if not torch.equal(q.view(torch.uint8), f["a1_even"]):
-                msgs.append(f"a1_even differs: {(q.view(torch.uint8) != f['a1_even']).sum().item()} bytes")
+                msgs.append(
+                    f"a1_even differs: {(q.view(torch.uint8) != f['a1_even']).sum().item()} bytes"
+                )
             if not torch.equal(sc.view(torch.uint8).contiguous(), f["a1_even_scale"]):
-                msgs.append(f"a1_even_scale differs: {(sc.view(torch.uint8).contiguous() != f['a1_even_scale']).sum().item()}")
+                msgs.append(
+                    f"a1_even_scale differs: {(sc.view(torch.uint8).contiguous() != f['a1_even_scale']).sum().item()}"
+                )
         if f["moe_buf"].abs().sum().item() != 0:
             msgs.append("moe_buf not zeroed")
-        print(f"front m={m} shared={shared}: {'OK' if not msgs else '; '.join(sorted(set(msgs)))}", flush=True)
+        print(
+            f"front m={m} shared={shared}: {'OK' if not msgs else '; '.join(sorted(set(msgs)))}",
+            flush=True,
+        )
         ok_all &= not msgs
     return ok_all
 
@@ -188,10 +233,18 @@ def expert_weights(g, ne=E):
     """Synthetic shuffled MXFP4 experts in Quark's layout: w13 [ne, 2I, D/2], w2 [ne, D, I/2], e8m0 scales."""
     from aiter import dtypes
 
-    w13 = torch.randint(0, 256, (ne, 2 * I, D // 2), dtype=torch.uint8, device=dev, generator=g).view(dtypes.fp4x2)
-    w2 = torch.randint(0, 256, (ne, D, I // 2), dtype=torch.uint8, device=dev, generator=g).view(dtypes.fp4x2)
-    s13 = torch.randint(118, 122, (ne, 2 * I, D // 32), dtype=torch.uint8, device=dev, generator=g)
-    s2 = torch.randint(118, 122, (ne, D, I // 32), dtype=torch.uint8, device=dev, generator=g)
+    w13 = torch.randint(
+        0, 256, (ne, 2 * I, D // 2), dtype=torch.uint8, device=dev, generator=g
+    ).view(dtypes.fp4x2)
+    w2 = torch.randint(
+        0, 256, (ne, D, I // 2), dtype=torch.uint8, device=dev, generator=g
+    ).view(dtypes.fp4x2)
+    s13 = torch.randint(
+        118, 122, (ne, 2 * I, D // 32), dtype=torch.uint8, device=dev, generator=g
+    )
+    s2 = torch.randint(
+        118, 122, (ne, D, I // 32), dtype=torch.uint8, device=dev, generator=g
+    )
     for t in (w13, w2):
         t.is_shuffled = True
     return w13, w2, s13.view(dtypes.fp8_e8m0), s2.view(dtypes.fp8_e8m0)
@@ -202,8 +255,19 @@ def stock_moe(x, w13, w2, s13, s2, w, ids):
     from aiter.fused_moe import fused_moe
     from aiter.ops.flydsl.moe_common import GateMode
 
-    return fused_moe(x, w13, w2, w, ids, quant_type=QuantType.per_1x32, activation=ActivationType.Silu,
-                     w1_scale=s13, w2_scale=s2, gate_mode=GateMode.SEPARATED.value, swiglu_limit=LIMIT)
+    return fused_moe(
+        x,
+        w13,
+        w2,
+        w,
+        ids,
+        quant_type=QuantType.per_1x32,
+        activation=ActivationType.Silu,
+        w1_scale=s13,
+        w2_scale=s2,
+        gate_mode=GateMode.SEPARATED.value,
+        swiglu_limit=LIMIT,
+    )
 
 
 def check_moe(rows, ws):
@@ -217,14 +281,19 @@ def check_moe(rows, ws):
         o_ref2 = stock_moe(x, w13, w2, s13, s2, f["topk_weights"], f["topk_ids"])
         floor = ((o_ref2.float() - o_ref.float()).norm() / o_ref.float().norm()).item()
         for fp4 in (False, True):
-            o = fm.moe_front_aiter(x, gw, bias, SCALE, w13, w2, s13, s2, LIMIT, fp4_inter=fp4)
+            o = fm.moe_front_aiter(
+                x, gw, bias, SCALE, w13, w2, s13, s2, LIMIT, fp4_inter=fp4
+            )
             torch.cuda.synchronize()
             err = ((o.float() - o_ref.float()).norm() / o_ref.float().norm()).item()
             # the fused intermediate quant may round differently from the separate one: reported, not gated
             good = err <= max(2 * floor, 1e-3) or fp4
             ok &= good
-            print(f"moe m={m} fp4_inter={fp4}: rel-L2 vs stock {err:.2e} (stock run-to-run {floor:.2e}) "
-                  f"{'OK' if good else 'FAILED'}", flush=True)
+            print(
+                f"moe m={m} fp4_inter={fp4}: rel-L2 vs stock {err:.2e} (stock run-to-run {floor:.2e}) "
+                f"{'OK' if good else 'FAILED'}",
+                flush=True,
+            )
     return ok
 
 
@@ -255,7 +324,6 @@ def graph_time(fn, iters=200):
 
 def stock_front(x, gw, bias, ws_dummy=None):
     """Stock's launches before stage 1: router GEMM (bf16 logits), top-k, sort, a1 quant."""
-    from aiter import dtypes
     from aiter.fused_moe import moe_sorting
     from aiter.ops.quant import fused_dynamic_mxfp4_quant_moe_sort
     from aiter.tuned_gemm import tgemm
@@ -264,8 +332,16 @@ def stock_front(x, gw, bias, ws_dummy=None):
     logits = tgemm.mm(x, gw, otype=torch.bfloat16)
     w, ids = stock_topk(logits, bias)
     sid, sw, se, nv, buf = moe_sorting(ids, w, E, D, torch.bfloat16, fm.BM)
-    a1, sc = fused_dynamic_mxfp4_quant_moe_sort(x, sorted_ids=sid, num_valid_ids=nv, token_num=m, topk=TOPK,
-                                                block_size=fm.BM, sorted_weights=sw, num_experts_upper_bound=E)
+    a1, sc = fused_dynamic_mxfp4_quant_moe_sort(
+        x,
+        sorted_ids=sid,
+        num_valid_ids=nv,
+        token_num=m,
+        topk=TOPK,
+        block_size=fm.BM,
+        sorted_weights=sw,
+        num_experts_upper_bound=E,
+    )
     return a1, sc, buf
 
 
@@ -276,7 +352,9 @@ def time_all(rows, ws):
     for m in rows:
         x, gw, bias = inputs(m, g)
         t_front = graph_time(lambda: fm.front(x, gw, bias, SCALE))
-        t_front2 = graph_time(lambda: fm.front(x, gw, bias, SCALE, shared=True, sorted_scale=False))
+        t_front2 = graph_time(
+            lambda: fm.front(x, gw, bias, SCALE, shared=True, sorted_scale=False)
+        )
         t_sfront = graph_time(lambda: stock_front(x, gw, bias))
 
         def stock_full():
@@ -287,14 +365,30 @@ def time_all(rows, ws):
             return stock_moe(x, w13, w2, s13, s2, w, ids)
 
         t_smoe = graph_time(stock_full, iters=100)
-        t_moe = graph_time(lambda: fm.moe_front_aiter(x, gw, bias, SCALE, w13, w2, s13, s2, LIMIT), iters=100)
-        t_moe4 = graph_time(lambda: fm.moe_front_aiter(x, gw, bias, SCALE, w13, w2, s13, s2, LIMIT, fp4_inter=True),
-                            iters=100)
-        res[m] = dict(front=t_front, front_shared_no_sorted_scale=t_front2, stock_front=t_sfront, moe=t_moe,
-                      moe_fp4=t_moe4, stock_moe=t_smoe)
-        print(f"time m={m}: front {t_front:.1f} us, with the shared slot and no sorted scales {t_front2:.1f} "
-              f"(stock router+topk+sort+quant {t_sfront:.1f}); "
-              f"routed MoE {t_moe:.1f} us, fp4 intermediate {t_moe4:.1f} (stock {t_smoe:.1f})", flush=True)
+        t_moe = graph_time(
+            lambda: fm.moe_front_aiter(x, gw, bias, SCALE, w13, w2, s13, s2, LIMIT),
+            iters=100,
+        )
+        t_moe4 = graph_time(
+            lambda: fm.moe_front_aiter(
+                x, gw, bias, SCALE, w13, w2, s13, s2, LIMIT, fp4_inter=True
+            ),
+            iters=100,
+        )
+        res[m] = dict(
+            front=t_front,
+            front_shared_no_sorted_scale=t_front2,
+            stock_front=t_sfront,
+            moe=t_moe,
+            moe_fp4=t_moe4,
+            stock_moe=t_smoe,
+        )
+        print(
+            f"time m={m}: front {t_front:.1f} us, with the shared slot and no sorted scales {t_front2:.1f} "
+            f"(stock router+topk+sort+quant {t_sfront:.1f}); "
+            f"routed MoE {t_moe:.1f} us, fp4 intermediate {t_moe4:.1f} (stock {t_smoe:.1f})",
+            flush=True,
+        )
     return res
 
 

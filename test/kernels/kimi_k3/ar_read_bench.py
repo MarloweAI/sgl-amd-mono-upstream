@@ -75,7 +75,9 @@ def ref64(x, res, bank, nvb, cw, w_o, eps):
     score = (rows * cw.double()).sum(-1) / torch.sqrt((rows * rows).mean(-1) + eps)
     p = torch.softmax(score, dim=-1)
     mixed = (p.unsqueeze(-1) * rows).sum(1)
-    out = mixed / torch.sqrt((mixed * mixed).mean(-1, keepdim=True) + eps) * w_o.double()
+    out = (
+        mixed / torch.sqrt((mixed * mixed).mean(-1, keepdim=True) + eps) * w_o.double()
+    )
     return out
 
 
@@ -104,7 +106,13 @@ def check_case(launch_one, m, nvb, has_res, dev, eps, ranks, graph_launches=4):
         refs.append((so, sp, ref64(st["x"], res, st["bank"], nvb, cw, w_o, eps)))
     cur = {k: torch.empty_like(v) for k, v in sets[0].items()}
     outs = launch_one(cur, m, nvb, has_res, cw, w_o, graph_launches)
-    stats = {"pre_bad": 0, "out_bad": 0, "rel_fused": 0.0, "rel_stock": 0.0, "launches": 0}
+    stats = {
+        "pre_bad": 0,
+        "out_bad": 0,
+        "rel_fused": 0.0,
+        "rel_stock": 0.0,
+        "launches": 0,
+    }
     for rep in range(2 * SETS):
         k = rep % SETS
         for name, v in sets[k].items():
@@ -115,8 +123,12 @@ def check_case(launch_one, m, nvb, has_res, dev, eps, ranks, graph_launches=4):
         for r in ranks:
             for i in range(graph_launches):
                 o, p = outs["out"](r, i), outs["pre"](r, i)
-                stats["pre_bad"] += int((p.view(torch.int16) != sp.view(torch.int16)).sum())
-                stats["out_bad"] += int((o.view(torch.int16) != so.view(torch.int16)).sum())
+                stats["pre_bad"] += int(
+                    (p.view(torch.int16) != sp.view(torch.int16)).sum()
+                )
+                stats["out_bad"] += int(
+                    (o.view(torch.int16) != so.view(torch.int16)).sum()
+                )
                 stats["rel_fused"] = max(stats["rel_fused"], rel_l2(o, r64))
                 stats["launches"] += 1
         stats["rel_stock"] = max(stats["rel_stock"], rel_l2(so, r64))
@@ -141,6 +153,7 @@ def emulate_main(args):
     epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
     results = []
     for m, nvb, has_res in cases(args.rows):
+
         def launch_one(cur, m, nvb, has_res, cw, w_o, gl):
             mr = K.MAX_ROWS
             xs = torch.zeros(gl, TP, mr, H, dtype=BF, device=dev)
@@ -172,13 +185,18 @@ def emulate_main(args):
         st = check_case(launch_one, m, nvb, has_res, dev, args.eps, range(TP), nl)
         st.update(m=m, nvb=nvb, has_res=has_res)
         results.append(st)
-        print(f"EMU m={m:3d} nvb={nvb} res={int(has_res)} pre_bad={st['pre_bad']} "
-              f"out_bad={st['out_bad']} rel_fused={st['rel_fused']:.3e} rel_stock={st['rel_stock']:.3e}",
-              flush=True)
+        print(
+            f"EMU m={m:3d} nvb={nvb} res={int(has_res)} pre_bad={st['pre_bad']} "
+            f"out_bad={st['out_bad']} rel_fused={st['rel_fused']:.3e} rel_stock={st['rel_stock']:.3e}",
+            flush=True,
+        )
     err = [int(w) for w in epoch[: guard.GUARD_WORDS].tolist()]
     print("EMU guard words", err, flush=True)
     moe_ok = emulate_moe(args, dev)
-    ok = moe_ok and all(r["pre_bad"] == 0 and r["rel_fused"] <= 1.05 * r["rel_stock"] + 1e-6 for r in results)
+    ok = moe_ok and all(
+        r["pre_bad"] == 0 and r["rel_fused"] <= 1.05 * r["rel_stock"] + 1e-6
+        for r in results
+    )
     if args.json:
         with open(args.json, "w") as f:
             json.dump({"mode": "emulate", "cases": results}, f, indent=1)
@@ -212,7 +230,10 @@ def emulate_moe(args, dev):
 
     blocks, mr = 32, N.MAX_ROWS
     launch = N.build_moe(args.eps, 2, blocks=blocks, emulate=True)
-    bufs = [PeerBuffer(N.moe_peer_bytes(), None, 0, 1, dev, init=N.moe_arm) for _ in range(TP)]
+    bufs = [
+        PeerBuffer(N.moe_peer_bytes(), None, 0, 1, dev, init=N.moe_arm)
+        for _ in range(TP)
+    ]
     table = torch.tensor([b.local for b in bufs], dtype=torch.int64, device=dev)
     ep = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
     ep[guard.GUARD_DEADLINE] = guard.deadline_ticks(args.deadline) & 0x7FFFFFFF
@@ -225,11 +246,27 @@ def emulate_moe(args, dev):
             ps = torch.zeros(TP, mr, SHR, dtype=BF, device=dev)
             pl[:, :m].copy_(xl)
             ps[:, :m].copy_(xs)
-            ol, on, os_ = torch.zeros_like(pl), torch.zeros_like(pl), torch.zeros_like(ps)
+            ol, on, os_ = (
+                torch.zeros_like(pl),
+                torch.zeros_like(pl),
+                torch.zeros_like(ps),
+            )
             ep[0:1].add_(1)
             for slot in range(2):
-                launch(pl.data_ptr(), ps.data_ptr(), w.data_ptr(), ol.data_ptr(), os_.data_ptr(), on.data_ptr(), m,
-                       table.data_ptr(), 0, ep.data_ptr(), slot, stream=torch.cuda.current_stream())
+                launch(
+                    pl.data_ptr(),
+                    ps.data_ptr(),
+                    w.data_ptr(),
+                    ol.data_ptr(),
+                    os_.data_ptr(),
+                    on.data_ptr(),
+                    m,
+                    table.data_ptr(),
+                    0,
+                    ep.data_ptr(),
+                    slot,
+                    stream=torch.cuda.current_stream(),
+                )
             torch.cuda.synchronize()
             al, as_, n, r64 = moe_refs(xl, xs, w, args.eps)
             bl = int((ol[:, :m].view(torch.int16) != al.view(torch.int16)).sum())
@@ -238,8 +275,11 @@ def emulate_moe(args, dev):
             rf = max(rel_l2(on[r, :m], r64) for r in range(TP))
             rs_ = rel_l2(n, r64)
             ok &= bl == 0 and bs == 0 and rf <= 1.05 * rs_ + 1e-6
-            print(f"EMU moe m={m:3d} set {s} latent_bad={bl} shared_bad={bs} norm_vs_stock_bad={bn} "
-                  f"rel_fused={rf:.3e} rel_stock={rs_:.3e}", flush=True)
+            print(
+                f"EMU moe m={m:3d} set {s} latent_bad={bl} shared_bad={bs} norm_vs_stock_bad={bn} "
+                f"rel_fused={rf:.3e} rel_stock={rs_:.3e}",
+                flush=True,
+            )
     print("EMU moe guard", ep[:8].tolist(), flush=True)
     return ok
 
@@ -324,10 +364,12 @@ def tp8_main(args):
                     peer.addresses.data_ptr(), rank, epoch.data_ptr(), i,
                     stream=torch.cuda.current_stream(),
                 )  # fmt: skip
+
         return body
 
     # checks
     for m, nvb, has_res in cases(args.rows):
+
         def launch_one(cur, m, nvb, has_res, cw, w_o, gl):
             xs = torch.zeros(gl, m, H, dtype=BF, device=dev)
             pres = torch.zeros(gl, m, H, dtype=BF, device=dev)
@@ -344,20 +386,35 @@ def tp8_main(args):
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
                 body()
-            return {"replay": g.replay, "out": lambda r, i: outs[i], "pre": lambda r, i: pres[i]}
+            return {
+                "replay": g.replay,
+                "out": lambda r, i: outs[i],
+                "pre": lambda r, i: pres[i],
+            }
 
         stage(rank, f"check m={m} nvb={nvb} res={int(has_res)}")
         st = check_case(launch_one, m, nvb, has_res, dev, args.eps, [rank], 4)
-        tot = torch.tensor([st["pre_bad"], st["out_bad"]], dtype=torch.int64, device=dev)
+        tot = torch.tensor(
+            [st["pre_bad"], st["out_bad"]], dtype=torch.int64, device=dev
+        )
         dist.all_reduce(tot)
         rel = torch.tensor([st["rel_fused"]], dtype=torch.float64, device=dev)
         dist.all_reduce(rel, op=dist.ReduceOp.MAX)
-        st.update(m=m, nvb=nvb, has_res=has_res, pre_bad_all=int(tot[0]), out_bad_all=int(tot[1]),
-                  rel_fused_all=float(rel))
+        st.update(
+            m=m,
+            nvb=nvb,
+            has_res=has_res,
+            pre_bad_all=int(tot[0]),
+            out_bad_all=int(tot[1]),
+            rel_fused_all=float(rel),
+        )
         out["check"].append(st)
         if rank == 0:
-            print(f"CHECK m={m:3d} nvb={nvb} res={int(has_res)} pre_bad={int(tot[0])} out_bad={int(tot[1])} "
-                  f"rel_fused={float(rel):.3e} rel_stock={st['rel_stock']:.3e}", flush=True)
+            print(
+                f"CHECK m={m:3d} nvb={nvb} res={int(has_res)} pre_bad={int(tot[0])} out_bad={int(tot[1])} "
+                f"rel_fused={float(rel):.3e} rel_stock={st['rel_stock']:.3e}",
+                flush=True,
+            )
 
     if args.time:
         cw, w_o = make_weights(dev)
@@ -373,8 +430,15 @@ def tp8_main(args):
             xs = x.unsqueeze(0).expand(nl, m, H).contiguous()
             pres = torch.empty(nl, m, H, dtype=BF, device=dev)
             outs = torch.empty_like(pres)
-            record("fused", m, graph_time(fused_body(cur, m, nvb, True, cw, w_o, xs, pres, outs, nl),
-                                          args.reps, nl))
+            record(
+                "fused",
+                m,
+                graph_time(
+                    fused_body(cur, m, nvb, True, cw, w_o, xs, pres, outs, nl),
+                    args.reps,
+                    nl,
+                ),
+            )
             # stock: aiter's custom all-reduce (its own size dispatch) + attn_res_hip
             from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
 
@@ -385,12 +449,26 @@ def tp8_main(args):
                     for i in range(nl):
                         a = ca.custom_all_reduce(ins[i]) if with_ar else ins[i]
                         if with_read:
-                            attn_res_hip(cur["res"], cur["bank"], cw, w_o, outs[i], nvb, args.eps,
-                                         args.eps, addend=a, prefix_out=pres[i])
+                            attn_res_hip(
+                                cur["res"],
+                                cur["bank"],
+                                cw,
+                                w_o,
+                                outs[i],
+                                nvb,
+                                args.eps,
+                                args.eps,
+                                addend=a,
+                                prefix_out=pres[i],
+                            )
+
                 return body
 
-            for name, kw in (("stock_ar+read", {}), ("stock_ar", {"with_read": False}),
-                             ("stock_read", {"with_ar": False})):
+            for name, kw in (
+                ("stock_ar+read", {}),
+                ("stock_ar", {"with_read": False}),
+                ("stock_read", {"with_ar": False}),
+            ):
                 b = stock_body(**kw)
                 b()
                 torch.cuda.synchronize()
@@ -402,7 +480,10 @@ def tp8_main(args):
                     g.replay()
                 torch.cuda.synchronize()
                 dist.barrier()
-                e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                e0, e1 = (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
                 e0.record()
                 for _ in range(args.reps):
                     g.replay()
@@ -412,26 +493,50 @@ def tp8_main(args):
         # in order of need, each section on its own: a failure leaves the others' numbers
         sections = []
         if args.gather_rows:
-            sections.append(("gather", lambda: time_gather(args, cpu, dev, rank, record, nl)))
+            sections.append(
+                ("gather", lambda: time_gather(args, cpu, dev, rank, record, nl))
+            )
         if args.ag_rows:
-            sections.append(("fp32 ag", lambda: time_fp32_ag(args, cpu, dev, rank, record, nl)))
+            sections.append(
+                ("fp32 ag", lambda: time_fp32_ag(args, cpu, dev, rank, record, nl))
+            )
         for m in args.rows:
-            sections.append((f"moe m={m}", lambda m=m: moe_halves(args, cpu, dev, rank, record, nl, m, ca, out)))
+            sections.append(
+                (
+                    f"moe m={m}",
+                    lambda m=m: moe_halves(
+                        args, cpu, dev, rank, record, nl, m, ca, out
+                    ),
+                )
+            )
         for m in args.rows:
-            sections.append((f"coll m={m}", lambda m=m: moe_and_coll(args, cpu, dev, rank, record, nl, m, ca, epoch)))
+            sections.append(
+                (
+                    f"coll m={m}",
+                    lambda m=m: moe_and_coll(
+                        args, cpu, dev, rank, record, nl, m, ca, epoch
+                    ),
+                )
+            )
         for name, run in sections:
             stage(rank, f"section {name}")
             try:
                 run()
             except Exception as e:  # noqa: BLE001
-                print(f"SECTION {name} rank {rank} failed: {type(e).__name__}: {e}", flush=True)
+                print(
+                    f"SECTION {name} rank {rank} failed: {type(e).__name__}: {e}",
+                    flush=True,
+                )
     every = [None] * TP
     dist.all_gather_object(every, out, group=cpu)
     if rank == 0 and args.json:
         with open(args.json, "w") as f:
             json.dump(every, f, indent=1)
-    ok = all(c["pre_bad_all"] == 0 and c["rel_fused_all"] <= 1.05 * c["rel_stock"] + 1e-6
-             for c in out["check"] if "pre_bad_all" in c)
+    ok = all(
+        c["pre_bad_all"] == 0 and c["rel_fused_all"] <= 1.05 * c["rel_stock"] + 1e-6
+        for c in out["check"]
+        if "pre_bad_all" in c
+    )
     bad = torch.tensor([int(not ok)], device=dev)
     dist.all_reduce(bad, op=dist.ReduceOp.MAX)
     if rank == 0:
@@ -486,8 +591,16 @@ def moe_and_coll(args, cpu, dev, rank, record, nl, m, ca, epoch):
             def cbody():
                 ep[0:1].add_(1)
                 for i in range(nl):
-                    cl(cx[i].data_ptr(), cy[i].data_ptr(), cp.addresses.data_ptr(), rank,
-                       ep.data_ptr(), dl[i].data_ptr(), i, stream=torch.cuda.current_stream())
+                    cl(
+                        cx[i].data_ptr(),
+                        cy[i].data_ptr(),
+                        cp.addresses.data_ptr(),
+                        rank,
+                        ep.data_ptr(),
+                        dl[i].data_ptr(),
+                        i,
+                        stream=torch.cuda.current_stream(),
+                    )
 
             record(f"coll_ar_{fmt}_{h}", m, graph_time(cbody, args.reps, nl))
             cp.close()
@@ -526,27 +639,56 @@ def moe_halves(args, cpu, dev, rank, record, nl, m, ca, out):
         def body():
             ep[0:1].add_(1)
             for i in range(nl):
-                launch(xs[i].data_ptr(), w.data_ptr(), ys[i].data_ptr(), m, peer.addresses.data_ptr(), rank,
-                       ep.data_ptr(), i, stream=torch.cuda.current_stream())
+                launch(
+                    xs[i].data_ptr(),
+                    w.data_ptr(),
+                    ys[i].data_ptr(),
+                    m,
+                    peer.addresses.data_ptr(),
+                    rank,
+                    ep.data_ptr(),
+                    i,
+                    stream=torch.cuda.current_stream(),
+                )
 
         us = graph_time(body, args.reps, nl)
         ar = ar_rank_order(xall)
         snorm = stock_rmsnorm(h, args.eps, w) if norm else None
         ref = snorm(ar.clone()) if norm else ar
-        bad = int(sum((ys[i].view(torch.int16) != ref.view(torch.int16)).sum() for i in range(nl)))
+        bad = int(
+            sum(
+                (ys[i].view(torch.int16) != ref.view(torch.int16)).sum()
+                for i in range(nl)
+            )
+        )
         r64 = None
         if norm:
             a64 = xall.double().sum(0)
-            r64 = a64 / torch.sqrt((a64 * a64).mean(-1, keepdim=True) + args.eps) * w.double()
+            r64 = (
+                a64
+                / torch.sqrt((a64 * a64).mean(-1, keepdim=True) + args.eps)
+                * w.double()
+            )
         rel = rel_l2(ys[0], r64) if norm else 0.0
         rel_s = rel_l2(ref, r64) if norm else 0.0
         tot = torch.tensor([bad], dtype=torch.int64, device=dev)
         dist.all_reduce(tot)
         if rank == 0:
-            print(f"CHECK moe h={h} norm={int(norm)} m={m:3d} mismatches_vs_stock={int(tot)} rel_fused={rel:.3e} "
-                  f"rel_stock={rel_s:.3e}", flush=True)
-        out["check"].append({"moe": h, "norm": norm, "m": m, "mismatch_vs_stock_all": int(tot), "rel_fused": rel,
-                             "rel_stock": rel_s})
+            print(
+                f"CHECK moe h={h} norm={int(norm)} m={m:3d} mismatches_vs_stock={int(tot)} rel_fused={rel:.3e} "
+                f"rel_stock={rel_s:.3e}",
+                flush=True,
+            )
+        out["check"].append(
+            {
+                "moe": h,
+                "norm": norm,
+                "m": m,
+                "mismatch_vs_stock_all": int(tot),
+                "rel_fused": rel,
+                "rel_stock": rel_s,
+            }
+        )
         record(f"fused_moe_{h}{'_norm' if norm else ''}", m, us)
         ins = [xall[rank].clone() for _ in range(nl)]
 
@@ -566,13 +708,20 @@ def moe_halves(args, cpu, dev, rank, record, nl, m, ca, out):
             gr.replay()
         torch.cuda.synchronize()
         dist.barrier()
-        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0, e1 = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
         e0.record()
         for _ in range(args.reps):
             gr.replay()
         e1.record()
         torch.cuda.synchronize()
-        record(f"stock_moe_{h}{'_ar+norm' if norm else '_ar'}", m, e0.elapsed_time(e1) * 1000 / (args.reps * nl))
+        record(
+            f"stock_moe_{h}{'_ar+norm' if norm else '_ar'}",
+            m,
+            e0.elapsed_time(e1) * 1000 / (args.reps * nl),
+        )
         peer.close()
     # the flat [latent | shared] all-reduce in one launch, the latent's RMSNorm in it
     launch = N.build_moe(args.eps, nl)
@@ -590,20 +739,48 @@ def moe_halves(args, cpu, dev, rank, record, nl, m, ca, out):
     def body():
         ep[0:1].add_(1)
         for i in range(nl):
-            launch(pl[i].data_ptr(), ps[i].data_ptr(), w.data_ptr(), ol[i].data_ptr(), os_[i].data_ptr(),
-                   on[i].data_ptr(), m, peer.addresses.data_ptr(), rank, ep.data_ptr(), i,
-                   stream=torch.cuda.current_stream())
+            launch(
+                pl[i].data_ptr(),
+                ps[i].data_ptr(),
+                w.data_ptr(),
+                ol[i].data_ptr(),
+                os_[i].data_ptr(),
+                on[i].data_ptr(),
+                m,
+                peer.addresses.data_ptr(),
+                rank,
+                ep.data_ptr(),
+                i,
+                stream=torch.cuda.current_stream(),
+            )
 
     us = graph_time(body, args.reps, nl)
-    bad = torch.tensor([int((ol.view(torch.int16) != al.view(torch.int16)).sum()),
-                        int((os_.view(torch.int16) != as_.view(torch.int16)).sum()),
-                        int((on.view(torch.int16) != n.view(torch.int16)).sum())], dtype=torch.int64, device=dev)
+    bad = torch.tensor(
+        [
+            int((ol.view(torch.int16) != al.view(torch.int16)).sum()),
+            int((os_.view(torch.int16) != as_.view(torch.int16)).sum()),
+            int((on.view(torch.int16) != n.view(torch.int16)).sum()),
+        ],
+        dtype=torch.int64,
+        device=dev,
+    )
     dist.all_reduce(bad)
     rel = rel_l2(on[0], r64)
     if rank == 0:
-        print(f"CHECK moe flat m={m:3d} latent_bad={int(bad[0])} shared_bad={int(bad[1])} "
-              f"norm_vs_stock_bad={int(bad[2])} rel_fused={rel:.3e} rel_stock={rel_l2(n, r64):.3e}", flush=True)
-    out["check"].append({"moe": "flat", "m": m, "bad": bad.tolist(), "rel_fused": rel, "rel_stock": rel_l2(n, r64)})
+        print(
+            f"CHECK moe flat m={m:3d} latent_bad={int(bad[0])} shared_bad={int(bad[1])} "
+            f"norm_vs_stock_bad={int(bad[2])} rel_fused={rel:.3e} rel_stock={rel_l2(n, r64):.3e}",
+            flush=True,
+        )
+    out["check"].append(
+        {
+            "moe": "flat",
+            "m": m,
+            "bad": bad.tolist(),
+            "rel_fused": rel,
+            "rel_stock": rel_l2(n, r64),
+        }
+    )
     record("fused_moe_flat+norm", m, us)
     snorm = stock_rmsnorm(LAT, args.eps, w)
     flats = [torch.cat([xl[rank].reshape(-1), xs[rank].reshape(-1)]) for _ in range(nl)]
@@ -636,9 +813,14 @@ def moe_halves(args, cpu, dev, rank, record, nl, m, ca, out):
 def recorder(out, dev, rank):
     def record(name, m, us):
         med, mx = across(us, dev)
-        out["time"].append({"name": name, "m": m, "us_rank": us, "us_med": med, "us_max": mx})
+        out["time"].append(
+            {"name": name, "m": m, "us_rank": us, "us_med": med, "us_max": mx}
+        )
         if rank == 0:
-            print(f"TIME {name:24s} m={m:3d} med {med:7.2f} us  slowest {mx:7.2f} us", flush=True)
+            print(
+                f"TIME {name:24s} m={m:3d} med {med:7.2f} us  slowest {mx:7.2f} us",
+                flush=True,
+            )
 
     return record
 
@@ -667,7 +849,12 @@ def time_fp32_ag(args, cpu, dev, rank, record, nl):
 
             with pyn.change_state(enable=True):
                 us = graph_time(rccl, args.reps, nl)
-                want = torch.cat([torch.full((m, AG_COLS), float(r), device=dev) for r in range(world)])
+                want = torch.cat(
+                    [
+                        torch.full((m, AG_COLS), float(r), device=dev)
+                        for r in range(world)
+                    ]
+                )
                 ins[0].fill_(float(rank))
                 pyn.all_gather(outs[0], ins[0])
                 torch.cuda.synchronize()
@@ -689,7 +876,10 @@ def time_fp32_ag(args, cpu, dev, rank, record, nl):
                 g.replay()
             torch.cuda.synchronize()
             dist.barrier()
-            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            e0, e1 = (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
             e0.record()
             for _ in range(args.reps):
                 g.replay()
@@ -699,11 +889,17 @@ def time_fp32_ag(args, cpu, dev, rank, record, nl):
             ins[0].fill_(float(rank))
             got = ca.custom_all_gather(ins[0], dim=-1)
             torch.cuda.synchronize()
-            want = torch.cat([torch.full((m, AG_COLS), float(r), device=dev) for r in range(world)], dim=1)
+            want = torch.cat(
+                [torch.full((m, AG_COLS), float(r), device=dev) for r in range(world)],
+                dim=1,
+            )
             ok = got is not None and bool(torch.equal(got, want))
             record(f"fp32_ag_aiter_lastdim{'' if ok else '_WRONG'}", m, us)
         elif rank == 0:
-            print(f"TIME fp32 ag m={m}: aiter custom all-gather does not take [{m}, {AG_COLS}] fp32", flush=True)
+            print(
+                f"TIME fp32 ag m={m}: aiter custom all-gather does not take [{m}, {AG_COLS}] fp32",
+                flush=True,
+            )
 
 
 def time_gather(args, cpu, dev, rank, record, nl):
@@ -732,8 +928,21 @@ def time_gather(args, cpu, dev, rank, record, nl):
         def gbody(p, s):
             def body():
                 for _ in range(nl):
-                    R.gather_tail_attn_res_read(p, s, shared, prefix, 1e-6, bank, 8, cw, ow, args.eps,
-                                                args.eps, comm)
+                    R.gather_tail_attn_res_read(
+                        p,
+                        s,
+                        shared,
+                        prefix,
+                        1e-6,
+                        bank,
+                        8,
+                        cw,
+                        ow,
+                        args.eps,
+                        args.eps,
+                        comm,
+                    )
+
             return body
 
         record("ll_gather_partials", m, graph_time(gbody(part, sq), args.reps, nl))
@@ -748,10 +957,18 @@ def time_gather(args, cpu, dev, rank, record, nl):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--rows", default="54,96,168", type=lambda s: [int(v) for v in s.split(",")])
-    p.add_argument("--gather-rows", default="", type=lambda s: [int(v) for v in s.split(",") if v])
-    p.add_argument("--ag-rows", default="", type=lambda s: [int(v) for v in s.split(",") if v])
-    p.add_argument("--only-ag", action="store_true", help="only the fp32 all-gather timing")
+    p.add_argument(
+        "--rows", default="54,96,168", type=lambda s: [int(v) for v in s.split(",")]
+    )
+    p.add_argument(
+        "--gather-rows", default="", type=lambda s: [int(v) for v in s.split(",") if v]
+    )
+    p.add_argument(
+        "--ag-rows", default="", type=lambda s: [int(v) for v in s.split(",") if v]
+    )
+    p.add_argument(
+        "--only-ag", action="store_true", help="only the fp32 all-gather timing"
+    )
     p.add_argument("--emulate", action="store_true")
     p.add_argument("--time", action="store_true")
     p.add_argument("--reps", type=int, default=20)

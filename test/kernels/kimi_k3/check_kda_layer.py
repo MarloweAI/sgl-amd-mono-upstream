@@ -39,9 +39,15 @@ E2E_REL = 1e-2
 def seam_weights(copy, layer, device, gen):
     if not copy:
         return {
-            "ares_nw": (1.0 + 0.1 * torch.randn(kc.H, generator=gen, device=device)).to(kc.BF),
-            "ares_qk": (0.05 * torch.randn(kc.H, generator=gen, device=device)).to(kc.BF),
-            "in_nw": (1.0 + 0.1 * torch.randn(kc.H, generator=gen, device=device)).to(kc.BF),
+            "ares_nw": (1.0 + 0.1 * torch.randn(kc.H, generator=gen, device=device)).to(
+                kc.BF
+            ),
+            "ares_qk": (0.05 * torch.randn(kc.H, generator=gen, device=device)).to(
+                kc.BF
+            ),
+            "in_nw": (1.0 + 0.1 * torch.randn(kc.H, generator=gen, device=device)).to(
+                kc.BF
+            ),
         }
     t = load_views(copy, layer, device)
     p = f"language_model.model.layers.{layer}."
@@ -133,7 +139,9 @@ def run_case(R, nb, write_idx, w, sw, device):
     x = front.x_rows(S).clone()
     out = {"R": R, "rows": S, "nblocks": nb, "write_idx": write_idx}
     out["x"] = kc.cmp(x, seam_reference(prefix, blocks, nb, sw))
-    out["x_pad_zero"] = bool(torch.equal(unpack_x(front.x, front.nt)[S:], torch.zeros_like(front.x[S:])))
+    out["x_pad_zero"] = bool(
+        torch.equal(unpack_x(front.x, front.nt)[S:], torch.zeros_like(front.x[S:]))
+    )
 
     # past x: the launch without the front, on the front's x
     plain = kc.Wide(w, S, device)
@@ -197,13 +205,24 @@ def run_invariance(w, sw, device, nb=3, reqs=(1, 2, 4, 8)):
             pools.conv[slot] = cv
             core = torch.empty(S, kc.PROJ, dtype=kc.BF, device=device)
             front = Front(w, sw, S, nb, -1, device)
-            front(prefix, blocks, pools, torch.ones(1, dtype=torch.int32, device=device), core)
+            front(
+                prefix,
+                blocks,
+                pools,
+                torch.ones(1, dtype=torch.int32, device=device),
+                core,
+            )
             torch.cuda.synchronize()
             got = {
                 "x": front.x_rows(S)[pos * L : (pos + 1) * L].clone(),
                 "core": core[pos * L : (pos + 1) * L].clone(),
                 "window": pools.window[row].clone(),
-                **{n: t[slot, :, :L].clone() for n, t in zip(("ring_k", "ring_v", "ring_g", "ring_b"), pools.ring)},
+                **{
+                    n: t[slot, :, :L].clone()
+                    for n, t in zip(
+                        ("ring_k", "ring_v", "ring_g", "ring_b"), pools.ring
+                    )
+                },
             }
             if ref is None:
                 ref = got

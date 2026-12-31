@@ -19,17 +19,29 @@ RUNS = ([], [], ["--scratch-fill", "165"])
 def main():
     digests = []
     for extra in RUNS:
-        cmd = [sys.executable, os.path.join(HERE, "check_mla_front.py"), *sys.argv[1:], "--digest", *extra]
+        cmd = [
+            sys.executable,
+            os.path.join(HERE, "check_mla_front.py"),
+            *sys.argv[1:],
+            "--digest",
+            *extra,
+        ]
         p = subprocess.run(cmd, capture_output=True, text=True)
         m = re.search(r"^DIGEST (\S+) launches=(\d+)", p.stdout, re.M)
         ok = p.returncode == 0 and m is not None
-        print(f"{' '.join(extra) or 'zeroed scratch'}: rc={p.returncode} {m.group(0) if m else 'no digest'}", flush=True)
+        print(
+            f"{' '.join(extra) or 'zeroed scratch'}: rc={p.returncode} {m.group(0) if m else 'no digest'}",
+            flush=True,
+        )
         if not ok:
             print(p.stdout[-2000:], p.stderr[-2000:], sep="\n")
             sys.exit(1)
         digests.append(m.group(1, 2))
     same = len(set(digests)) == 1
-    print("XPROC PASS: every process the same bits" if same else f"XPROC FAIL: {digests}", flush=True)
+    print(
+        "XPROC PASS: every process the same bits" if same else f"XPROC FAIL: {digests}",
+        flush=True,
+    )
     sys.exit(0 if same else 1)
 
 

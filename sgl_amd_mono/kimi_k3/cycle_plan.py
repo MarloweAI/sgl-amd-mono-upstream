@@ -64,12 +64,25 @@ def _verify_plan_kernel(
             tl.store(global_kv_indptr_ptr, 0)
             tl.store(cprr_kv_indptr_ptr, 0)
         tl.store(qo_indptr_ptr + b + 1, ((b + 1) * Q).to(tl.int32))
-        tl.store(global_kv_indptr_ptr + b + 1, tl.sum(tl.where(c <= b, lens, 0)).to(tl.int32))
-        tl.store(cprr_kv_indptr_ptr + b + 1, tl.sum(tl.where(c <= b, clamped, 0)).to(tl.int32))
+        tl.store(
+            global_kv_indptr_ptr + b + 1, tl.sum(tl.where(c <= b, lens, 0)).to(tl.int32)
+        )
+        tl.store(
+            cprr_kv_indptr_ptr + b + 1,
+            tl.sum(tl.where(c <= b, clamped, 0)).to(tl.int32),
+        )
         rows = tl.arange(0, Q_POW2)
         rmask = rows < Q
-        tl.store(local_kv_lens_ptr + b * Q + rows, tl.zeros((Q_POW2,), tl.int32) + n_b.to(tl.int32), mask=rmask)
-        tl.store(empty_rows_ptr + b * Q + rows, (tl.zeros((Q_POW2,), tl.int64) + n_b) == 0, mask=rmask)
+        tl.store(
+            local_kv_lens_ptr + b * Q + rows,
+            tl.zeros((Q_POW2,), tl.int32) + n_b.to(tl.int32),
+            mask=rmask,
+        )
+        tl.store(
+            empty_rows_ptr + b * Q + rows,
+            (tl.zeros((Q_POW2,), tl.int64) + n_b) == 0,
+            mask=rmask,
+        )
         if n_b == 0:
             tl.store(cprr_kv_indices_ptr + start, 0)
     req = tl.load(req_pool_ptr + b).to(tl.int64)
@@ -163,7 +176,9 @@ def _draft_plan_kernel(
     for blk in range(part, tl.cdiv(len_b, BLOCK), parts):
         offset = tl.arange(0, BLOCK).to(tl.int64) + blk * BLOCK
         mask = offset < len_b
-        tl.store(kv_indices_ptr + start + offset, tl.load(row + offset, mask=mask), mask=mask)
+        tl.store(
+            kv_indices_ptr + start + offset, tl.load(row + offset, mask=mask), mask=mask
+        )
 
 
 def draft_plan(
