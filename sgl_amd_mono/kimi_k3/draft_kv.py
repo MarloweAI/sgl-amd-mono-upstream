@@ -15,6 +15,9 @@ import triton.language as tl
 
 from sglang.kernels.ops.kvcache.cache_move import _saturate_to_fp8_range
 
+# The SGLang names this module reads (test/unit/test_contract.py pins them)
+SGLANG_READS = {"kernels/ops/kvcache/cache_move.py": ("_saturate_to_fp8_range",)}
+
 HEAD_DIM = 64
 HALF = HEAD_DIM // 2
 

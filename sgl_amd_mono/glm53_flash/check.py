@@ -22,7 +22,7 @@ SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("device_group",),
     "srt/layers/attention/hybrid_linear_attn_backend.py": (
         "state_layer",
-        "replayssm_ring_indices",
+        "request_units",
         "linear_attn_backend",
         "state_layer_cache",
     ),
@@ -115,7 +115,7 @@ def _regions(L, forward_batch, S: int, state_idx, verify: int = 1) -> dict:
             # step's ring rows (the verify's raw inputs) by request
             sel = state_idx[state_idx > 0].long().unique()
             i = kda.state_layer(L.i).view_layer_id
-            rr = kda.forward_metadata.replayssm_ring_indices[: S // verify].long()
+            rr = kda.forward_metadata.request_units[: S // verify].long()
             rr = rr[rr >= 0]
             return {
                 "conv": (cache.conv[0], sel),
