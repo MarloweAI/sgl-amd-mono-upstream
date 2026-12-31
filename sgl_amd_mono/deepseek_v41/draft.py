@@ -180,7 +180,8 @@ def _load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
 class _Draft:
     """One rank's draft monokernels: its runner, each stage's weights, the forward."""
 
-    def __init__(self, lm, runner, stages: list, isa: str):
+    # marlowe_mix builds this too and passes no isa; these kernels are gfx950 only
+    def __init__(self, lm, runner, stages: list, isa: str = "gfx950"):
         self.lm, self.runner, self.stages, self.isa = lm, runner, stages, isa
         self.seen = set()
 
